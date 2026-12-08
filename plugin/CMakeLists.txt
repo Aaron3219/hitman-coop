@@ -70,6 +70,7 @@ target_link_libraries(HitmanCoop PRIVATE
 if (COOP_BUILD_TESTS)
     add_executable(coop_script_tests
             ../core/tests/Main.cpp
+            tests/TestStandInItems.cpp
             tests/TestWorldScript.cpp
             Src/WorldScript.cpp
             Src/BlackBox.cpp
