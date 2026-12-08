@@ -19,7 +19,7 @@ namespace WorldScript {
 
 enum class Source {
     Action, Pickup, LevelObjective, Objective, Breadcrumb, CameraScan, CameraHack,
-    Conversation, ProgressFlag, StoryState, LocalPeeking
+    Conversation, ProgressFlag, StoryState, LocalPresentation
 };
 
 enum class StoryTrack { None, StaffEscort, Butler, Ingram, Count };
@@ -35,6 +35,47 @@ constexpr uint32_t PinId(const char* p_Name) {
     }
 
     return ~s_Hash;
+}
+
+constexpr bool LocalPresentationInput(uint32_t p_Pin) {
+    switch (p_Pin) {
+        case PinId("Enter"):
+        case PinId("Leave"):
+        case PinId("EnterCloset"):
+        case PinId("ExitCloset"):
+        case PinId("EnterSafeZone"):
+        case PinId("ExitSafeZone"):
+        case PinId("EnterSafeZoneNoAnim"):
+        case PinId("ExitSafeZoneNoAnim"):
+        case PinId("DEBUG_EnterSafeZone"):
+        case PinId("DEBUG_ExitSafeZone"):
+        case PinId("Activate"):
+        case PinId("Teleport"):
+        case PinId("TeleportTo"):
+        case PinId("OverrideCamera"):
+        case PinId("OriginalCamera"):
+        case PinId("DefaultCamera"):
+        case PinId("IntroCutStart"):
+        case PinId("IntroCutEnd"):
+        case PinId("GiveOutfit"):
+        case PinId("BlendIn"):
+        case PinId("BlendOut"):
+        case PinId("Play"):
+        case PinId("PlayFrom"):
+        case PinId("Start"):
+        case PinId("StartAndSkipToEnd"):
+        case PinId("Skip"):
+        case PinId("SkipTo"):
+        case PinId("SkipToEnd"):
+        case PinId("Pause"):
+        case PinId("Unpause"):
+        case PinId("Resume"):
+        case PinId("Abort"):
+        case PinId("Stop"):
+        case PinId("Reset"):
+        case PinId("Time"): return true;
+        default: return false;
+    }
 }
 
 struct Watched {

@@ -282,6 +282,7 @@ void HitmanCoop::SaveBugReport(const std::string& p_Diagnostics) {
 HitmanCoop::~HitmanCoop() {
     PoseHook::Uninstall();
     CrashGuards::Uninstall();
+    MissionPresence::Uninstall();
 
     if (m_FrameUpdateRegistered) {
         const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Delegate(this, &HitmanCoop::OnFrameUpdate);
@@ -2531,6 +2532,8 @@ static void NoteScriptPin(const ZEntityRef& p_Entity, uint32_t p_PinId, const ZO
 }
 
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data) {
+    if (p_PinId == WorldScript::PinId("OnFalse") && MissionPresence::SuppressFalse(p_Entity.m_pObj))
+        return HookResult<bool>(HookAction::Return(), false);
     NoteScriptPin(p_Entity, p_PinId, p_Data, false);
     return HookResult<bool>(HookAction::Continue());
 }

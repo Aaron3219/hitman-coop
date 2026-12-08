@@ -1674,6 +1674,7 @@ TEST(Session_BodyDumpAndHideAreReliable) {
     d.clientWorld.bodyChanges.push_back(body);
     d.Step(0.25);
     body.phase = BodyPhase::Hidden;
+    body.container = 0xabcdef01234567ull;
     d.clientWorld.bodyChanges.push_back(body);
     d.Step(0.25);
     CHECK(d.hostWorld.peerBodies.empty());
@@ -1684,6 +1685,7 @@ TEST(Session_BodyDumpAndHideAreReliable) {
     REQUIRE(d.hostWorld.peerBodies.size() == 2);
     CHECK(d.hostWorld.peerBodies[0].phase == BodyPhase::Dumping && d.hostWorld.peerBodies[0].id == body.id);
     CHECK(d.hostWorld.peerBodies[1].phase == BodyPhase::Hidden && d.hostWorld.peerBodies[1].id == body.id);
+    CHECK(d.hostWorld.peerBodies[1].container == body.container);
 }
 
 TEST(Session_LateJoinAndReconnectRestoreTheHostsCurrentMissionState) {
@@ -1694,7 +1696,7 @@ TEST(Session_LateJoinAndReconnectRestoreTheHostsCurrentMissionState) {
         { 100, ItemFlag_Taken, {} },
         { 101, ItemFlag_Rest, { { -2.f, 1.f, 0.f } }, "fd56a934-f402-4b02-bdf7-9bf3d6ed9a2b" }
     };
-    snapshot.bodies = { { 37, BodyPhase::Hidden, {}, true }, { 38, BodyPhase::Settled, { { 1.f, 2.f, 3.f } } } };
+    snapshot.bodies = { { 37, BodyPhase::Hidden, {}, true, 0x1234 }, { 38, BodyPhase::Settled, { { 1.f, 2.f, 3.f } } } };
     snapshot.events = { { "Coop_QuestItem", "photo" }, { "Coop_Pin", "briefing complete" }, { "Coop_Story", "7" } };
     d.hostWorld.outfit = { "host-starting-suit", 0, 0 };
     d.clientWorld.worldSnapshot.events = { { "Coop_Story", "independent guest state" } };
@@ -1713,6 +1715,7 @@ TEST(Session_LateJoinAndReconnectRestoreTheHostsCurrentMissionState) {
     CHECK(d.clientWorld.peerItems[1].xf.pos.x == -2.f);
     REQUIRE(d.clientWorld.peerBodies.size() == 2);
     CHECK(d.clientWorld.peerBodies[0].phase == BodyPhase::Hidden && d.clientWorld.peerBodies[0].dead);
+    CHECK(d.clientWorld.peerBodies[0].container == 0x1234);
     CHECK(d.clientWorld.peerBodies[1].xf.pos.z == 3.f);
     CHECK(d.clientWorld.remoteOutfit == d.hostWorld.outfit);
     CHECK((d.clientWorld.restoredEvents == std::vector<std::string> {

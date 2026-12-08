@@ -1,12 +1,51 @@
 #pragma once
 
 #include <array>
+#include <span>
 
 #include "WorldScript.h"
 
 // Blueprint resource IDs and the members that implement the stock game's script effects.
 // Member IDs only have meaning within their blueprint. The scene walk supplies the instance.
 namespace MissionGraph {
+
+enum class Flow { Other, Action, Relay, Predicate, LocalPresentation };
+
+struct Connection {
+    size_t from;
+    size_t to;
+};
+
+inline std::vector<bool> LocalSources(std::span<const Flow> p_Nodes, std::span<const Connection> p_Connections) {
+    std::vector<bool> s_Sources(p_Nodes.size()), s_Seen(p_Nodes.size());
+    std::vector<std::vector<size_t>> s_Incoming(p_Nodes.size());
+    std::vector<size_t> s_Pending;
+
+    for (const auto& s_Link : p_Connections)
+        if (s_Link.from < p_Nodes.size() && s_Link.to < p_Nodes.size() && p_Nodes[s_Link.to] != Flow::Other)
+            s_Incoming[s_Link.to].push_back(s_Link.from);
+
+    for (size_t i = 0; i < p_Nodes.size(); ++i)
+        if (p_Nodes[i] == Flow::LocalPresentation)
+            s_Pending.push_back(i);
+
+    while (!s_Pending.empty()) {
+        const size_t s_Node = s_Pending.back();
+        s_Pending.pop_back();
+        if (s_Seen[s_Node])
+            continue;
+        s_Seen[s_Node] = true;
+
+        for (const size_t s_Source : s_Incoming[s_Node]) {
+            if (p_Nodes[s_Source] == Flow::Relay || p_Nodes[s_Source] == Flow::Predicate)
+                s_Pending.push_back(s_Source);
+            if (p_Nodes[s_Source] == Flow::Action || p_Nodes[s_Source] == Flow::Predicate)
+                s_Sources[s_Source] = true;
+        }
+    }
+
+    return s_Sources;
+}
 
 inline constexpr uint64_t c_PeepingHelper = 0x00B1A420D1C26192;
 inline constexpr uint64_t c_Peephole = 0x00D99F82CAD76FB0;

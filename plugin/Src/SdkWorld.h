@@ -15,6 +15,7 @@
 #include "PartnerPuppet.h"
 #include "PoseHook.h"
 #include "WorldScript.h"
+#include "MissionPresence.h"
 
 #include "Glacier/EntityFactory.h"
 #include "Glacier/Enums.h"
@@ -88,6 +89,7 @@ public:
     void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) override;
     void OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) override;
     void BeginWorldSync(bool p_Host) override;
+    void EndWorldSync() override;
     void CollectWorldSnapshot(coop::WorldSnapshot& p_Out) const override;
     void ClearRemoteOutfit() override;
     void CollectItemChanges(std::vector<coop::ItemChange>& p_Out) override;
@@ -345,7 +347,13 @@ public:
     std::unordered_map<uint64_t, coop::BodyChange> m_WorldBodies;
     std::unordered_map<uint64_t, coop::BodyChange> m_BodyDisposals;
     bool m_ApplyingPeerBodyHide = false;
-    mutable std::unordered_set<uint64_t> m_DisabledBodies;
+    mutable std::unordered_map<uint64_t, ZActor*> m_DisabledBodies;
+    struct BodyContainer {
+        ZEntityRef ref;
+        void* native = nullptr;
+    };
+    std::unordered_map<uint64_t, BodyContainer> m_BodyContainers;
+    void CollectStoredBodies(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held);
     struct PendingBody {
         coop::BodyChange change;
         double until;
@@ -523,6 +531,21 @@ public:
     };
     std::vector<MissionFlag> m_MissionFlags;
     double m_NextMissionFlagScan = 0.0;
+    struct PresenceInput {
+        ZEntityRef target;
+        uint32_t pin;
+        bool entered;
+    };
+    struct PresenceBinding {
+        void* condition = nullptr;
+        MissionPresence::Kind kind = MissionPresence::Kind::Volume;
+        MissionPresence::State state;
+        std::vector<PresenceInput> inputs;
+    };
+    std::unordered_map<uint64_t, PresenceBinding> m_Presence;
+    std::vector<std::pair<uint64_t, bool>> m_PendingPresence;
+    bool m_PresenceSynced = false;
+    void UpdateMissionPresence();
     struct PendingMissionAction {
         double until = 0.0;
         WorldScript::Fired pin;

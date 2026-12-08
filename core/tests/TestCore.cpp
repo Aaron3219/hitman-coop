@@ -368,6 +368,14 @@ TEST(Protocol_BodyRoundTripAndValidation) {
     CHECK(decoded.change.dead);
     CHECK(Distance(decoded.change.xf.pos, m.change.xf.pos) < 0.001f);
 
+    m.change.phase = BodyPhase::Hidden;
+    m.change.container = 0xabcd0123456789efull;
+    auto stored = Encode(m);
+    REQUIRE(Decode(stored, decoded));
+    CHECK(decoded.change.container == m.change.container);
+    stored.pop_back();
+    CHECK(!Decode(stored, decoded));
+
     m.change.phase = BodyPhase::Count;
     CHECK(!Decode(Encode(m), decoded));
     m.change.phase = BodyPhase::Released;
@@ -439,6 +447,10 @@ TEST(BodyHandling_GameConfirmsAHideAfterTheBodyIsAlreadySettled) {
 
     REQUIRE(handling.ConfirmHidden(sample));
     CHECK(!handling.ConfirmHidden(sample));
+    sample.container = 0x1234;
+    REQUIRE(handling.ConfirmHidden(sample));
+    CHECK(!handling.ConfirmHidden(sample));
+    CHECK(handling.Latest().container == 0x1234);
     sample.phase = BodyPhase::Dumping;
     CHECK(!handling.Observe(sample, 2.0));
     CHECK(handling.Latest().phase == BodyPhase::Hidden && handling.Latest().dead);

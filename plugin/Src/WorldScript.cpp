@@ -76,7 +76,7 @@ bool IsMilestone(WorldScript::Source p_Source, uint32_t p_Pin) {
         case WorldScript::Source::Conversation: return p_Pin == PinId("OnStart");
         case WorldScript::Source::ProgressFlag: return p_Pin == PinId("OnTrue");
         case WorldScript::Source::StoryState: return p_Pin == PinId("OnCurrent");
-        case WorldScript::Source::LocalPeeking: return false;
+        case WorldScript::Source::LocalPresentation: return false;
         case WorldScript::Source::Action:
             switch (p_Pin) {
                 case PinId("Activated"):
@@ -268,24 +268,7 @@ bool WorldScript::BlocksReplay(void* p_Object, uint32_t p_Pin) {
     std::shared_lock s_Lock(g_Mutex);
     const auto s_It = g_ByObject.find(p_Object);
 
-    if (s_It == g_ByObject.end() || s_It->second.source != Source::LocalPeeking)
-        return false;
-
-    switch (p_Pin) {
-        case PinId("Enter"):
-        case PinId("Leave"):
-        case PinId("EnterSafeZone"):
-        case PinId("ExitSafeZone"):
-        case PinId("EnterSafeZoneNoAnim"):
-        case PinId("ExitSafeZoneNoAnim"):
-        case PinId("DEBUG_EnterSafeZone"):
-        case PinId("DEBUG_ExitSafeZone"):
-        case PinId("Activate"):
-        case PinId("OverrideCamera"):
-        case PinId("OriginalCamera"):
-        case PinId("DefaultCamera"): return true;
-        default: return false;
-    }
+    return s_It != g_ByObject.end() && s_It->second.source == Source::LocalPresentation && LocalPresentationInput(p_Pin);
 }
 
 void WorldScript::OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName, bool p_Input) {
@@ -459,7 +442,7 @@ bool WorldScript::Restorable(const Fired& p_Fired) {
         return false;
 
     const auto& s_Watch = g_ByObject.at(s_Key->second);
-    return s_Watch.shared && s_Watch.source != Source::Conversation && s_Watch.source != Source::LocalPeeking &&
+    return s_Watch.shared && s_Watch.source != Source::Conversation && s_Watch.source != Source::LocalPresentation &&
         p_Fired.kind != Value_Other && p_Fired.kind != Value_Hero && IsMilestone(s_Watch.source, p_Fired.pin);
 }
 

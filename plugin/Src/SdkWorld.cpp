@@ -10,6 +10,7 @@
 #include "Hooks.h"
 #include "BoneProbe.h"
 #include "StandInItems.h"
+#include "BodyStorage.h"
 
 #include "coop/GameEvents.h"
 #include "coop/Math.h"
@@ -167,6 +168,10 @@ void SdkWorld::OnSceneCleared() {
     m_BackItemSentAt = -100.0;
     m_StandInItemsOff = false;
     WorldScript::Clear();
+    MissionPresence::ClearScene();
+    m_Presence.clear();
+    m_PendingPresence.clear();
+    m_PresenceSynced = false;
     m_ScriptRefs.clear();
     m_ItemSpawnerKeys.clear();
     m_HiddenQuestSpawners.clear();
@@ -230,6 +235,7 @@ void SdkWorld::OnSceneCleared() {
     m_WorldBodies.clear();
     m_BodyDisposals.clear();
     m_DisabledBodies.clear();
+    m_BodyContainers.clear();
     m_PendingBodies.clear();
     m_ItemSpawners.clear();
     m_SpawnerPickups.clear();
@@ -2835,7 +2841,7 @@ void SdkWorld::ListNpcs(std::vector<coop::NpcState>& p_Out) const {
 
         if (!s_Actor->m_bEnabled) {
             if (s_IdCount[s_Id] == 1 && m_Bodies.contains(s_Id))
-                m_DisabledBodies.insert(s_Id);
+                m_DisabledBodies.emplace(s_Id, s_Actor);
 
             ++s_Disabled;
             continue;
@@ -5194,6 +5200,8 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
             p_Changes.push_back(s_Last);
     }
 
+    CollectStoredBodies(p_Changes, p_Held);
+
     for (const auto& s_Change : p_Changes)
         m_WorldBodies.insert_or_assign(s_Change.id, s_Change);
 
@@ -5210,6 +5218,44 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
             std::snprintf(s_Text, sizeof(s_Text), "body: %016llx %s, told to the partner",
                 static_cast<unsigned long long>(s_Change.id), c_Phases[static_cast<size_t>(s_Change.phase)]);
             m_Trace(s_Text);
+        }
+    }
+}
+
+void SdkWorld::CollectStoredBodies(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held) {
+    for (const auto& [s_Key, s_Container] : m_BodyContainers) {
+        BodyStorage::Contents s_Contents;
+        if (!BodyStorage::Read(s_Container.native, s_Contents))
+            continue;
+
+        for (uint32_t i = 0; i < s_Contents.count; ++i) {
+            const auto& s_Stored = s_Contents.actors[i];
+            const auto* s_Type = s_Stored.m_entityRef ? s_Stored.m_entityRef->GetType() : nullptr;
+
+            if (!s_Type || !s_Stored.m_pInterfaceRef || s_Stored.m_pInterfaceRef == m_PartnerActor || !s_Type->m_nEntityID)
+                continue;
+
+            const uint64_t s_Id = s_Type->m_nEntityID;
+            if (const auto s_Count = m_IdCountScratch.find(s_Id); s_Count != m_IdCountScratch.end() && s_Count->second > 1)
+                continue;
+            const auto s_Known = m_WorldBodies.find(s_Id);
+            if (s_Known != m_WorldBodies.end() && s_Known->second.container == s_Key)
+                continue;
+
+            auto& s_Body = m_Bodies[s_Id];
+            coop::BodyChange s_Change = s_Body.handling.Latest();
+            s_Change.id = s_Id;
+            s_Change.container = s_Key;
+            s_Change.dead |= Dead(s_Stored.m_pInterfaceRef);
+            if (s_Stored.m_pInterfaceRef->m_bEnabled)
+                ActorTransform(s_Stored.m_pInterfaceRef, s_Change.xf);
+            if (!s_Body.handling.ConfirmHidden(s_Change))
+                continue;
+
+            // The generic BodyHidden notification can arrive in the same frame.
+            std::erase_if(p_Changes, [&](const coop::BodyChange& p_Body) { return p_Body.id == s_Id; });
+            std::erase_if(p_Held, [&](const coop::BodyChange& p_Body) { return p_Body.id == s_Id; });
+            p_Changes.push_back(s_Body.handling.Latest());
         }
     }
 }
@@ -5243,23 +5289,31 @@ void SdkWorld::ResetBodySync() {
 
 bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change) {
     ZActor* s_Actor = FindNpc(p_Change.id);
+    const bool s_Hiding = p_Change.phase == coop::BodyPhase::Hidden;
+    const bool s_Store = s_Hiding && p_Change.container && BodyStorage::Available();
+    const auto s_Known = m_WorldBodies.find(p_Change.id);
 
     // The actor list and the knock-out can lag behind the packet. Retry after the next scan.
-    if (p_Change.phase == coop::BodyPhase::Hidden && m_DisabledBodies.contains(p_Change.id)) {
-        auto& s_Body = m_Bodies[p_Change.id];
-        s_Body.peerHidden = true;
-        s_Body.handling = {};
-        m_WorldBodies.insert_or_assign(p_Change.id, p_Change);
+    if (s_Hiding && s_Known != m_WorldBodies.end() && s_Known->second.container)
         return true;
+
+    if (const auto s_Disabled = m_DisabledBodies.find(p_Change.id); s_Hiding && s_Disabled != m_DisabledBodies.end()) {
+        if (s_Store)
+            s_Actor = s_Disabled->second;
+        else {
+            auto& s_Body = m_Bodies[p_Change.id];
+            s_Body.peerHidden = true;
+            s_Body.handling = {};
+            m_WorldBodies.insert_or_assign(p_Change.id, p_Change);
+            return true;
+        }
     }
 
     if (!s_Actor || s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped)
         return false;
 
     auto& s_Body = m_Bodies[p_Change.id];
-    const bool s_Hiding = p_Change.phase == coop::BodyPhase::Hidden;
-
-    if (s_Body.peerHidden || (!s_Hiding && s_Actor->m_bBodyHidden))
+    if ((!s_Store && s_Body.peerHidden) || (!s_Hiding && s_Actor->m_bBodyHidden))
         return true;
 
     if (p_Change.phase == coop::BodyPhase::NaturalRest && (s_Body.handling.Latest().id || m_MovedBodies.contains(p_Change.id)))
@@ -5283,6 +5337,25 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change) {
     m_NpcPins.erase(p_Change.id);
 
     if (s_Hiding) {
+        if (s_Store) {
+            const auto s_Container = m_BodyContainers.find(p_Change.container);
+            if (s_Container == m_BodyContainers.end())
+                return false;
+
+            ZEntityRef s_BodyRef;
+            s_Actor->GetID(s_BodyRef);
+            const WorldScript::ReplayScope s_Replay;
+            bool s_Full = false;
+            m_ApplyingPeerBodyHide = true;
+            const bool s_Stored = BodyStorage::Store(TEntityRef<ZActor>(s_BodyRef), s_Container->second.ref, s_Container->second.native, s_Full);
+            m_ApplyingPeerBodyHide = false;
+            if (!s_Stored)
+                return false;
+
+            if (s_Full)
+                SignalMissionPin(s_Container->second.ref, WorldScript::PinId("ContainerFull"), {}, false);
+        }
+
         s_Body.actor = s_Actor;
         s_Body.handling = {};
         HideBodyForPartner(p_Change.id, s_Actor);
@@ -5953,7 +6026,7 @@ void SdkWorld::ForEachSceneEntity(const std::function<void(uint64_t, const ZEnti
 namespace {
 // A property's address in an entity, found by name in the running game's reflection data (so it
 // holds across game versions). Only for plain fields (no getter).
-const uint8_t* PropertyAddress(const ZEntityRef& p_Ref, const char* p_Name) {
+const uint8_t* PropertyAddress(const ZEntityRef& p_Ref, const char* p_Name, std::string_view* p_TypeName = nullptr) {
     const auto* s_Entity = p_Ref.GetEntity();
     const auto* s_Type = s_Entity ? s_Entity->GetType() : nullptr;
 
@@ -5973,10 +6046,31 @@ const uint8_t* PropertyAddress(const ZEntityRef& p_Ref, const char* p_Name) {
         if (!s_Info || (s_Info->m_propertyInfo.m_Flags & EPropertyInfoFlags::E_HAS_GETTER_SETTER))
             return nullptr;
 
+        if (p_TypeName) {
+            const auto* s_TypeId = s_Info->m_propertyInfo.m_Type;
+            const auto* s_TypeInfo = s_TypeId ? s_TypeId->GetTypeInfo() : nullptr;
+            *p_TypeName = s_TypeInfo && s_TypeInfo->pszTypeName ? s_TypeInfo->pszTypeName : "";
+        }
         return reinterpret_cast<const uint8_t*>(p_Ref.m_pObj) + s_Property.m_nPropertyOffset;
     }
 
     return nullptr;
+}
+
+void ForEachEntityInProperty(const ZEntityRef& p_Ref, const char* p_Name, const auto& p_Visit) {
+    std::string_view s_Type;
+    const auto* s_Array = PropertyAddress(p_Ref, p_Name, &s_Type);
+    if (!s_Array)
+        return;
+
+    if (s_Type == "TArray<ZEntityRef>") {
+        for (const auto& s_Ref : *reinterpret_cast<const TArray<ZEntityRef>*>(s_Array))
+            p_Visit(s_Ref);
+    }
+    else if (s_Type.starts_with("TArray<TEntityRef<")) {
+        for (const auto& s_Ref : *reinterpret_cast<const TArray<TEntityRef<ZEntityImpl>>*>(s_Array))
+            p_Visit(s_Ref.m_entityRef);
+    }
 }
 
 // A door's m_rDoorOpen (a TEntityRef<ZValueBool>), read through to its m_bValue.
@@ -6050,6 +6144,8 @@ void SdkWorld::FindDoors() {
 
     const STypeID* s_Single = (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5SingleDoor2"));
     const STypeID* s_Double = (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5DoubleDoor2"));
+    const STypeID* s_BodyContainer = BodyStorage::Available() ? (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5BodyContainer")) : nullptr;
+    std::unordered_set<void*> s_Containers;
     const struct {
         const STypeID* type;
         WorldScript::Source source;
@@ -6059,11 +6155,41 @@ void SdkWorld::FindDoors() {
         { (*Globals::TypeRegistry)->GetTypeID(ZString("ZLevelObjectiveEntity")), WorldScript::Source::LevelObjective, "level objective" },
         { (*Globals::TypeRegistry)->GetTypeID(ZString("ZObjectiveEntity")), WorldScript::Source::Objective, "objective" },
         { (*Globals::TypeRegistry)->GetTypeID(ZString("ZContractBreadcrumb")), WorldScript::Source::Breadcrumb, "mission story step" },
-        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZPeekingEntity")), WorldScript::Source::LocalPeeking, "local peeking" },
-        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5DisguiseSafeZoneEntity")), WorldScript::Source::LocalPeeking, "local focused interaction" },
-        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5ForceIntoSafeZone")), WorldScript::Source::LocalPeeking, "local safe zone" },
-        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZActiveCameraController")), WorldScript::Source::LocalPeeking, "local camera" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZPeekingEntity")), WorldScript::Source::LocalPresentation, "local peeking" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5DisguiseSafeZoneEntity")), WorldScript::Source::LocalPresentation, "local focused interaction" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5ForceIntoSafeZone")), WorldScript::Source::LocalPresentation, "local safe zone" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZActiveCameraController")), WorldScript::Source::LocalPresentation, "local camera" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZHeroHealthOverride")), WorldScript::Source::LocalPresentation, "local hero controls" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZHeroOutfitModifier")), WorldScript::Source::LocalPresentation, "local outfit change" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZIntroCutHandler")), WorldScript::Source::LocalPresentation, "local intro sequence" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZClosetEntity")), WorldScript::Source::LocalPresentation, "local closet animation" },
     };
+    const auto s_Type = [](std::string_view p_Name) { return (*Globals::TypeRegistry)->GetTypeID(ZString(p_Name)); };
+    const STypeID* s_Sequence = s_Type("ZSequenceEntity");
+    const STypeID* s_Director = s_Type("ZSequenceDirectorEntity");
+    const STypeID* s_TrackGroup = s_Type("ZEntityGroup");
+    const STypeID* s_HeroStandIn = s_Type("ZHeroStandIn");
+    const STypeID* s_HeroCamera = s_Type("ZHeroCameraStandIn");
+    const STypeID* s_ActionType = s_Type("ZHM5Action");
+    const STypeID* s_Condition = s_Type("IBoolCondition");
+    const STypeID* s_Volume = s_Type("ZVolumeTriggerListenerEntity");
+    const STypeID* s_Poll = s_Type("ZValueBool_Poll");
+    const STypeID* s_Value = s_Type("ZValueBoolBasic");
+    const auto s_HasType = [](const ZEntityRef& p_Ref, const STypeID* p_Type) {
+        return p_Ref && p_Type && p_Ref.QueryInterface(p_Type);
+    };
+
+    struct Instance {
+        uint64_t key;
+        ZEntityRef ref;
+        ZTemplateEntityBlueprintFactory* factory;
+    };
+    std::vector<Instance> s_Instances;
+    std::unordered_set<const void*> s_LocalPresentation, s_HeroSequences;
+    std::unordered_map<const void*, std::pair<uint64_t, ZEntityRef>> s_Sequences;
+    std::vector<std::pair<uint64_t, ZEntityRef>> s_Directors;
+    std::unordered_map<void*, uint64_t> s_Volumes;
+    std::unordered_set<void*> s_PolledVolumes;
 
     // The level's items, and the spawners that made them: their places in the scene key the items.
     std::unordered_map<const void*, std::vector<std::pair<ZEntityRef, uint64_t>>> s_BySpawner; // spawner -> (item, own id)
@@ -6097,6 +6223,9 @@ void SdkWorld::FindDoors() {
     m_ItemSpawnerKeys.clear();
     m_ItemSpawners.clear();
     m_MissionFlags.clear();
+    MissionPresence::ClearScene();
+    m_Presence.clear();
+    m_BodyContainers.clear();
 
     if (Globals::HM5ActionManager) {
         const auto s_Place = [](const ZEntityRef& p_Ref, WorldScript::Watched& p_Out) {
@@ -6163,7 +6292,7 @@ void SdkWorld::FindDoors() {
     const auto s_WatchSignal = [&](uint64_t p_Key, const ZEntityRef& p_Ref, WorldScript::Source p_Source, const char* p_Name,
         WorldScript::StoryTrack p_Track = WorldScript::StoryTrack::None, uint8_t p_Stage = 0) {
         WorldScript::Watched s_Watched {
-            .object = p_Ref.m_pObj, .shared = p_Source != WorldScript::Source::LocalPeeking,
+            .object = p_Ref.m_pObj, .shared = p_Source != WorldScript::Source::LocalPresentation,
             .source = p_Source, .storyTrack = p_Track, .storyStage = p_Stage
         };
         strncpy_s(s_Watched.name, p_Name, _TRUNCATE);
@@ -6177,6 +6306,8 @@ void SdkWorld::FindDoors() {
         }
         else if (p_Source == WorldScript::Source::ProgressFlag)
             m_MissionFlags.push_back({ p_Ref, p_Ref, Hash::Crc32("OnTrue") });
+        else if (p_Source == WorldScript::Source::LocalPresentation)
+            s_LocalPresentation.insert(p_Ref.m_pObj);
 
         return s_Watched.key;
     };
@@ -6187,6 +6318,49 @@ void SdkWorld::FindDoors() {
     ForEachSceneEntity([&](uint64_t p_Key, const ZEntityRef& p_Ref, const ScenePlacement& p_Placement) {
         if ((s_Single && p_Ref.QueryInterface(s_Single)) || (s_Double && p_Ref.QueryInterface(s_Double)))
             m_Doors[p_Key] = { p_Ref, false, false };
+
+        if (void* s_Native = s_BodyContainer ? p_Ref.QueryInterface(s_BodyContainer) : nullptr;
+            s_Native && s_Native == p_Ref.GetEntity() && s_Containers.insert(s_Native).second)
+            m_BodyContainers.emplace(p_Key, BodyContainer { p_Ref, s_Native });
+
+        if (p_Placement.blueprint && p_Placement.blueprint->IsTemplateEntityBlueprintFactory()) {
+            auto* s_Template = static_cast<ZTemplateEntityBlueprintFactory*>(p_Placement.blueprint);
+            if (s_Template->m_pTemplateEntityBlueprint && s_Template->m_pTemplateEntityBlueprint->pinConnections.size())
+                s_Instances.push_back({ p_Key, p_Ref, s_Template });
+        }
+
+        if (s_HasType(p_Ref, s_Sequence))
+            s_Sequences.try_emplace(p_Ref.m_pObj, p_Key, p_Ref);
+        if (s_HasType(p_Ref, s_Director))
+            s_Directors.emplace_back(p_Key, p_Ref);
+
+        if (s_HasType(p_Ref, s_TrackGroup)) {
+            const auto* s_Target = reinterpret_cast<const ZEntityRef*>(PropertyAddress(p_Ref, "m_targetEntity"));
+            if (s_Target && (s_HasType(*s_Target, s_HeroStandIn) || s_HasType(*s_Target, s_HeroCamera))) {
+                ZEntityRef s_Parent = p_Ref.GetLogicalParent();
+                for (int i = 0; s_Parent && i < 8; ++i, s_Parent = s_Parent.GetLogicalParent()) {
+                    if (s_HasType(s_Parent, s_Sequence)) {
+                        s_HeroSequences.insert(s_Parent.m_pObj);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (s_Condition && s_HasType(p_Ref, s_Volume))
+            if (void* s_Test = p_Ref.QueryInterface(s_Condition))
+                s_Volumes.try_emplace(s_Test, p_Key);
+
+        if (s_Condition && (s_HasType(p_Ref, s_Condition) || s_HasType(p_Ref, s_Poll))) {
+            const auto s_UseVolume = [&](const ZEntityRef& p_Source) {
+                if (s_HasType(p_Source, s_Volume))
+                    if (void* s_Test = p_Source.QueryInterface(s_Condition))
+                        s_PolledVolumes.insert(s_Test);
+            };
+            if (const auto* s_ValueRef = reinterpret_cast<const ZEntityRef*>(PropertyAddress(p_Ref, "m_rValueEntity")))
+                s_UseVolume(*s_ValueRef);
+            ForEachEntityInProperty(p_Ref, "m_aValues", s_UseVolume);
+        }
 
         if (const auto s_It = s_Actions.find(p_Ref.m_pObj); s_It != s_Actions.end()) {
             if (p_Placement.localPlayerOnly)
@@ -6264,7 +6438,7 @@ void SdkWorld::FindDoors() {
         }
 
         if (s_Blueprint == MissionGraph::c_FocusedInteraction)
-            s_WatchSignal(p_Key, p_Ref, WorldScript::Source::LocalPeeking, "local focused interaction");
+            s_WatchSignal(p_Key, p_Ref, WorldScript::Source::LocalPresentation, "local focused interaction");
 
         if (!p_Placement.localPlayerOnly) {
             if (const auto s_Speaker = ConversationSpeaker(p_Ref, p_Placement.blueprint))
@@ -6290,10 +6464,186 @@ void SdkWorld::FindDoors() {
         }
     });
 
+    for (const void* s_Object : s_HeroSequences)
+        if (const auto s_SequenceRef = s_Sequences.find(s_Object); s_SequenceRef != s_Sequences.end())
+            s_WatchSignal(s_SequenceRef->second.first, s_SequenceRef->second.second, WorldScript::Source::LocalPresentation, "hero or camera sequence");
+    for (const auto& [s_Key, s_DirectorRef] : s_Directors) {
+        bool s_Local = false;
+        ForEachEntityInProperty(s_DirectorRef, "m_aSequences", [&](const ZEntityRef& p_Sequence) {
+            s_Local |= s_HeroSequences.contains(p_Sequence.m_pObj);
+        });
+        if (s_Local)
+            s_WatchSignal(s_Key, s_DirectorRef, WorldScript::Source::LocalPresentation, "hero or camera sequence director");
+    }
+
+    const auto s_BindPresence = [&](void* p_Test, uint64_t p_Key, MissionPresence::Kind p_Kind) -> PresenceBinding* {
+        if (!MissionPresence::Register(p_Test, p_Kind))
+            return nullptr;
+        auto& s_Binding = m_Presence[Mix(p_Key, 0xB001) | 1];
+        s_Binding.condition = p_Test;
+        s_Binding.kind = p_Kind;
+        return &s_Binding;
+    };
+
+    for (void* s_Test : s_PolledVolumes)
+        if (const auto s_Zone = s_Volumes.find(s_Test); s_Zone != s_Volumes.end())
+            s_BindPresence(s_Test, s_Zone->second, MissionPresence::Kind::Volume);
+
+    // Stock interaction templates commonly forward Started/Completed from a nested subaction
+    // without exposing that action's interface on the outer entity.
+    const auto s_ActionForOutput = [&](const auto& p_Find, const ZEntityRef& p_Ref, ZEntityBlueprintFactoryBase* p_Factory,
+        const ZString& p_Pin, int p_Depth) -> const void* {
+        if (!p_Ref || p_Depth >= 8)
+            return nullptr;
+        if (s_Actions.contains(p_Ref.m_pObj))
+            return p_Ref.m_pObj;
+        if (auto* s_Action = s_ActionType ? static_cast<ZHM5Action*>(p_Ref.QueryInterface(s_ActionType)) : nullptr) {
+            ZEntityRef s_Native;
+            s_Action->GetID(s_Native);
+            return s_Native.m_pObj;
+        }
+        if (!p_Factory || !p_Factory->IsTemplateEntityBlueprintFactory())
+            return nullptr;
+
+        const auto* s_Template = static_cast<ZTemplateEntityBlueprintFactory*>(p_Factory)->m_pTemplateEntityBlueprint;
+        if (!s_Template)
+            return nullptr;
+        for (const auto& s_Pin : s_Template->outputPinForwardings) {
+            if (s_Pin.toID != s_Template->rootEntityIndex || s_Pin.fromID < 0 ||
+                static_cast<size_t>(s_Pin.fromID) >= s_Template->subEntities.size() || s_Pin.toPinName != p_Pin)
+                continue;
+            if (const void* s_Action = p_Find(p_Find, ZEntityRef(p_Factory->GetSubEntity(p_Ref.m_pObj, s_Pin.fromID)),
+                p_Factory->GetSubEntityBlueprint(s_Pin.fromID), s_Pin.fromPinName, p_Depth + 1))
+                return s_Action;
+        }
+        return nullptr;
+    };
+
+    for (const auto& s_Instance : s_Instances) {
+        const auto& s_Template = *s_Instance.factory->m_pTemplateEntityBlueprint;
+        const size_t s_Count = s_Template.subEntities.size();
+        const auto s_Valid = [s_Count](const SEntityTemplatePinConnection& p_Link) {
+            return p_Link.fromID >= 0 && p_Link.toID >= 0 &&
+                static_cast<size_t>(p_Link.fromID) < s_Count && static_cast<size_t>(p_Link.toID) < s_Count;
+        };
+        const auto s_Key = [&](size_t p_Index) {
+            const uint64_t s_Id = s_Template.subEntities[p_Index].entityId;
+            return (s_Instance.key ^ s_Id) * 0x100000001B3ull + 0x9E3779B97F4A7C15ull;
+        };
+        struct Node {
+            ZEntityRef ref;
+            void* condition = nullptr;
+            const void* action = nullptr;
+            bool value = false;
+        };
+        std::vector<Node> s_Nodes(s_Count);
+        std::vector<MissionGraph::Flow> s_Flow(s_Count);
+
+        for (size_t i = 0; i < s_Count; ++i) {
+            auto& s_Node = s_Nodes[i];
+            s_Node.ref = ZEntityRef(s_Instance.factory->GetSubEntity(s_Instance.ref.m_pObj, static_cast<int>(i)));
+            if (!s_Node.ref)
+                continue;
+            if (s_Condition)
+                s_Node.condition = s_Node.ref.QueryInterface(s_Condition);
+            s_Node.value = s_HasType(s_Node.ref, s_Value);
+            if (s_LocalPresentation.contains(s_Node.ref.m_pObj)) {
+                s_Flow[i] = MissionGraph::Flow::LocalPresentation;
+                continue;
+            }
+            if (s_Node.value)
+                s_Flow[i] = MissionGraph::Flow::Predicate;
+            if (auto* s_Action = s_ActionType ? static_cast<ZHM5Action*>(s_Node.ref.QueryInterface(s_ActionType)) : nullptr) {
+                ZEntityRef s_Native;
+                s_Action->GetID(s_Native);
+                s_Node.action = s_Native.m_pObj;
+                s_Flow[i] = MissionGraph::Flow::Action;
+            }
+        }
+
+        std::vector<MissionGraph::Connection> s_Links;
+        std::unordered_map<uint64_t, uint8_t> s_FocusedFlags;
+        std::vector<bool> s_Resets(s_Count);
+        for (const auto& s_Link : s_Template.pinConnections) {
+            if (!s_Valid(s_Link))
+                continue;
+            const size_t s_From = s_Link.fromID, s_To = s_Link.toID;
+            if (s_Flow[s_From] != MissionGraph::Flow::LocalPresentation && !s_Nodes[s_From].action) {
+                s_Nodes[s_From].action = s_ActionForOutput(s_ActionForOutput, s_Nodes[s_From].ref,
+                    s_Instance.factory->GetSubEntityBlueprint(s_Link.fromID), s_Link.fromPinName, 0);
+                if (s_Nodes[s_From].action)
+                    s_Flow[s_From] = MissionGraph::Flow::Action;
+            }
+            if (s_Link.toPinName == "In" && s_Flow[s_To] == MissionGraph::Flow::Other)
+                s_Flow[s_To] = MissionGraph::Flow::Relay;
+            if (s_Flow[s_To] != MissionGraph::Flow::LocalPresentation ||
+                WorldScript::LocalPresentationInput(Hash::Crc32(s_Link.toPinName.c_str(), s_Link.toPinName.size())))
+                s_Links.push_back({ s_From, s_To });
+
+            if (s_Link.toPinName == "SetFalse" || s_Link.toPinName == "SetValue" || s_Link.toPinName == "Toggle")
+                s_Resets[s_To] = true;
+            if (s_Flow[s_From] != MissionGraph::Flow::LocalPresentation || !s_Nodes[s_To].value)
+                continue;
+            const uint64_t s_Pair = (static_cast<uint64_t>(s_From) << 32) | s_To;
+            if (s_Link.fromPinName == "OnEntered" && s_Link.toPinName == "SetTrue")
+                s_FocusedFlags[s_Pair] |= 1;
+            else if (s_Link.fromPinName == "OnLeft" && s_Link.toPinName == "SetFalse")
+                s_FocusedFlags[s_Pair] |= 2;
+        }
+
+        const auto s_Private = MissionGraph::LocalSources(s_Flow, s_Links);
+        for (const auto& s_Link : s_Template.pinConnections)
+            if (s_Valid(s_Link) && s_Private[s_Link.fromID] && s_Flow[s_Link.fromID] == MissionGraph::Flow::Action)
+                if (const void* s_Action = s_ActionForOutput(s_ActionForOutput, s_Nodes[s_Link.fromID].ref,
+                    s_Instance.factory->GetSubEntityBlueprint(s_Link.fromID), s_Link.fromPinName, 0))
+                    s_LocalActions.insert(s_Action);
+
+        std::unordered_set<size_t> s_Focused;
+        for (const auto& [s_Pair, s_Edges] : s_FocusedFlags) {
+            const size_t s_Node = static_cast<uint32_t>(s_Pair);
+            if (s_Edges == 3 && !s_Private[s_Node] &&
+                s_BindPresence(s_Nodes[s_Node].condition, s_Key(s_Node), MissionPresence::Kind::Value)) {
+                s_Focused.insert(s_Node);
+                MissionPresence::RegisterOutput(s_Nodes[s_Node].ref.m_pObj, s_Nodes[s_Node].condition);
+            }
+        }
+
+        for (const auto& s_Link : s_Template.pinConnections) {
+            if (!s_Valid(s_Link))
+                continue;
+            const bool s_Enter = s_Link.fromPinName == "OnTrue";
+            if (!s_Enter && s_Link.fromPinName != "OnFalse")
+                continue;
+
+            const size_t s_From = s_Link.fromID, s_To = s_Link.toID;
+            const auto& s_Source = s_Nodes[s_From];
+            const auto& s_Target = s_Nodes[s_To];
+            if (!s_Source.condition || !s_Target.ref || s_Private[s_To] || s_LocalPresentation.contains(s_Target.ref.m_pObj))
+                continue;
+
+            const auto s_Zone = s_Volumes.find(s_Source.condition);
+            const bool s_Focus = s_Focused.contains(s_From);
+            const bool s_Set = s_Target.value && (s_Link.toPinName == "SetTrue" || s_Link.toPinName == "SetFalse");
+            const bool s_Read = s_Focus && s_Link.toPinName == "Poll" && s_HasType(s_Target.ref, s_Poll);
+            if ((!s_Focus && s_Zone == s_Volumes.end()) || (!s_Set && !s_Read))
+                continue;
+
+            const uint64_t s_SourceKey = s_Focus ? s_Key(s_From) : s_Zone->second;
+            if (auto* s_Binding = s_BindPresence(s_Source.condition, s_SourceKey, s_Focus ? MissionPresence::Kind::Value : MissionPresence::Kind::Volume)) {
+                s_Binding->inputs.push_back({ s_Target.ref, Hash::Crc32(s_Link.toPinName.c_str(), s_Link.toPinName.size()), s_Enter });
+
+                // A latched flag records a completed step for late joiners even after everyone leaves.
+                if (s_Enter && s_Link.toPinName == "SetTrue" && !s_Resets[s_To] &&
+                    !m_ScriptRefs.contains(Mix(s_Key(s_To), 0xAC71) | 1))
+                    s_WatchSignal(s_Key(s_To), s_Target.ref, WorldScript::Source::ProgressFlag, "presence milestone");
+            }
+        }
+    }
+
     for (auto& [s_Key, s_Door] : m_Doors)
         s_Door.known = ReadDoorOpen(s_Door.ref, s_Door.open);
 
-    // Doors have their own sync. The peeping templates move the local player and camera.
+    // Doors have their own sync. A private action's authored playback runs only on its own player.
     for (auto& s_Watched : s_Watch) {
         if (s_LocalActions.contains(s_Watched.object))
             s_Watched.shared = false;
@@ -6312,6 +6662,10 @@ void SdkWorld::FindDoors() {
         if (m_Trace)
             m_Trace("script: " + std::to_string(s_Watch.size()) + " interactions and mission entities found in the scene, " +
                 std::to_string(s_Shared) + " of a kind that is shared with the partner");
+        if (m_Trace)
+            m_Trace("script: " + std::to_string(m_Presence.size()) + " shared presence predicates, " +
+                std::to_string(s_LocalActions.size()) + " local presentation actions, " +
+                std::to_string(m_BodyContainers.size()) + " native body containers");
     }
 
     WorldScript::SetWatched(std::move(s_Watch));
@@ -6686,6 +7040,15 @@ void SdkWorld::OnPeerMissionEvent(const std::string& p_Name, const std::string& 
 }
 
 void SdkWorld::OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) {
+    if (p_Name == "Coop_Presence") {
+        WorldScript::Fired s_Presence;
+        if (m_InScene && WorldScript::Shared() && WorldScript::Decode(p_Data, s_Presence) &&
+            s_Presence.pin == WorldScript::PinId("OnValue") && s_Presence.kind == WorldScript::Value_Bool &&
+            m_PendingPresence.size() < 1024)
+            m_PendingPresence.emplace_back(s_Presence.key, s_Presence.bits != 0);
+        return;
+    }
+
     if (p_Name == "Coop_Story") {
         uint64_t s_Key = 0;
         std::istringstream s_In(p_Data);
@@ -6749,8 +7112,20 @@ void SdkWorld::QueuePeerMissionAction(const std::string& p_Name, const std::stri
 
 void SdkWorld::BeginWorldSync(bool p_Host) {
     m_WorldHost = p_Host;
+    m_PresenceSynced = true;
+    for (auto& [s_Key, s_Binding] : m_Presence)
+        s_Binding.state.sent = false;
     m_OutgoingEvents.clear();
     m_BackItemSentAt = -100.0;
+}
+
+void SdkWorld::EndWorldSync() {
+    m_PresenceSynced = false;
+    MissionPresence::ClearPeers();
+    m_PendingPresence.clear();
+    for (const auto& [s_Key, s_Binding] : m_Presence)
+        if (s_Binding.state.peer)
+            m_PendingPresence.emplace_back(s_Key, false);
 }
 
 void SdkWorld::CollectWorldSnapshot(coop::WorldSnapshot& p_Out) const {
@@ -7646,6 +8021,9 @@ void SdkWorld::UpdateScriptSync() {
     if (s_Have && !m_DoorsFound)
         FindDoors();
 
+    if (s_Have && m_DoorsFound)
+        UpdateMissionPresence();
+
     if (s_Have && WorldScript::Shared() && m_Now >= m_NextMissionFlagScan) {
         m_NextMissionFlagScan = m_Now + 0.1;
 
@@ -7692,6 +8070,43 @@ void SdkWorld::UpdateScriptSync() {
         BlackBox::Note("script", "sent %s of %016llx to partner", WorldScript::PinName(s_Fired.pin).c_str(),
             static_cast<unsigned long long>(s_Fired.key));
     }
+}
+
+void SdkWorld::UpdateMissionPresence() {
+    const bool s_Share = WorldScript::Shared();
+
+    for (auto& [s_Key, s_Binding] : m_Presence) {
+        const bool s_Local = MissionPresence::ReadLocal(s_Binding.condition, s_Binding.kind);
+        s_Binding.state.local = s_Local;
+        if (m_PresenceSynced && s_Share && s_Binding.state.TakeLocal(s_Local))
+            Tell("Coop_Presence", WorldScript::Encode({ s_Key, WorldScript::PinId("OnValue"), WorldScript::Value_Bool, s_Local ? 1u : 0u }));
+    }
+
+    if (!m_PresenceSynced || !s_Share) {
+        m_PendingPresence.clear();
+        for (const auto& [s_Key, s_Binding] : m_Presence)
+            if (s_Binding.state.peer)
+                m_PendingPresence.emplace_back(s_Key, false);
+    }
+
+    const WorldScript::ReplayScope s_Replay;
+    for (const auto& [s_Key, s_Active] : m_PendingPresence) {
+        const auto s_It = m_Presence.find(s_Key);
+        if (s_It == m_Presence.end())
+            continue;
+
+        auto& s_Binding = s_It->second;
+        if (s_Binding.state.peer == s_Active)
+            continue;
+
+        const bool s_Edge = s_Binding.state.SetPeer(s_Active);
+        MissionPresence::SetPeer(s_Binding.condition, s_Active);
+        if (s_Edge)
+            for (const auto& s_Input : s_Binding.inputs)
+                if (s_Input.entered == s_Active)
+                    SignalMissionPin(s_Input.target, s_Input.pin, {}, true);
+    }
+    m_PendingPresence.clear();
 }
 
 void SdkWorld::RememberScriptPin(const WorldScript::Fired& p_Pin) {

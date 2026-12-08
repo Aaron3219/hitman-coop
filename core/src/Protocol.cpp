@@ -644,6 +644,9 @@ void MsgBody::Write(ByteWriter& w) const {
     w.U8(static_cast<uint8_t>(change.phase));
     WriteTransform(w, change.xf);
     w.Bool(change.dead);
+
+    if (change.phase == BodyPhase::Hidden)
+        w.U64(change.container);
 }
 
 bool MsgBody::Read(ByteReader& r) {
@@ -654,7 +657,8 @@ bool MsgBody::Read(ByteReader& r) {
         return false;
 
     change.phase = static_cast<BodyPhase>(s_Phase);
-    return true;
+    change.container = 0;
+    return change.phase != BodyPhase::Hidden || r.U64(change.container);
 }
 
 void MsgAlerts::Write(ByteWriter& w) const {

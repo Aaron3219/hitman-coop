@@ -11,7 +11,7 @@ public:
     const BodyChange& Latest() const { return m_Latest; }
 
     bool ConfirmHidden(BodyChange p_Body) {
-        if (m_ConfirmedHidden)
+        if (m_ConfirmedHidden && (!p_Body.container || m_Latest.container == p_Body.container))
             return false;
 
         m_ConfirmedHidden = true;

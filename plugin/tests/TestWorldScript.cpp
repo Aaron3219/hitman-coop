@@ -1,4 +1,5 @@
 #include "MissionGraph.h"
+#include "MissionPresence.h"
 #include "TestFramework.h"
 #include "WorldScript.h"
 
@@ -34,7 +35,7 @@ TEST(Script_PeekingInputStaysLocal) {
     int s_Peeking;
     CHECK(MissionGraph::LocalPlayerOnly(MissionGraph::c_PeepingHelper));
     CHECK(MissionGraph::LocalPlayerOnly(MissionGraph::c_Peephole));
-    SetWatched({ { .object = &s_Peeking, .key = 1, .source = Source::LocalPeeking } });
+    SetWatched({ { .object = &s_Peeking, .key = 1, .source = Source::LocalPresentation } });
     CHECK(!BlocksReplay(&s_Peeking, PinId("Enter")));
     {
         ReplayScope s_Replay;
@@ -55,8 +56,8 @@ TEST(Script_FocusedInteractionsKeepTheLocalHeroAndCamera) {
     CHECK(MissionGraph::LocalPlayerOnly(MissionGraph::c_DubaiServerTerminal));
     CHECK(MissionGraph::LocalPlayerOnly(MissionGraph::c_IngramPhotoSetpiece));
     SetWatched({
-        { .object = &s_Camera, .key = 1, .source = Source::LocalPeeking },
-        { .object = &s_Terminal, .key = 2, .source = Source::LocalPeeking },
+        { .object = &s_Camera, .key = 1, .source = Source::LocalPresentation },
+        { .object = &s_Terminal, .key = 2, .source = Source::LocalPresentation },
         { .object = &s_Progress, .key = 3, .shared = true, .source = Source::ProgressFlag }
     });
     const ReplayScope s_Replay;
@@ -66,6 +67,41 @@ TEST(Script_FocusedInteractionsKeepTheLocalHeroAndCamera) {
     CHECK(Restorable({ 3, PinId("OnTrue") }));
     CHECK(!Restorable({ 2, PinId("Activated") }));
     Clear();
+}
+
+TEST(Script_AnActionThatStartsHeroPlaybackThroughARelayStaysLocal) {
+    using MissionGraph::Flow;
+    const Flow s_Nodes[] { Flow::Action, Flow::Relay, Flow::Relay, Flow::LocalPresentation, Flow::Action, Flow::Other, Flow::Predicate };
+    const MissionGraph::Connection s_Links[] { { 0, 1 }, { 1, 2 }, { 2, 1 }, { 2, 3 }, { 4, 5 }, { 6, 2 } };
+    const auto s_Local = MissionGraph::LocalSources(s_Nodes, s_Links);
+    CHECK(s_Local[0]);
+    CHECK(!s_Local[4]);
+    CHECK(s_Local[6]);
+
+    int s_Sequence, s_WorldAnimation;
+    SetWatched({
+        { .object = &s_Sequence, .key = 1, .source = Source::LocalPresentation },
+        { .object = &s_WorldAnimation, .key = 2, .shared = true }
+    });
+    CHECK(!BlocksReplay(&s_Sequence, PinId("Start")));
+    {
+        const ReplayScope s_Replay;
+        CHECK(BlocksReplay(&s_Sequence, PinId("Start")));
+        CHECK(!BlocksReplay(&s_WorldAnimation, PinId("Start")));
+    }
+    Clear();
+}
+
+TEST(Script_PresenceRemainsSatisfiedAsEitherPlayerEntersAndLeaves) {
+    MissionPresence::State s_Zone;
+    CHECK(s_Zone.SetPeer(true));
+    CHECK(s_Zone.Active() && !s_Zone.TakeLocal(false));
+    CHECK(s_Zone.TakeLocal(true));
+    CHECK(!s_Zone.SetPeer(false));
+    CHECK(s_Zone.Active());
+    CHECK(s_Zone.TakeLocal(false));
+    CHECK(!s_Zone.Active());
+    CHECK(!s_Zone.TakeLocal(false));
 }
 
 TEST(Script_ConversationStartsWithoutWaitingForNearbyPromptState) {

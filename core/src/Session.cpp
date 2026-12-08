@@ -1255,6 +1255,7 @@ void Session::OnSyncChanged(bool p_Synced) {
         m_RemoteAvatarShown = false;
     }
 
+    m_World.EndWorldSync();
     m_World.ResetItems();
     m_World.ResetBodySync();
     m_World.ClearRemoteOutfit();

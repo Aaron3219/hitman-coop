@@ -83,6 +83,7 @@ public:
     virtual void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) { OnPeerMissionEvent(p_Name, p_Data); }
     virtual void OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) { OnPeerWorldEvent(p_Name, p_Data); }
     virtual void BeginWorldSync(bool /*p_Host*/) {}
+    virtual void EndWorldSync() {}
     virtual void CollectWorldSnapshot(WorldSnapshot& /*p_Out*/) const {}
 
     // Scene items our player took or put back since the last call (see ItemChange).
