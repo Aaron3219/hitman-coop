@@ -94,9 +94,10 @@ namespace {
         // MITIGATION for RC-E (docs/rc-e-standin-render-node.md): the render thread's decal processor
         // read a render node the scene clear had freed, on loading a mission again after leaving it
         // to the menu (+0x13009e1 reading 0x62 on 3.300.0, +0x12f6ab1 on Epic). The stand-in, which
-        // the mod spawns and the clear does not delete, asked for it. Removing the cause needs the
-        // stand-in deleted before the clear, which needs the game's own way of taking an actor off
-        // the actor manager first.
+        // the mod spawns and the clear does not delete, asked for it. PARTIAL: the reload still
+        // crashes next in the actor manager on the same stand-in (+0x16dc48, 3.300.0). Removing the
+        // cause needs the stand-in deleted before the clear, which needs the game's own way of
+        // taking an actor off the actor manager first.
         { "reload decal guard", c_DecalNodeInstall, CrashGuards::c_DecalNodePatchLength, Kind::DecalNode },
     };
 

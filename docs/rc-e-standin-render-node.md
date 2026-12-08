@@ -1,8 +1,11 @@
 # RC-E: crash on loading a mission again after leaving it to the menu
 
-Status (2026-12-08): **mitigated, not fixed.** The crash is stopped by the "reload decal guard" in
-`plugin/Src/CrashGuards.cpp`. The cause is still there. This document records what is known, so the
-deeper analysis can pick up from here without repeating the work.
+Status (2026-12-08): **not fixed; the reload still crashes.** The "reload decal guard" in
+`plugin/Src/CrashGuards.cpp` stops the first crash (the decal processor), but in the verification run the
+game crashed 5 s later in the actor manager on the same left-over stand-in (see "Second crash" below).
+The cause is still there, and only removing it (deleting the stand-in before the scene clear) will end
+the crashes. This document records what is known, so the deeper analysis can pick up from here without
+repeating the work.
 
 Addresses are Steam 3.300.0 RVAs (`HITMAN3.exe+...`) unless marked otherwise.
 
@@ -43,7 +46,7 @@ Evidence:
 3. Crash batches named index 74459 first, then 58564, then 58621 (58717 in a run with ~97 puppets).
    74459 also appears in the Epic crashes, so it is a deterministic object of the first Dartmoor load.
 
-## The mitigation in place
+## The partial mitigation in place
 
 `Kind::DecalNode` / `BuildDecalNodeGuard` (`plugin/Src/CrashGuardCode.h`, `CrashGuards.cpp`) patches the
 16 bytes at the processor's read:
@@ -66,11 +69,32 @@ reported as `freedDecalNodes` in the test channel status. **A hit means the caus
 
 What it does not do:
 
+- **It does not stop the reload crash.** The game crashes next in the actor manager (below).
 - The stand-in and its stale renderable still outlive the clear. Only the decal read is covered; any
   other reader of that stale render index is not.
 - Only a **null** node is caught. A node index that was freed and then handed out again to another
   object would be a live, wrong node: the drop would then remove that object's decals. Not observed.
 - Epic and other builds: covered only if the same bytes are there (pattern not verified on Epic).
+
+## Second crash (found with the guard in place)
+
+Verification run, 2026-12-08 23:35, Steam 3.300.0, automated Dartmoor -> menu -> Dartmoor with the test
+bot (Session's own NPC ranges):
+
+- The guard installed ("game patches: 9 of 9 (... reload decal guard on ...)") and fired once during the
+  second load: `reload decal guard skipped 1 decal drops for a freed render node`.
+- 5 s later, still in level state 4, the game crashed at `+0x16dc48` reading `0x18`: `mov rbx,[rax+18h]`
+  with rax = 0, in the actor manager function `+0x16dab1` (one of the "remove an actor" candidates
+  below), called from `+0xf1736c` (function `+0xf17220`).
+- r14 = rcx = `0x1BA413C30`, which the log names as the stand-in actor spawned in the first Dartmoor
+  load ("partner | spawned, actor ID 113 actor 00000001BA413C30"). Through the clear and the second
+  load the mod's trace shows it with ID 113 and an empty actor slot.
+
+So the left-over stand-in has at least two readers on the next load: the decal system (through its
+geometry renderable) and the actor manager (through the actor itself). Guarding each reader is chasing
+symptoms with no known end; the stand-in has to be gone before the clear. `+0x16dab1` reaching the
+stand-in may also be a lead for the next steps below: it is code that walks actors the manager still
+knows about after the clear.
 
 ## The root fix that was tried: delete the stand-in before the clear
 
@@ -157,4 +181,8 @@ Alternative at the origin, not investigated: spawn the stand-in so the scene own
 brick or entity the clear deletes), so the game's own clear removes it.
 
 When the stand-in is deleted before every clear, remove the reload decal guard and restart guard 2's
-retired-actor check (`CrashGuards::RetireActor`), and confirm `freedDecalNodes` stays 0 on the reload.
+retired-actor check (`CrashGuards::RetireActor`), and confirm `freedDecalNodes` stays 0 on the reload and
+that the reload no longer crashes at `+0x16dc48` either.
+
+The run tooling (automated reload script, reversing helpers) and the run folders with logs and dumps
+are kept outside the repository, in the local handoff folder `local/scene-resource-lifetimes/`.
