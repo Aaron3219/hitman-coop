@@ -437,7 +437,7 @@ private:
         }
     };
     bool Admit(RateGate& p_Gate, double p_Now, double p_PerSecond, double p_Burst);
-    RateGate m_ChatGate, m_MarkGate, m_EventGate, m_WorldEventGate;
+    RateGate m_ChatGate, m_MarkGate, m_EventGate, m_WorldEventGate, m_VoiceGate;
     uint32_t m_FloodDropped = 0;
     double m_FloodToldAt = -100.0;
 

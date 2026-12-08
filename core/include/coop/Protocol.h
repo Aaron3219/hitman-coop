@@ -19,7 +19,7 @@ namespace coop {
 //     join it (it would share NPCs by other rules), and updates itself.
 // 22: body handling has its own ordered state and position stream.
 // 23: the host restores mission state when the peer becomes ready.
-constexpr uint32_t kProtocolVersion = 24;
+constexpr uint32_t kProtocolVersion = 25;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;

@@ -13,13 +13,13 @@
 // its script stayed where it was, and whichever game ran the NPC, the mission was stuck (a target
 // who never spoke again after the NDA was signed, 0.13.95).
 //
-// Each replay targets the matching entity in the partner's scene. Authored camera, conversation
-// and story signals run the game's own completion or playback inputs.
+// Each replay targets the matching entity in the partner's scene. The voice of a
+// conversation and the state changes made by its script have separate lifetimes.
 namespace WorldScript {
 
 enum class Source {
     Action, Pickup, LevelObjective, Objective, Breadcrumb, CameraScan, CameraHack,
-    Conversation, ProgressFlag, StoryState, LocalPresentation
+    Conversation, Narrator, ProgressFlag, StoryState, MissionValue, StoryReveal, LocalPresentation
 };
 
 enum class StoryTrack { None, StaffEscort, Butler, Ingram, Count };
@@ -112,6 +112,9 @@ ValueKind KindOf(const char* p_TypeName);
 bool MightWatch(void* p_Object);
 void OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName, bool p_Input);
 bool BlocksReplay(void* p_Object, uint32_t p_Pin);
+void StartPeerVoice(void* p_Object, bool p_Narration);
+void StopPeerVoice(void* p_Object);
+bool BlocksPeerVoiceOutput(void* p_Object, uint32_t p_Pin);
 
 struct Fired {
     uint64_t key = 0;
@@ -123,6 +126,7 @@ std::string Encode(const Fired& p_Fired);
 bool Decode(const std::string& p_Text, Fired& p_Out);
 // What our player set off since the last call (the game's main thread).
 bool Take(std::vector<Fired>& p_Out);
+bool IsVoice(const Fired& p_Fired);
 bool Restorable(const Fired& p_Fired);
 
 enum class Replay { Missing, Skip, Input, Output };

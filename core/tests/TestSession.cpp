@@ -1598,6 +1598,22 @@ TEST(Session_WorldEventsUseTheCurrentMissionRunAndArriveInOrder) {
     CHECK((d.clientWorld.peerWorldEvents == std::vector<std::string> { "Coop_Pin:from the current run" }));
 }
 
+TEST(Session_LiveDialogueHasItsOwnWorldEventBudget) {
+    Duo d(30);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+
+    for (int i = 0; i < 300; ++i)
+        d.client.SendWorldEvent("Coop_Presence", "zone");
+    d.client.SendWorldEvent("Coop_Voice", "line");
+
+    d.Step(0.5);
+    CHECK(d.host.Status().floodDropped > 0);
+    CHECK(std::ranges::count(d.hostWorld.peerWorldEvents, "Coop_Voice:line") == 1);
+}
+
 TEST(Session_ItemChangesReachPeer) {
     Duo d(30);
     d.HostLoads(c_Miami, 0);

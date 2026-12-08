@@ -126,6 +126,125 @@ TEST(Script_ConversationStartsWithoutWaitingForNearbyPromptState) {
     Clear();
 }
 
+TEST(Script_OnlySharedActionOutcomesTravel) {
+    int s_Local, s_Shared;
+    SetWatched({
+        { .object = &s_Local, .key = 1, .source = Source::Action },
+        { .object = &s_Shared, .key = 2, .shared = true, .source = Source::Action }
+    });
+
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    for (const uint32_t s_Pin : { PinId("Started"), PinId("PromptExecuted"), PinId("SwipeActivated"), PinId("NamedAnimationMarker") }) {
+        OnPin(&s_Shared, s_Pin, Value_None, 0, nullptr, false);
+        CHECK(PrepareReplay({ 2, s_Pin }, s_Name, s_Target) == Replay::Skip);
+        CHECK(!Restorable({ 2, s_Pin }));
+    }
+
+    OnPin(&s_Local, PinId("Completed"), Value_None, 0, nullptr, false);
+    OnPin(&s_Shared, PinId("Completed"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Sent;
+    REQUIRE(Take(s_Sent) && s_Sent.size() == 1);
+    CHECK(s_Sent[0].key == 2 && s_Sent[0].pin == PinId("Completed"));
+    CHECK(Restorable(s_Sent[0]));
+    CHECK(PrepareReplay({ 1, PinId("Completed") }, s_Name, s_Target) == Replay::Skip);
+    Clear();
+}
+
+TEST(Script_EachLineAndNarrationHasItsOwnLiveCue) {
+    int s_Line1, s_Line2, s_Narration;
+    const std::vector<Watched> s_Watched {
+        { .object = &s_Line1, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Line2, .key = 2, .shared = true, .source = Source::Conversation },
+        { .object = &s_Narration, .key = 3, .shared = true, .source = Source::Narrator }
+    };
+    SetWatched(s_Watched);
+    OnPin(&s_Line1, PinId("OnStart"), Value_None, 0, nullptr, false);
+    OnPin(&s_Line1, PinId("OnCompleted"), Value_None, 0, nullptr, false);
+    OnPin(&s_Line2, PinId("OnStart"), Value_None, 0, nullptr, false);
+    OnPin(&s_Narration, PinId("OnUnlocked"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Sent;
+    REQUIRE(Take(s_Sent) && s_Sent.size() == 3);
+
+    SetWatched(s_Watched);
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    for (size_t i = 0; i < s_Sent.size(); ++i) {
+        CHECK(s_Sent[i].key == i + 1);
+        CHECK(IsVoice(s_Sent[i]) && !Restorable(s_Sent[i]));
+        CHECK(PrepareReplay(s_Sent[i], s_Name, s_Target) == Replay::Input);
+        CHECK(s_Target == (i == 2 ? PinId("Trigger") : PinId("Start")));
+    }
+    Clear();
+}
+
+TEST(Script_PeerPlaybackDoesNotAdvanceTheLocalDialogueGraph) {
+    int s_Peer, s_Local, s_Narrator;
+    SetWatched({
+        { .object = &s_Peer, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Local, .key = 2, .shared = true, .source = Source::Conversation },
+        { .object = &s_Narrator, .key = 3, .shared = true, .source = Source::Narrator }
+    });
+    StartPeerVoice(&s_Peer, false);
+    CHECK(BlocksPeerVoiceOutput(&s_Peer, PinId("OnStart")));
+    CHECK(!BlocksPeerVoiceOutput(&s_Local, PinId("OnCompleted")));
+    CHECK(!BlocksPeerVoiceOutput(&s_Peer, PinId("AudioDone")));
+    CHECK(BlocksPeerVoiceOutput(&s_Peer, PinId("OnCompleted")));
+    CHECK(!BlocksPeerVoiceOutput(&s_Peer, PinId("OnStart")));
+
+    StartPeerVoice(&s_Narrator, true);
+    CHECK(BlocksPeerVoiceOutput(&s_Narrator, PinId("OnUnlocked")));
+    CHECK(BlocksPeerVoiceOutput(&s_Narrator, PinId("AudioDone")));
+    CHECK(!BlocksPeerVoiceOutput(&s_Narrator, PinId("AudioDone")));
+    Clear();
+}
+
+TEST(Script_DialogueEffectsAndStoryRevealRestoreNativeState) {
+    int s_Value, s_Stage, s_Reveal;
+    const std::vector<Watched> s_Watched {
+        { .object = &s_Value, .key = 1, .shared = true, .source = Source::MissionValue },
+        { .object = &s_Stage, .key = 2, .shared = true, .source = Source::StoryState },
+        { .object = &s_Reveal, .key = 3, .shared = true, .source = Source::StoryReveal }
+    };
+    SetWatched(s_Watched);
+    OnPin(&s_Value, PinId("OnValue"), Value_Bool, 1, "bool", false);
+    OnPin(&s_Value, PinId("OnValue"), Value_Bool, 0, "bool", false);
+    OnPin(&s_Stage, PinId("OnCurrent"), Value_None, 0, nullptr, false);
+    OnPin(&s_Reveal, PinId("OnTrue"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Sent;
+    REQUIRE(Take(s_Sent) && s_Sent.size() == 4);
+    CHECK(s_Sent[0].bits == 1 && s_Sent[1].bits == 0);
+
+    SetWatched(s_Watched);
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    CHECK(!Restorable({ 1, PinId("OnValue"), Value_None }));
+    CHECK(PrepareReplay({ 1, PinId("OnValue"), Value_None }, s_Name, s_Target) == Replay::Skip);
+    const uint32_t s_Inputs[] { PinId("SetValue"), PinId("SetValue"), PinId("SetCurrent"), PinId("Unlock") };
+    for (size_t i = 0; i < s_Sent.size(); ++i) {
+        CHECK(Restorable(s_Sent[i]) && !IsVoice(s_Sent[i]));
+        CHECK(PrepareReplay(s_Sent[i], s_Name, s_Target) == Replay::Input && s_Target == s_Inputs[i]);
+    }
+    Clear();
+}
+
+TEST(Script_SharedEffectsFollowAuthoredRelaysAndStopAtPrivatePlayback) {
+    using MissionGraph::Flow;
+    const Flow s_Nodes[] {
+        Flow::Other, Flow::Relay, Flow::Predicate, Flow::Predicate,
+        Flow::LocalPresentation, Flow::Predicate, Flow::Other, Flow::Predicate
+    };
+    const MissionGraph::Connection s_Links[] {
+        { 0, 1 }, { 1, 2 }, { 2, 1 }, { 2, 3 }, { 1, 4 }, { 4, 5 }, { 1, 6 }, { 6, 7 }
+    };
+    const size_t s_Origins[] { 0 };
+    const auto s_Effects = MissionGraph::SharedEffects(s_Nodes, s_Links, s_Origins);
+    CHECK(s_Effects[2]);
+    CHECK(s_Effects[3]);
+    CHECK(!s_Effects[5]);
+    CHECK(!s_Effects[7]);
+}
+
 TEST(Script_StoryDoesNotReturnToTheStaffAfterTheEscort) {
     int s_StaffEscort, s_StaffDone, s_StoryFlag;
     SetWatched({

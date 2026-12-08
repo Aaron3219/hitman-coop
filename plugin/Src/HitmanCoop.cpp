@@ -2534,6 +2534,8 @@ static void NoteScriptPin(const ZEntityRef& p_Entity, uint32_t p_PinId, const ZO
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data) {
     if (p_PinId == WorldScript::PinId("OnFalse") && MissionPresence::SuppressFalse(p_Entity.m_pObj))
         return HookResult<bool>(HookAction::Return(), false);
+    if (WorldScript::BlocksPeerVoiceOutput(p_Entity.m_pObj, p_PinId))
+        return HookResult<bool>(HookAction::Return(), false);
     NoteScriptPin(p_Entity, p_PinId, p_Data, false);
     return HookResult<bool>(HookAction::Continue());
 }
@@ -2542,6 +2544,8 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalInputPin, ZEntityRef p_Entity, ui
     if (WorldScript::BlocksReplay(p_Entity.m_pObj, p_PinId))
         return HookResult<bool>(HookAction::Return(), false);
 
+    if (!WorldScript::Replaying() && p_PinId == WorldScript::PinId("Start"))
+        WorldScript::StopPeerVoice(p_Entity.m_pObj);
     NoteScriptPin(p_Entity, p_PinId, p_Data, true);
     return HookResult<bool>(HookAction::Continue());
 }

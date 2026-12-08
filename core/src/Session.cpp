@@ -1075,8 +1075,13 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 break;
 
             if (s_Event.epoch) {
-                if (s_Event.epoch == m_Epoch && IsSynced() && Admit(m_WorldEventGate, p_Now, 60.0, 256.0))
-                    m_World.OnPeerWorldEvent(s_Event.name, s_Event.json);
+                if (s_Event.epoch == m_Epoch && IsSynced()) {
+                    const bool s_Allowed = s_Event.name == "Coop_Voice"
+                        ? Admit(m_VoiceGate, p_Now, 24.0, 64.0)
+                        : Admit(m_WorldEventGate, p_Now, 60.0, 256.0);
+                    if (s_Allowed)
+                        m_World.OnPeerWorldEvent(s_Event.name, s_Event.json);
+                }
 
                 break;
             }

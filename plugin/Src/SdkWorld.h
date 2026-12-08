@@ -495,6 +495,12 @@ public:
     float m_PinTestYaw = 0.f; // test: puppets are put down turned by this many degrees
     // The script sync (WorldScript.h): the level's interactions by their place in the scene.
     std::unordered_map<uint64_t, ZEntityRef> m_ScriptRefs;
+    struct VoiceEmitter {
+        void* object;
+        bool narration;
+    };
+    std::unordered_map<uint64_t, VoiceEmitter> m_VoiceEmitters;
+    std::unordered_map<uint64_t, ZEntityRef> m_ObservedStages;
     std::unordered_map<const void*, uint64_t> m_ItemSpawnerKeys;
     std::unordered_map<uint64_t, ZEntityRef> m_ItemSpawners;
     std::unordered_set<uint64_t> m_SpawnerPickups;
@@ -528,6 +534,8 @@ public:
         ZEntityRef source;
         uint32_t pin = 0;
         bool active = false;
+        const char* property = "m_bValue";
+        bool sendsValue = false;
     };
     std::vector<MissionFlag> m_MissionFlags;
     double m_NextMissionFlagScan = 0.0;
@@ -555,6 +563,12 @@ public:
         bool restoring = false;
     };
     std::deque<PendingMissionAction> m_PendingMissionActions;
+    struct PendingVoice {
+        WorldScript::Fired pin;
+        double until;
+    };
+    std::deque<PendingVoice> m_PendingVoices;
+    std::vector<WorldScript::Fired> m_OutgoingVoices;
     TResourcePtr<ZTemplateEntityFactory> m_ItemRepository;
     std::unordered_map<std::string, uint64_t> m_LocalQuestItems;
     std::unordered_map<std::string, uint64_t> m_ToldQuestItems;
@@ -568,8 +582,9 @@ public:
     void CompletePeerQuestPickup(const PendingMissionAction& p_Action);
     bool ApplyPeerQuestItem(PendingMissionAction& p_Action);
     void UpdateScriptSync();
-    bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring = false);
+    bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring = false, bool p_Voice = false);
     void QueuePeerMissionAction(const std::string& p_Name, const std::string& p_Data, bool p_Restoring);
+    void UpdatePeerVoices();
     void UpdatePeerMissionActions();
     double m_NextNpcTable = 0.0;
     void NoteNpcTable();

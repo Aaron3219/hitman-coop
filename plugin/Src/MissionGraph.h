@@ -47,6 +47,34 @@ inline std::vector<bool> LocalSources(std::span<const Flow> p_Nodes, std::span<c
     return s_Sources;
 }
 
+// Follow authored continuations from an action or a line of dialogue to the
+// values it changes. Private playback is a boundary for both directions.
+inline std::vector<bool> SharedEffects(std::span<const Flow> p_Nodes, std::span<const Connection> p_Connections,
+    std::span<const size_t> p_Origins) {
+    std::vector<bool> s_Effects(p_Nodes.size()), s_Seen(p_Nodes.size());
+    std::vector<std::vector<size_t>> s_Outgoing(p_Nodes.size());
+    std::vector<size_t> s_Pending(p_Origins.begin(), p_Origins.end());
+    for (const auto& s_Link : p_Connections)
+        if (s_Link.from < p_Nodes.size() && s_Link.to < p_Nodes.size())
+            s_Outgoing[s_Link.from].push_back(s_Link.to);
+
+    while (!s_Pending.empty()) {
+        const size_t s_Node = s_Pending.back();
+        s_Pending.pop_back();
+        if (s_Node >= p_Nodes.size() || s_Seen[s_Node] || p_Nodes[s_Node] == Flow::LocalPresentation)
+            continue;
+        s_Seen[s_Node] = true;
+        for (const size_t s_Target : s_Outgoing[s_Node]) {
+            if (p_Nodes[s_Target] == Flow::Predicate)
+                s_Effects[s_Target] = true;
+            if (p_Nodes[s_Target] == Flow::Relay || p_Nodes[s_Target] == Flow::Predicate)
+                s_Pending.push_back(s_Target);
+        }
+    }
+
+    return s_Effects;
+}
+
 inline constexpr uint64_t c_PeepingHelper = 0x00B1A420D1C26192;
 inline constexpr uint64_t c_Peephole = 0x00D99F82CAD76FB0;
 inline constexpr uint64_t c_FocusedInteraction = 0x0037F9D1F087FDA0;
@@ -55,20 +83,17 @@ inline constexpr uint64_t c_DubaiServerTerminal = 0x001C6B2362B2064A;
 inline constexpr uint64_t c_IngramPhotoSetpiece = 0x00E2F94A06763E36;
 inline constexpr uint64_t c_DubaiScenario = 0x006DE61CDCE4C98D;
 inline constexpr uint64_t c_ActorOneLiner = 0x0059C4DA2C277B37;
-inline constexpr uint64_t c_OneLinerSpeaker = 0x77F07362B4C322CB;
 inline constexpr uint64_t c_Opportunity = 0x00F0DE6F7BD2126A;
 inline constexpr uint64_t c_OpportunityTracked = 0xEFF872E2C5A6F284;
 inline constexpr uint64_t c_OpportunityHintTracked = 0xDD12BBBB71E6B79F;
+inline constexpr uint64_t c_OpportunityUnlocked = 0x25848D6C2CD1A7CD;
+inline constexpr uint64_t c_IntelSpeech = 0x00604782EE75F282;
+inline constexpr uint64_t c_IntelSpeechEntity = 0x14FD3A954B47ED78;
 inline constexpr uint64_t c_IngramPhotoReady = 0x3265B3D6B7AB1DE3;
 inline constexpr uint64_t c_IngramPhotoTaken = 0x9E7F710685015252;
 inline constexpr uint64_t c_IngramPhotoSpawner = 0xE9DD9ED2F547079F;
 inline constexpr const char* c_IngramPhoto = "da0891c0-f599-4581-808f-7f1527c8f97f";
-inline constexpr std::array<uint64_t, 6> c_IngramLines {
-    0xBEF49A40ACC6AB0D, 0x8E77BDC27EE15F06, 0x9789D4832B8BB44D,
-    0xCE35AC499AA5F3CA, 0x8CA030FB77427F8D, 0x536E9D4C67723D5C
-};
 inline constexpr uint64_t c_DialogLine = 0x00DE2ABB239AEA06;
-inline constexpr uint64_t c_DialogSpeaker = 0x342D3F1994B78C4E;
 inline constexpr uint64_t c_StateTemplate = 0x00C361CD02B71F1E;
 inline constexpr uint64_t c_StateEntity = 0x101C483D6AC6D733;
 inline constexpr uint64_t c_DartmoorScenario = 0x0061ABD80908FB2A;
