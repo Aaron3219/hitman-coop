@@ -5,6 +5,8 @@ Both players always need the same version.
 
 ## Unreleased
 
+- Release the stand-in's scene factories when the next map or menu is allocated, so the game can
+  unmount the previous mission's packages. Keep the factories during an in-place mission restart.
 - Mitigated a crash when the partner puts away their camera. The partner's stand-in skips the
   camera model and both players can still use their own cameras. Showing the camera again needs
   a safe way to retire the game's interaction reference before destroying the stand-in's copy.

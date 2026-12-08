@@ -1194,6 +1194,8 @@ void HitmanCoop::UpdateLoadStage(double p_Now) {
     }
 
     m_Test.Trace("level: state " + std::to_string(s_State));
+    if (m_Test.Enabled() || CoopLog::Level() >= coop::LogLevel::Debug)
+        m_World.TraceSceneLifetime(("level " + std::to_string(s_State)).c_str());
 
     if (!m_Session)
         return;
@@ -2484,6 +2486,8 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSc
 
     Logger::Info("[HitmanCoop] Loading {} with bricks: {}", s_Scene.scene, s_BrickList.empty() ? "none" : s_BrickList);
     m_Test.Trace("scene: loading " + s_Scene.scene + (s_Restart ? " (restart)" : "") + " bricks [" + s_BrickList + "]");
+    if (m_Test.Enabled() || CoopLog::Level() >= coop::LogLevel::Debug)
+        m_World.TraceSceneLifetime("load entry");
     m_World.OnSceneLoading(s_Scene);
     return HookResult<bool>(HookAction::Continue());
 }
@@ -2566,6 +2570,8 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bo
     m_Test.Trace(std::string("scene: clearing (") + (p_FullyUnloadScene ? "full" : "for a rebuild") + ")");
     BlackBox::Note("scene", "clearing %s (%s), in mission %d", m_World.CurrentScene().scene.c_str(), p_FullyUnloadScene ? "full" : "rebuild",
         s_InMission ? 1 : 0);
+    if (m_Test.Enabled() || CoopLog::Level() >= coop::LogLevel::Debug)
+        m_World.TraceSceneLifetime("clear entry");
 
     if (m_Session && m_World.IsInScene())
         m_Session->OnLocalSceneUnloaded();

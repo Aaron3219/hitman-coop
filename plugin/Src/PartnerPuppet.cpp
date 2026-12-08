@@ -1,4 +1,5 @@
 #include "PartnerPuppet.h"
+#include "FactoryLifetime.h"
 
 #include <algorithm>
 #include <cmath>
@@ -81,12 +82,17 @@ ZEntityRef PartnerPuppet::Spawn(TResourcePtr<ZTemplateEntityFactory>& p_Factory,
 PartnerPuppet::Load PartnerPuppet::Request(const TraceFn& p_Trace) {
     m_Trace = p_Trace;
 
+    if (!m_Factories) {
+        auto& s_Factories = m_Factories.emplace();
+        s_Factories.scene = Globals::Hitman5Module->m_pEntitySceneContext->m_SceneConfig.m_ridSceneFactory.GetID();
+    }
+
     struct Item { TResourcePtr<ZTemplateEntityFactory>* factory; ZRuntimeResourceID id; const char* name; };
     const Item s_Items[] = {
-        { &m_SpatialFactory, ResId<"[modules:/zspatialentity.class].pc_entitytype">, "spatial" },
-        { &m_PatrolFactory, ResId<"[modules:/zpatrolbehaviorentity.class].pc_entitytype">, "patrol behaviour" },
-        { &m_PromoterFactory, ResId<"[modules:/zbehaviorpromoterentity.class].pc_entitytype">, "behaviour promoter" },
-        { &m_LookAtFactory, ResId<"[modules:/zactorlookatentity.class].pc_entitytype">, "actor look-at" },
+        { &m_Factories->spatial, ResId<"[modules:/zspatialentity.class].pc_entitytype">, "spatial" },
+        { &m_Factories->patrol, ResId<"[modules:/zpatrolbehaviorentity.class].pc_entitytype">, "patrol behaviour" },
+        { &m_Factories->promoter, ResId<"[modules:/zbehaviorpromoterentity.class].pc_entitytype">, "behaviour promoter" },
+        { &m_Factories->lookAt, ResId<"[modules:/zactorlookatentity.class].pc_entitytype">, "actor look-at" },
     };
 
     Load s_Result = Load::Ready;
@@ -114,9 +120,9 @@ PartnerPuppet::Load PartnerPuppet::Request(const TraceFn& p_Trace) {
 }
 
 bool PartnerPuppet::BuildSlot(Slot& p_Slot) {
-    p_Slot.target = Spawn(m_SpatialFactory, "HitmanCoopPartnerTarget");
-    p_Slot.patrol = Spawn(m_PatrolFactory, "HitmanCoopPartnerPatrol");
-    p_Slot.promoter = Spawn(m_PromoterFactory, "HitmanCoopPartnerPromoter");
+    p_Slot.target = Spawn(m_Factories->spatial, "HitmanCoopPartnerTarget");
+    p_Slot.patrol = Spawn(m_Factories->patrol, "HitmanCoopPartnerPatrol");
+    p_Slot.promoter = Spawn(m_Factories->promoter, "HitmanCoopPartnerPromoter");
 
     if (!p_Slot.target || !p_Slot.patrol || !p_Slot.promoter)
         return false;
@@ -140,6 +146,9 @@ bool PartnerPuppet::BuildSlot(Slot& p_Slot) {
 }
 
 bool PartnerPuppet::Attach(ZEntityRef p_Actor, const coop::Transform& p_At, const TraceFn& p_Trace) {
+    if (!m_Factories)
+        return false;
+
     m_Trace = p_Trace;
     m_Actor = p_Actor;
 
@@ -150,8 +159,8 @@ bool PartnerPuppet::Attach(ZEntityRef p_Actor, const coop::Transform& p_At, cons
         }
     }
 
-    m_LookTarget = Spawn(m_SpatialFactory, "HitmanCoopPartnerLook");
-    m_LookAt = Spawn(m_LookAtFactory, "HitmanCoopPartnerLookAt");
+    m_LookTarget = Spawn(m_Factories->spatial, "HitmanCoopPartnerLook");
+    m_LookAt = Spawn(m_Factories->lookAt, "HitmanCoopPartnerLookAt");
 
     if (m_LookAt && m_LookTarget) {
         TArray<TEntityRef<ZActor>> s_Actors;
@@ -237,6 +246,15 @@ void PartnerPuppet::Forget() {
 
     m_Attached = false;
     m_Paused = false;
+}
+
+bool PartnerPuppet::RetireFactories(uint64_t p_CurrentScene, bool p_SceneAllocated) {
+    if (!m_Factories || !FactoryLifetime::CanRelease(m_Factories->scene, p_CurrentScene, p_SceneAllocated))
+        return false;
+
+    m_Factories.reset();
+    m_LastReport.clear();
+    return true;
 }
 
 bool PartnerPuppet::Steer(

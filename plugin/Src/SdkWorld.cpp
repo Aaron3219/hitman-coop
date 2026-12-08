@@ -11,6 +11,8 @@
 #include "BoneProbe.h"
 #include "StandInItems.h"
 #include "BodyStorage.h"
+#include "ActorRegistry.h"
+#include "FactoryLifetime.h"
 
 #include "coop/GameEvents.h"
 #include "coop/Math.h"
@@ -120,6 +122,47 @@ void SdkWorld::OnSceneLoading(const coop::SceneDesc& p_Scene) {
     m_GlowColouredAt = -100.0;
 }
 
+void SdkWorld::TraceSceneLifetime(const char* p_Phase) const {
+    if (const auto* s_Manager = Globals::ActorManager) {
+        const auto& s_Enabled = s_Manager->m_aEnabledActorIds;
+        const std::span s_Ids(s_Enabled.data(), std::min(s_Enabled.size(), s_Enabled.capacity()));
+        const auto& s_Actors = s_Manager->m_aActors;
+        const auto s_Missing = ActorRegistry::Check(s_Ids, std::size(s_Actors),
+            [&](size_t p_Id) { return s_Actors[p_Id].m_pInterfaceRef != nullptr; });
+        const auto* s_StandInSlot = m_LastStandInRuntimeId >= 0 && static_cast<size_t>(m_LastStandInRuntimeId) < std::size(s_Actors)
+            ? s_Actors[m_LastStandInRuntimeId].m_pInterfaceRef : nullptr;
+        CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: stand-in ID %d slot %p enabled %d; enabled IDs %zu empty %u (first %d) invalid %u",
+            p_Phase, m_LastStandInRuntimeId, static_cast<const void*>(s_StandInSlot),
+            std::ranges::find(s_Ids, m_LastStandInRuntimeId) != s_Ids.end(),
+            s_Ids.size(), s_Missing.empty, s_Missing.firstEmpty, s_Missing.invalid);
+    }
+
+    const auto* s_Resources = Globals::ResourceContainer ? *Globals::ResourceContainer : nullptr;
+    if (!s_Resources)
+        return;
+
+    const auto s_TraceResource = [&](const char* p_Name, int p_Index) {
+        if (p_Index < 0 || static_cast<size_t>(p_Index) >= s_Resources->m_resources.size())
+            return;
+
+        const auto& s_Resource = s_Resources->m_resources[p_Index];
+        CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: %s index %d package %d status %d refs %ld",
+            p_Phase, p_Name, p_Index, static_cast<int>(s_Resource.packageId), static_cast<int>(s_Resource.status), s_Resource.refCount);
+    };
+
+    const auto s_TraceClass = [&](const char* p_Name, const ZRuntimeResourceID& p_Id) {
+        const auto s_Class = s_Resources->m_indices.find(p_Id);
+        if (s_Class != s_Resources->m_indices.end())
+            s_TraceResource(p_Name, s_Class->second.val);
+    };
+    s_TraceClass("perceptibility class blueprint", ResId<"[modules:/zactoraiperceptibilitydisable.class].pc_entityblueprint">);
+    s_TraceClass("patrol class factory", ResId<"[modules:/zpatrolbehaviorentity.class].pc_entitytype">);
+    if (m_UnseenFactories) {
+        s_TraceResource("unseen blueprint", m_UnseenFactories->blueprint.m_nResourceIndex.val);
+        s_TraceResource("unseen factory", m_UnseenFactories->factory.m_nResourceIndex.val);
+    }
+}
+
 void SdkWorld::OnSceneCleared() {
     // The scene owns every entity in it, including our stand-in. Deleting it here instead left the
     // game holding a freed actor (crash at +0x60a58c on Restart Mission, 3.280.0); see CrashGuards.
@@ -191,9 +234,6 @@ void SdkWorld::OnSceneCleared() {
     m_Partner = {};
     m_PartnerAi = {};
     m_PartnerUnseen = {};
-    // m_AiFactories and m_UnseenFactories stay loaded: Restart Mission rebuilds the mission with our entities still
-    // in it, and releasing their factories here freed them under it (crash at +0x322e91 when the
-    // rebuild switched the freed "unseen" modifier on again, 3.280.0).
     m_PartnerActor = nullptr;
     m_RigBody = m_RigAnimator = m_RigSkeleton = nullptr;
     GamePause::Forget();
@@ -722,6 +762,9 @@ void SdkWorld::UpdatePartnerGlow(bool p_Show) {
 }
 
 bool SdkWorld::UpdateSceneState() {
+    if (!m_InScene)
+        RetireSceneFactories();
+
     if (!m_SceneLoading || m_InScene)
         return false;
 
@@ -868,19 +911,40 @@ constexpr const char* c_PartnerUnseenJson = "{\"tempHash\":\"00C0FFEE4A0D0003\",
 
 }
 
-// Each template is loaded once and its factories kept for good: released, the entity's data went
-// with them and the game crashed reading the freed names, and a restart keeps the entities from
-// before it in the rebuilt mission.
-ZEntityRef SdkWorld::SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, QnFactories& p_Keep) {
-    if (!p_Keep.loaded) {
-        if (!SDK()->LoadQnEntity(ZString(std::string_view(p_Json)), p_Keep.blueprint, p_Keep.factory))
-            return {};
+void SdkWorld::RetireSceneFactories() {
+    const auto* s_Context = Globals::Hitman5Module ? Globals::Hitman5Module->m_pEntitySceneContext : nullptr;
+    if (!s_Context)
+        return;
 
-        p_Keep.loaded = true;
+    const bool s_Allocated = s_Context->m_pScene && s_Context->m_LoadingStage >= ESceneLoadingStage::eLoading_SceneAllocated;
+    const uint64_t s_Scene = s_Context->m_SceneConfig.m_ridSceneFactory.GetID();
+    const auto s_Retire = [&](std::optional<QnFactories>& p_Factories, const char* p_Name) {
+        if (p_Factories && FactoryLifetime::CanRelease(p_Factories->scene, s_Scene, s_Allocated)) {
+            // Destroy the factory before the blueprint. Their SDK destructors release the
+            // dependencies, including the class blueprints in the game's mounted packages.
+            p_Factories.reset();
+            CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "retired %s factories after allocating the next scene", p_Name);
+        }
+    };
+    s_Retire(m_AiFactories, "stand-in AI");
+    s_Retire(m_UnseenFactories, "perceptibility");
+    if (m_Puppet.RetireFactories(s_Scene, s_Allocated))
+        CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "retired steering factories after allocating the next scene");
+}
+
+ZEntityRef SdkWorld::SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, std::optional<QnFactories>& p_Keep) {
+    if (!p_Keep) {
+        auto& s_Resources = p_Keep.emplace();
+        s_Resources.scene = Globals::Hitman5Module->m_pEntitySceneContext->m_SceneConfig.m_ridSceneFactory.GetID();
+        if (!SDK()->LoadQnEntity(ZString(std::string_view(p_Json)), s_Resources.blueprint, s_Resources.factory) ||
+            !s_Resources.blueprint || !s_Resources.factory) {
+            p_Keep.reset();
+            return {};
+        }
     }
 
     ZEntityRef s_Entity;
-    Functions::ZEntityManager_NewEntity->Call(Globals::EntityManager, s_Entity, ZString(std::string_view(p_Name)), p_Keep.factory, p_Parent, {}, -1);
+    Functions::ZEntityManager_NewEntity->Call(Globals::EntityManager, s_Entity, ZString(std::string_view(p_Name)), p_Keep->factory, p_Parent, {}, -1);
     return s_Entity;
 }
 
@@ -1062,6 +1126,7 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
 
     m_Partner = s_Entity;
     m_PartnerActor = s_Actor;
+    m_LastStandInRuntimeId = s_Actor->m_nActorRuntimeId;
     CrashGuards::SetActor(s_Actor);
     CrashGuards::SetKnowledge(s_Actor->m_pKnowledge);
     ResetPartnerRig(0.5);
@@ -1081,7 +1146,7 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
     if (m_Trace) {
         char s_Text[128];
         m_StandInChangedAt = m_Now;
-        std::snprintf(s_Text, sizeof(s_Text), "partner: spawned, actor %p entity %p", static_cast<void*>(s_Actor),
+        std::snprintf(s_Text, sizeof(s_Text), "partner: spawned, actor ID %d actor %p entity %p", m_LastStandInRuntimeId, static_cast<void*>(s_Actor),
             static_cast<void*>(s_Entity.m_pObj));
         m_Trace(s_Text);
         m_Trace("partner: stand-in wears " + s_Wear.repositoryId + ", partner's outfit " +

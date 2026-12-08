@@ -73,6 +73,8 @@ if (COOP_BUILD_TESTS)
             tests/TestStandInItems.cpp
             tests/TestWorldScript.cpp
             tests/TestCrashGuards.cpp
+            tests/TestActorRegistry.cpp
+            tests/TestFactoryLifetime.cpp
             Src/WorldScript.cpp
             Src/BlackBox.cpp
             Src/CrashGuards.cpp

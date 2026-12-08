@@ -220,6 +220,7 @@ public:
     // Called by the plugin.
     void OnSceneLoading(const coop::SceneDesc& p_Scene);
     void OnSceneCleared();
+    void TraceSceneLifetime(const char* p_Phase) const;
 
     // Polls whether the local 47 now exists. Returns true on the frame the mission becomes playable.
     bool UpdateSceneState();
@@ -799,15 +800,18 @@ private:
     bool m_GuardOnSpawn = true; // test: off with "noguards", added later with "guards"
     ZEntityRef m_PartnerAi;
     ZEntityRef m_PartnerUnseen;
-    // Their templates, loaded once and kept for good (see SpawnQn, OnSceneCleared).
+    int m_LastStandInRuntimeId = -1; // kept through scene clear to identify the outgoing actor in tests
+    // Keep the installed templates while the engine still owns an instance. A restart can
+    // preserve instances through ClearScene, so clearing our own references is too early.
     struct QnFactories {
+        uint64_t scene = 0;
         TResourcePtr<ZTemplateEntityBlueprintFactory> blueprint;
         TResourcePtr<ZTemplateEntityFactory> factory;
-        bool loaded = false;
     };
-    QnFactories m_AiFactories;
-    QnFactories m_UnseenFactories;
-    static ZEntityRef SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, QnFactories& p_Keep);
+    std::optional<QnFactories> m_AiFactories;
+    std::optional<QnFactories> m_UnseenFactories;
+    void RetireSceneFactories();
+    static ZEntityRef SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, std::optional<QnFactories>& p_Keep);
     int m_PartnerRig = 0; // 0: skeletons not compared yet, 1: compared (m_BoneMap)
     std::vector<int32_t> m_RigParents; // the stand-in's skeleton
     std::vector<int32_t> m_BoneMap;    // its bone -> the partner's 47 bone (empty: the same)

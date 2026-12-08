@@ -2,6 +2,7 @@
 
 #include <array>
 #include <functional>
+#include <optional>
 #include <string>
 
 #include "coop/Protocol.h"
@@ -43,6 +44,7 @@ public:
     }
     // The scene was unloaded and took the helper entities with it.
     void Forget();
+    bool RetireFactories(uint64_t p_CurrentScene, bool p_SceneAllocated);
     bool Attached() const { return m_Attached; }
 
     void SetRepromoteEvery(double p_Seconds) { m_RepromoteEvery = p_Seconds; }
@@ -83,9 +85,12 @@ private:
     double m_RepromoteEvery = 0.6;
     bool m_WasMoving = false;
 
-    // Held for the whole game so each class factory is only loaded once (never reassigned).
-    TResourcePtr<ZTemplateEntityFactory> m_SpatialFactory;
-    TResourcePtr<ZTemplateEntityFactory> m_PatrolFactory;
-    TResourcePtr<ZTemplateEntityFactory> m_PromoterFactory;
-    TResourcePtr<ZTemplateEntityFactory> m_LookAtFactory;
+    struct Factories {
+        uint64_t scene = 0;
+        TResourcePtr<ZTemplateEntityFactory> spatial;
+        TResourcePtr<ZTemplateEntityFactory> patrol;
+        TResourcePtr<ZTemplateEntityFactory> promoter;
+        TResourcePtr<ZTemplateEntityFactory> lookAt;
+    };
+    std::optional<Factories> m_Factories;
 };

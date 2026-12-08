@@ -707,6 +707,7 @@ def scenario_restart(g, r, ctx):
 
     for who, restart in (("local", g.command), ("partner", ctx["partner"].send)):
         epoch, scene = s["epoch"], s["scene"]
+        skipped = s["npc"]["emptyCandidates"]
         start = len(g.log())
         restart("restart")
         r.check(f"{who} restart clears the old scene", g.wait_log(r"scene\s+\| clearing \(", 30, start) is not None)
@@ -715,6 +716,13 @@ def scenario_restart(g, r, ctx):
                    150)
         r.check(f"{who} restart returns to co-op without a crash", g.running() and not os.path.exists(g.cmd + ".crash"),
                 f"epoch {epoch} to {s['epoch']}")
+        r.check(f"{who} restart without the NPC scan guard skipping an actor",
+                s["npc"]["emptyCandidates"] == skipped,
+                f"skip count {skipped} to {s['npc']['emptyCandidates']}")
+        registry = re.findall(r"lifetime\s*\| level (?:7|8|9|10): .* enabled IDs \d+ empty (\d+) \(first -?\d+\) invalid (\d+)",
+                              "\n".join(g.log()[start:]))
+        r.check(f"{who} restart publishes only live enabled actor slots during activation",
+                bool(registry) and all(empty == invalid == "0" for empty, invalid in registry), registry)
         g.shot(f"after-{who}-restart")
 
 
