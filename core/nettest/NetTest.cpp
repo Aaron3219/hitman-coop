@@ -381,8 +381,7 @@ int Run(bool p_Host, const std::string& p_Address, uint16_t p_Port) {
 //   with "at", and the host plays them as puppets), for testing NPC sharing in the real game:
 //   npcwalk [m/s]  they walk 3 m out and back along x, standing 2 s at each end
 //   npcstill       they stand where they are (the default)
-//   npcdrop        stop sending them (as a game that doesn't have them): the host should give
-//                  them their own AI back after 5 s
+//   npcdrop        remove them from the bot's scene so the host can run its local copies
 //   npcback        send them again
 //   npcs           say how many it runs, and the last sync check
 //   quit   leave the session

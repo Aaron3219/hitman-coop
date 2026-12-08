@@ -101,17 +101,21 @@ public:
             p_Out.push_back(s_Npc);
     }
 
-    void SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf) override {
+    void SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override {
         // A puppet whose placing doesn't take (as one whose legs walk it off between placings).
         if (unplaceable.count(p_Id))
             return;
 
         if (auto s_It = npcs.find(p_Id); s_It != npcs.end()) {
             s_It->second.xf = p_Xf;
+            if (p_Root)
+                npcRoots[p_Id] = *p_Root;
             npcPhase[p_Id] = PhaseFromPosition(p_Id, p_Xf.pos);
             ++npcCorrections;
         }
     }
+
+    std::unordered_map<uint64_t, coop::Quat> npcRoots;
 
     void SetNpcPuppet(uint64_t p_Id, bool p_Puppet) override {
         if (p_Puppet)

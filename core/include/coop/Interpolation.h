@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <optional>
 
 #include "Math.h"
 
@@ -90,10 +91,11 @@ public:
     void SetHoldGap(double p_Gap) { m_HoldGap = p_Gap; }
     double Delay() const { return m_Delay; }
 
-    // False until the first snapshot arrives. Call once per frame with increasing p_Now.
-    bool Sample(double p_Now, T& p_Out) {
+    // Advance the playback clock once per frame. Other tracks from the same sender
+    // can sample at this time even when their packets arrive on a different cadence.
+    std::optional<double> PlaybackTime(double p_Now) {
         if (m_Snapshots.empty())
-            return false;
+            return std::nullopt;
 
         const double s_Measured = *std::min_element(m_Offsets.begin(), m_Offsets.end());
 
@@ -114,7 +116,16 @@ public:
 
         m_HasSampled = true;
         m_LastSampleTime = p_Now;
-        const double s_Target = p_Now - m_AppliedOffset - m_Delay;
+        return p_Now - m_AppliedOffset - m_Delay;
+    }
+
+    bool SampleAt(double p_SenderTime, T& p_Out) const {
+        if (m_Snapshots.empty())
+            return false;
+
+        // A sparse track may start on the other side of the sender's 32-bit clock wrap.
+        constexpr double c_ClockSpan = 4294967296.0 / 1000.0;
+        const double s_Target = p_SenderTime + std::round((m_LastSenderTime - p_SenderTime) / c_ClockSpan) * c_ClockSpan;
 
         if (s_Target <= m_Snapshots.front().senderTime) {
             p_Out = m_Snapshots.front().value;
@@ -136,6 +147,11 @@ public:
         // Past the newest snapshot: hold the last one instead of extrapolating into walls.
         p_Out = m_Snapshots.back().value;
         return true;
+    }
+
+    bool Sample(double p_Now, T& p_Out) {
+        const auto s_Time = PlaybackTime(p_Now);
+        return s_Time && SampleAt(*s_Time, p_Out);
     }
 
     void Clear() {

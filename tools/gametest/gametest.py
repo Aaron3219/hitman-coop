@@ -586,12 +586,12 @@ def scenario_npc(g, r, ctx):
     time.sleep(12)
     r.metrics["sync check (standing)"] = g.status()["npc"]["check"]
 
-    # The bot stops sending them: they run their own AI again after 5 s.
+    # The bot removes them from its scene: the local copies can resume.
     before = g.status()["npc"]["puppets"]
     p.send("npcdrop")
     s = g.wait("puppets released", lambda s: s["npc"]["puppets"] < before, 15)
-    r.check("NPCs the partner stops sending get their own AI back", s["npc"]["puppets"] < before, f"{before} -> {s['npc']['puppets']}")
-    r.check("the log says why", g.wait_log(r"no positions from the partner for 5 s", 5, start) is not None)
+    r.check("NPCs removed by their owner get local AI back", s["npc"]["puppets"] < before, f"{before} -> {s['npc']['puppets']}")
+    r.check("the log says why", g.wait_log(r"absent in the owner's game", 5, start) is not None)
     p.send("npcback")
     s = g.wait("puppets again", lambda s: s["npc"]["puppets"] > 0, 15)
     r.check("they become puppets again when the positions come back", s["npc"]["puppets"] > 0, s["npc"])
@@ -924,10 +924,10 @@ def scenario_netsim(r, ctx):
         held = numbers(stats, r"(\d+) held a frame, (\d+) dropped")
         r.metrics["netsim messages held a frame / dropped"] = held
 
-        # The bot stops sending them: the host gives them their own AI back.
+        # A reliable removal releases actors missing from the bot's scene.
         since = len(host_lines())
         partner.send("npcdrop")
-        r.check("netsim: NPCs the bot stops sending get their own AI back", wait_host(r"no positions from the partner for 5 s", 14, since) is not None)
+        r.check("netsim: NPCs removed by their owner get local AI back", wait_host(r"absent in the owner's game", 14, since) is not None)
         since = len(host_lines())
         partner.send("npcback")
         time.sleep(12)

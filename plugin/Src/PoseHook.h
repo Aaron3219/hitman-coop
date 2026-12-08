@@ -2,7 +2,10 @@
 
 #include <cstdint>
 #include <array>
+#include <optional>
 #include <vector>
+
+#include "coop/Math.h"
 
 // Copies skeleton poses between characters, so the partner's stand-in moves exactly like the
 // partner's 47: walking, running, crouching, subduing, killing, climbing, anything.
@@ -51,6 +54,9 @@ void ClearPoseFor(void* p_Animator);
 // Animators whose own pose is recorded (our NPCs near the partner, sent to them), and the latest.
 void SetWatched(const std::vector<void*>& p_Animators);
 bool WatchedPose(void* p_Animator, std::vector<Bone>& p_Out);
+// Capture the visible root cheaply for actors outside the full-pose budget.
+void SetRootSources(const std::vector<void*>& p_Animators);
+std::optional<coop::Quat> RootInFrame(void* p_Animator, const coop::Transform& p_Frame);
 // Diagnostics: an extra target's own first bones (before ours) and its bone count.
     uint32_t NativePoseOf(void* p_Animator, std::vector<Bone>& p_Out);
     void ClearExtraPoses();
@@ -65,6 +71,7 @@ struct Pin {
     void* animator;
     float rot[4];
     float pos[3];
+    std::optional<coop::Quat> animatedRoot;
 };
 // All pins at once, every frame (sorted in place; the vector is left holding the old pins).
 void SetPins(std::vector<Pin>& p_Pins);

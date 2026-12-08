@@ -20,7 +20,7 @@ namespace coop {
 //     join it (it would share NPCs by other rules), and updates itself.
 // 22: body handling has its own ordered state and position stream.
 // 23: the host restores mission state when the peer becomes ready.
-constexpr uint32_t kProtocolVersion = 27;
+constexpr uint32_t kProtocolVersion = 28;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;
@@ -116,6 +116,8 @@ enum NpcFlags : uint8_t {
     NpcFlag_Alive = 1 << 0,
     NpcFlag_Pacified = 1 << 1,
     NpcFlag_StoryScene = 1 << 2,
+    NpcFlag_Absent = 1 << 3,
+    NpcFlag_AnimatedRoot = 1 << 4,
 };
 
 struct NpcState {
@@ -123,6 +125,8 @@ struct NpcState {
     Transform xf;
     uint8_t flags = 0;
     uint8_t tension = 0; // its own alert level (EGameTension) in the lister's game; not sent
+    uint32_t authority = 0;
+    Quat rootRotation;
 
     bool Alive() const { return (flags & NpcFlag_Alive) != 0; }
 };
@@ -215,14 +219,16 @@ struct MsgVictimPose {
 };
 
 // An NPC's skeleton pose, from the game that runs it, for its puppet in the other game. Most of
-// a walking NPC's 231 bones (face, fingers) hardly move, so after a full pose only the bones that
-// changed since what was last sent go (a bit for each bone says which). The receiver keeps the
-// last full pose and lays the changes over it; changes for a pose it hasn't got are dropped
+// a walking NPC's 231 bones (face, fingers) hardly move, so a delta describes the bones that
+// differ from a named full pose. Each delta can be decoded independently of other deltas.
+// Changes for a full pose the receiver hasn't got are dropped
 // until the next full one (sent every couple of seconds, and whenever an NPC is new to the sender).
 struct MsgNpcPose {
     uint32_t epoch = 0;
     uint32_t timeMs = 0;
     uint64_t id = 0;
+    uint32_t authority = 0;
+    uint32_t baseTimeMs = 0;
     bool full = true;
     uint16_t boneCount = 0;         // the whole skeleton's
     Vec3 rootPos, pelvisPos;        // sent to the millimetre
@@ -231,6 +237,7 @@ struct MsgNpcPose {
 
     // Lays this over p_Base (the receiver's last full pose of this NPC). False if it can't be.
     bool ApplyTo(Pose& p_Base) const;
+    bool DecodeAgainst(const Pose& p_Keyframe, uint32_t p_KeyframeTimeMs, Pose& p_Out) const;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -355,9 +362,11 @@ enum NpcOwner : uint8_t {
 struct NpcOwnership {
     uint64_t id = 0;
     uint8_t owner = NpcOwner_Host;
+    uint32_t authority = 0;
+    Transform xf; // the outgoing driver's last position and rotation
 };
 
-constexpr size_t kMaxOwnershipsPerMsg = 96;
+constexpr size_t kMaxOwnershipsPerMsg = 36;
 
 // Host -> client: owners that changed (an NPC not listed yet is the host's). Reliable.
 // Every 10 s, where the sender's game has each NPC it lists (those it runs and those it plays as

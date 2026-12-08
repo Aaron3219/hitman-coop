@@ -63,7 +63,7 @@ public:
 
     // Mission NPCs only; the partner's stand-in must not be listed.
     virtual void ListNpcs(std::vector<NpcState>& p_Out) const = 0;
-    virtual void SetNpcTransform(uint64_t p_Id, const Transform& p_Xf) = 0;
+    virtual void SetNpcTransform(uint64_t p_Id, const Transform& p_Xf, std::optional<Quat> p_Root = {}) = 0;
     virtual void KillNpc(uint64_t p_Id) = 0;
     // The game itself said the NPC was killed here, a moment ago (its Kill event). A world that
     // can't tell says yes.
@@ -142,11 +142,6 @@ struct SessionConfig {
     float ownerClaimRange = 25.f;
     float ownerReleaseRange = 36.f;
     float ownerHostTakeRange = 32.f;
-    // A puppet this far from where it was put, three checks running, runs its own AI for
-    // unfollowTime, doubling each time it happens again up to unfollowTimeMax. 3 m let go 41 of a
-    // session's 64 puppets for being 4 to 5 m off, though the pose pins draw a puppet where the
-    // partner has it whatever its body does; let go for good after 20 s, 70 times (seen in live sessions).
-    float unfollowDrift = 10.f;
     // A death is told once the NPC has read as dead this long (a knock-out reads as dead at first,
     // until the game's Pacify event comes: told as a death, the partner's game killed it), or
     // deathConfirmDown for one already known knocked out or dead at first sight. It is a game's to
@@ -157,15 +152,10 @@ struct SessionConfig {
     double deathConfirm = 0.25;
     double deathConfirmDown = 1.0;
     double killEvidenceWait = 3.0;
-    double unfollowTime = 20.0;
-    double unfollowTimeMax = 160.0;
     // An NPC at this alert level or above stays with the game that runs it (2: agitated, so
     // anything but calm): its search or fight is in that game's AI only, and handed over
     // mid-search it stood where it was with the other game's AI knowing nothing (was 4: alerted).
     uint8_t ownerBusyTension = 2;
-    // A puppet whose stream has stopped this long runs its own AI again (the partner's copy isn't
-    // in their mission yet, or no longer: frozen here it stood or slid where nobody put it).
-    double puppetDataTimeout = 5.0;
     double npcPoseInterval = 1.0 / 12.0;
     // Poses are sent for owned NPCs this near the other player, the nearest this many: an NPC
     // without one walks on its puppet's own legs (its last orders), moonwalking and sliding.
@@ -325,14 +315,17 @@ private:
     void UpdateSharedNpcs(double p_Now);
     void SetOwners(const std::vector<NpcOwnership>& p_Changes);
     void ReconcilePuppets();
-    bool Streaming(uint64_t p_Id) const; // the partner's positions for this NPC are arriving
-    bool Unfollowing(uint64_t p_Id) const; // a puppet that wouldn't stay put, running its own AI a while
+    bool HasRemoteNpc(uint64_t p_Id) const;
     void ReleasePuppets();
     void UpdatePuppets(double p_Now);
     uint8_t MyOwner() const { return m_Role == SessionRole::Client ? NpcOwner_Client : NpcOwner_Host; }
     uint8_t OwnerOf(uint64_t p_Id) const {
         const auto s_It = m_NpcOwner.find(p_Id);
-        return s_It == m_NpcOwner.end() ? static_cast<uint8_t>(NpcOwner_Host) : s_It->second;
+        return s_It == m_NpcOwner.end() ? static_cast<uint8_t>(NpcOwner_Host) : s_It->second.owner;
+    }
+    uint32_t AuthorityOf(uint64_t p_Id) const {
+        const auto s_It = m_NpcOwner.find(p_Id);
+        return s_It == m_NpcOwner.end() ? 0 : s_It->second.version;
     }
     void UpdateAlerts(double p_Now);
     void UpdatePause();
@@ -360,7 +353,6 @@ private:
         uint32_t snapshotsOut = 0, npcsOut = 0, snapshotsIn = 0, npcsIn = 0;
         uint32_t posesOut = 0, posesIn = 0;
         uint32_t posesFullOut = 0, poseBonesOut = 0, posesWaiting = 0; // waiting: changes for a pose we hadn't got
-        uint32_t unfollowing = 0; // puppets that didn't stay where they were put, given their AI back
         uint32_t claims = 0;      // NPCs our 47 hit, taken over from the partner's game
         uint32_t ownerChanges = 0, puppetsOn = 0, puppetsOff = 0, staleReleased = 0;
         // How far puppets had got from where we last put them (their legs keep walking).
@@ -452,14 +444,13 @@ private:
     // NPCs known knocked out in either game (announced once).
     std::unordered_set<uint64_t> m_KnownDown;
     struct SentPose {
-        Pose pose;           // as the partner has it (packed and unpacked, as on the wire)
+        std::vector<uint32_t> keyframe;
         double time = -100.0;
         double fullAt = -100.0;
+        uint32_t keyframeTimeMs = 0;
     };
     std::unordered_map<uint64_t, SentPose> m_PoseSent; // the last pose sent of each NPC we run
     uint32_t m_PoseRound = 0;
-    // A transform stream and its pose stream played back on one delay, the one the worse needs.
-    void PlayPair(SnapshotBuffer& p_Xf, PoseBuffer& p_Pose);
 
     void SendSceneInfo();
     void SendSceneReady(uint32_t p_Epoch);
@@ -506,6 +497,7 @@ private:
     double m_NextAvatarSend = 0.0;
     SnapshotBuffer m_RemoteAvatar;
     PoseBuffer m_RemotePose;
+    std::optional<double> m_RemotePlaybackTime;
     Pose m_PoseScratch;
     uint64_t m_PosesReceived = 0;
     SnapshotBuffer m_VictimXf;
@@ -548,6 +540,8 @@ private:
         Transform xf;
         double time;
         uint8_t flags;
+        Quat rootRotation;
+        uint32_t seenTick;
     };
 
     std::unordered_map<uint64_t, SentNpc> m_NpcSent;        // what the partner last got of the NPCs we run
@@ -555,31 +549,38 @@ private:
     std::vector<NpcState> m_NpcScratch;
 
     // Shared NPCs
-    std::unordered_map<uint64_t, uint8_t> m_NpcOwner; // both: who runs each NPC (absent: the host)
+    struct NpcAuthority { uint8_t owner; uint32_t version; };
+    std::unordered_map<uint64_t, NpcAuthority> m_NpcOwner;
+    struct NpcMotion {
+        Transform xf;
+        std::optional<Quat> root;
+
+        friend NpcMotion Lerp(const NpcMotion& a, const NpcMotion& b, float t) {
+            return { coop::Lerp(a.xf, b.xf, t), a.root && b.root ? std::optional(Nlerp(*a.root, *b.root, t)) : t < 0.5f ? a.root : b.root };
+        }
+    };
     struct Puppet {
         // NPCs are sent only while they move (and every 2 s): a longer gap means it stood still.
-        Puppet() { xf.SetHoldGap(0.6); }
-        SnapshotBuffer xf { 0.2 };
+        Puppet() { motion.SetHoldGap(0.6); }
+        TimedBuffer<NpcMotion> motion { 0.2 };
         PoseBuffer pose { 0.2 };
-        Pose poseNow;               // the stream's latest whole pose (changes laid over the last full one)
+        Pose keyframe;
+        uint32_t keyframeTimeMs = 0;
         uint32_t poseTimeMs = 0;
         bool hasPoseTime = false;
         double lastPose = -100.0;
-        double lastData = -100.0; // when its last position arrived
+        NpcMotion latest;
+        uint32_t motionTimeMs = 0;
+        bool hasMotionTime = false;
+        bool present = false;    // the owner has sent placement, and has not removed it
         Transform placed;         // where we last put it (for the log's drift figure)
         bool hasPlaced = false;
-        int offPlace = 0;           // drift checks in a row it was far from where we put it
         bool posed = false;
-        bool storyScene = false;
     };
     std::unordered_map<uint64_t, double> m_OwnerChangedAt; // host: when each NPC last changed hands
     double m_TickNow = 0.0;                                 // the time of the tick under way
     std::unordered_map<uint64_t, Puppet> m_Puppets;   // NPCs the partner runs, as they stream them
     std::unordered_set<uint64_t> m_Puppeted;          // NPCs the world has as puppets now
-    // Ordinary puppets that don't stay where they're put (on a ladder or a vehicle, for example)
-    // temporarily run locally. Authored scenes keep following the game running the scene.
-    std::unordered_map<uint64_t, double> m_UnfollowingUntil;
-    std::unordered_map<uint64_t, int> m_UnfollowCount; // times each was let go (the next time doubles)
     Transform m_RemoteAvatarLast;
     bool m_HaveRemoteAvatar = false;
     double m_NextOwnerCheck = 0.0;

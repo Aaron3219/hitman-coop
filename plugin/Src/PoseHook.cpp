@@ -1,4 +1,5 @@
 #include "PoseHook.h"
+#include <unordered_map>
 
 #include <Windows.h>
 
@@ -60,6 +61,15 @@ std::atomic<uint32_t> g_PinCorrected { 0 }, g_PinAligned { 0 }, g_PinUnusable { 
 std::atomic<uint32_t> g_PinMaxAngle { 0 }; // hundredths of a degree, since the stats were last read
 std::atomic<uint32_t> g_PinAngles[5] {};     // corrections by angle: <10, 10-45, 45-80, 80-100, 100+ degrees
 
+struct AnimatedRoot {
+    PoseHook::Bone root;
+    float world[16];
+    uint64_t capturedAt = 0;
+};
+std::mutex g_RootMutex;
+std::unordered_map<void*, AnimatedRoot> g_RootSources;
+std::atomic<bool> g_ReadRoots { false };
+
 // Writes p_Rot over p_Bone's rotation, on the same side of the 4D sphere as the rotation already
 // there. q and -q are the same rotation, but the engine blends with the bone's own value, and our
 // sign-normalised copies (smallest-three packing) flipped an NPC upside down.
@@ -107,38 +117,37 @@ bool Rigid(const float p_Rows[4][3]) {
         if (std::fabs(s_Dot(i, i) - 1.f) > 0.05f)
             return false;
 
-    return std::fabs(s_Dot(0, 1)) < 0.05f && std::fabs(s_Dot(0, 2)) < 0.05f && std::fabs(s_Dot(1, 2)) < 0.05f;
+    const float s_Det = p_Rows[0][0] * (p_Rows[1][1] * p_Rows[2][2] - p_Rows[1][2] * p_Rows[2][1]) -
+        p_Rows[0][1] * (p_Rows[1][0] * p_Rows[2][2] - p_Rows[1][2] * p_Rows[2][0]) +
+        p_Rows[0][2] * (p_Rows[1][0] * p_Rows[2][1] - p_Rows[1][1] * p_Rows[2][0]);
+    return std::fabs(s_Det - 1.f) < 0.1f && std::fabs(s_Dot(0, 1)) < 0.05f &&
+        std::fabs(s_Dot(0, 2)) < 0.05f && std::fabs(s_Dot(1, 2)) < 0.05f;
 }
 
 // The world matrix argument as rows (x, y, z axes, position), in the layout it has. Which layout
 // that is is found from the data itself, once, and kept: only a matrix that is rigid and within a
 // few metres of where the character was put counts, so a build that passes something else here
 // never moves a bone.
-bool WorldRows(const void* p_World, const PoseHook::Pin& p_Pin, float p_Rows[4][3]) {
-    float s_Raw[16];
-
-    if (!p_World || !PeekWorld(p_World, s_Raw))
-        return false;
-
-    const auto s_Try = [&](int p_Layout) {
+bool WorldRows(const float* p_Raw, const float* p_Near, float p_Rows[4][3], bool p_CheckLocation) {
+    const auto s_Try = [&](int p_Layout, bool p_RequireNear) {
         const int s_Stride = p_Layout == 1 ? 4 : 3;
 
         for (int i = 0; i < 4; ++i)
             for (int k = 0; k < 3; ++k)
-                p_Rows[i][k] = s_Raw[i * s_Stride + k];
+                p_Rows[i][k] = p_Raw[i * s_Stride + k];
 
-        if (p_Layout == 1 && (std::fabs(s_Raw[3]) > 0.01f || std::fabs(s_Raw[7]) > 0.01f || std::fabs(s_Raw[11]) > 0.01f))
+        if (p_Layout == 1 && (std::fabs(p_Raw[3]) > 0.01f || std::fabs(p_Raw[7]) > 0.01f || std::fabs(p_Raw[11]) > 0.01f))
             return false;
 
-        const float s_X = p_Rows[3][0] - p_Pin.pos[0], s_Y = p_Rows[3][1] - p_Pin.pos[1], s_Z = p_Rows[3][2] - p_Pin.pos[2];
-        return Rigid(p_Rows) && s_X * s_X + s_Y * s_Y + s_Z * s_Z < 36.f;
+        const float s_X = p_Rows[3][0] - p_Near[0], s_Y = p_Rows[3][1] - p_Near[1], s_Z = p_Rows[3][2] - p_Near[2];
+        return Rigid(p_Rows) && (!p_RequireNear || s_X * s_X + s_Y * s_Y + s_Z * s_Z < 36.f);
     };
 
     if (const int s_Known = g_PinLayout.load(std::memory_order_relaxed))
-        return s_Try(s_Known);
+        return s_Try(s_Known, p_CheckLocation);
 
     for (const int s_Layout : { 1, 2 }) {
-        if (s_Try(s_Layout)) {
+        if (s_Try(s_Layout, true)) {
             g_PinLayout.store(s_Layout, std::memory_order_relaxed);
             return true;
         }
@@ -147,19 +156,30 @@ bool WorldRows(const void* p_World, const PoseHook::Pin& p_Pin, float p_Rows[4][
     return false;
 }
 
+DirectX::XMMATRIX WorldMatrix(const float p_Rows[4][3]) {
+    return DirectX::XMMatrixSet(p_Rows[0][0], p_Rows[0][1], p_Rows[0][2], 0.f, p_Rows[1][0], p_Rows[1][1], p_Rows[1][2], 0.f,
+        p_Rows[2][0], p_Rows[2][1], p_Rows[2][2], 0.f, p_Rows[3][0], p_Rows[3][1], p_Rows[3][2], 1.f);
+}
+
 // Moves the root bone so the skeleton stands where the pin says, whatever the character's own
 // transform is this frame: root' = root * wanted * actual^-1 (row vectors, as the engine's).
 void ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_World) {
     using namespace DirectX;
+    float s_Raw[16];
     float s_Rows[4][3];
 
-    if (!WorldRows(p_World, p_Pin, s_Rows)) {
+    if (p_Pin.animatedRoot) {
+        const auto& s_Root = *p_Pin.animatedRoot;
+        const float s_Rotation[] { s_Root.x, s_Root.y, s_Root.z, s_Root.w };
+        WriteRotation(p_Root, s_Rotation);
+    }
+
+    if (!p_World || !PeekWorld(p_World, s_Raw) || !WorldRows(s_Raw, p_Pin.pos, s_Rows, false)) {
         g_PinUnusable.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
-    const XMMATRIX s_Actual = XMMatrixSet(s_Rows[0][0], s_Rows[0][1], s_Rows[0][2], 0.f, s_Rows[1][0], s_Rows[1][1], s_Rows[1][2], 0.f,
-        s_Rows[2][0], s_Rows[2][1], s_Rows[2][2], 0.f, s_Rows[3][0], s_Rows[3][1], s_Rows[3][2], 1.f);
+    const XMMATRIX s_Actual = WorldMatrix(s_Rows);
     XMMATRIX s_Wanted = XMMatrixRotationQuaternion(XMQuaternionNormalize(XMVectorSet(p_Pin.rot[0], p_Pin.rot[1], p_Pin.rot[2], p_Pin.rot[3])));
     s_Wanted.r[3] = XMVectorSet(p_Pin.pos[0], p_Pin.pos[1], p_Pin.pos[2], 1.f);
     XMVECTOR s_Det;
@@ -232,16 +252,27 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
             s_Watched = static_cast<int>(i);
 
     PoseHook::Pin s_Pin;
-    const bool s_Pinned = !s_IsTarget && g_PinCount.load(std::memory_order_relaxed) && g_PinsOn.load(std::memory_order_relaxed) &&
+    const bool s_Pinned = g_PinCount.load(std::memory_order_relaxed) && g_PinsOn.load(std::memory_order_relaxed) &&
         FindPin(p_This, s_Pin);
+    const bool s_ReadRoots = g_ReadRoots.load(std::memory_order_relaxed);
 
-    if (s_Source < 0 && s_Extra < 0 && !s_IsTarget && s_Watched < 0 && !s_Pinned)
+    if (s_Source < 0 && s_Extra < 0 && !s_IsTarget && s_Watched < 0 && !s_Pinned && !s_ReadRoots)
         return;
 
     PoseHook::Bone* s_Bones = nullptr;
     uint32_t s_Count = 0;
 
     if (!ReadablePose(p_Out, s_Bones, s_Count))
+        return;
+
+    if (std::unique_lock s_Lock(g_RootMutex, std::defer_lock); s_ReadRoots && p_World && s_Lock.try_lock()) {
+        if (const auto s_Capture = g_RootSources.find(p_This); s_Capture != g_RootSources.end() && PeekWorld(p_World, s_Capture->second.world)) {
+            s_Capture->second.root = s_Bones[0];
+            s_Capture->second.capturedAt = GetTickCount64();
+        }
+    }
+
+    if (s_Source < 0 && s_Extra < 0 && !s_IsTarget && s_Watched < 0 && !s_Pinned)
         return;
 
     // Pinned and nothing else: its own animation, stood where the pin says. No shared state. Only a
@@ -282,7 +313,7 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
     }
 
     // After the partner's pose is in: the whole skeleton as it stands in the partner's game.
-    if (s_Pinned)
+    if (s_Pinned && !s_IsTarget)
         ApplyPin(s_Bones[0], s_Pin, p_World);
 
     if (s_IsTarget) {
@@ -291,6 +322,8 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
         g_TargetNative.assign(s_Bones, s_Bones + s_Count);
 
         if (!g_HasTargetPose) {
+            if (s_Pinned)
+                ApplyPin(s_Bones[0], s_Pin, p_World);
             CaptureTarget(s_Bones, s_Count, p_World);
             return;
         }
@@ -315,6 +348,8 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
                 std::memcpy(s_Bones[i].pos, s_Source.pos, sizeof(s_Bones[i].pos));
         }
 
+        if (s_Pinned)
+            ApplyPin(s_Bones[0], s_Pin, p_World);
         CaptureTarget(s_Bones, s_Count, p_World);
     }
 }
@@ -540,6 +575,47 @@ void PoseHook::SetTargetMask(const std::vector<uint8_t>& p_Mask) {
 void PoseHook::ClearTargetPose() {
     std::lock_guard s_Lock(g_Mutex);
     g_HasTargetPose = false;
+}
+
+void PoseHook::SetRootSources(const std::vector<void*>& p_Animators) {
+    std::lock_guard s_Lock(g_RootMutex);
+    std::unordered_map<void*, AnimatedRoot> s_Keep;
+    s_Keep.reserve(p_Animators.size());
+    for (void* s_Animator : p_Animators) {
+        if (const auto s_Old = g_RootSources.find(s_Animator); s_Old != g_RootSources.end())
+            s_Keep.try_emplace(s_Animator, s_Old->second);
+        else
+            s_Keep.try_emplace(s_Animator);
+    }
+    g_RootSources.swap(s_Keep);
+    g_ReadRoots.store(!g_RootSources.empty(), std::memory_order_relaxed);
+}
+
+std::optional<coop::Quat> PoseHook::RootInFrame(void* p_Animator, const coop::Transform& p_Frame) {
+    AnimatedRoot s_Root;
+    {
+        std::lock_guard s_Lock(g_RootMutex);
+        const auto s_It = g_RootSources.find(p_Animator);
+        if (s_It == g_RootSources.end() || !s_It->second.capturedAt || GetTickCount64() - s_It->second.capturedAt > 350)
+            return std::nullopt;
+        s_Root = s_It->second;
+    }
+
+    const float s_Pos[] { p_Frame.pos.x, p_Frame.pos.y, p_Frame.pos.z };
+    float s_Rows[4][3];
+    if (!WorldRows(s_Root.world, s_Pos, s_Rows, true))
+        return std::nullopt;
+
+    using namespace DirectX;
+    const XMVECTOR s_Bone = XMLoadFloat4(reinterpret_cast<const XMFLOAT4*>(s_Root.root.rot));
+    if (!std::isfinite(XMVectorGetX(XMVector4LengthSq(s_Bone))) || XMVectorGetX(XMVector4LengthSq(s_Bone)) < 0.1f)
+        return std::nullopt;
+    const XMVECTOR s_Animated = XMQuaternionRotationMatrix(WorldMatrix(s_Rows));
+    const auto& s_Q = p_Frame.rot;
+    const XMVECTOR s_ToLocal = XMVectorSet(-s_Q.x, -s_Q.y, -s_Q.z, s_Q.w);
+    XMFLOAT4 s_Result;
+    XMStoreFloat4(&s_Result, XMQuaternionNormalize(XMQuaternionMultiply(XMQuaternionMultiply(s_Bone, s_Animated), s_ToLocal)));
+    return coop::Quat { s_Result.x, s_Result.y, s_Result.z, s_Result.w };
 }
 
 void PoseHook::SetPins(std::vector<Pin>& p_Pins) {

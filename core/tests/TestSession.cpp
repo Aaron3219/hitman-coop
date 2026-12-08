@@ -485,13 +485,8 @@ TEST(Session_NpcNobodySendsKeepsItsOwnAi) {
 
 static bool HasLogLine(const FakeWorld& w, const std::string& needle);
 
-// A puppet the game won't let us place (seen in game: one went 30 m off while placed every frame)
-// runs its own AI here a while, and is tried as a puppet again after.
-TEST(Session_PuppetThatWontStayPutRunsItsOwnAi) {
-    // The fake world's unplaceable NPC walks its own small circle (5-11 m): the drift limit for that.
-    SessionConfig s_Cfg;
-    s_Cfg.unfollowDrift = 3.f;
-    Duo d(44, s_Cfg, s_Cfg);
+TEST(Session_DriftDoesNotEnableADuplicateNpcDriver) {
+    Duo d(44);
     d.HostLoads(c_Miami, 3);
     d.ClientLoads(c_Miami, 3, 0.f);
     d.hostWorld.player.pos = FakeWorld::Center(0x1000);
@@ -502,20 +497,17 @@ TEST(Session_PuppetThatWontStayPutRunsItsOwnAi) {
     d.Step(1.0);
     CHECK(d.clientWorld.puppets.count(0x1000));
     d.Step(8.0);
-    CHECK(HasLogLine(d.clientWorld, "1001 doesn't stay where it is put"));
-    CHECK(!d.clientWorld.puppets.count(0x1001));
+    CHECK(d.clientWorld.puppets.count(0x1001));
     CHECK(d.clientWorld.puppets.count(0x1000)); // the others stay puppets
 
-    // A while later it is tried again (here it still won't, so it goes back to its own AI).
     d.clientWorld.unplaceable.clear();
-    d.Step(22.0);
+    d.Step(1.0);
     CHECK(d.clientWorld.puppets.count(0x1001));
+    CHECK(Distance(d.hostWorld.npcs.at(0x1001).xf.pos, d.clientWorld.npcs.at(0x1001).xf.pos) < 1.f);
 }
 
 TEST(Session_StoryNpcKeepsTheGameRunningItsScene) {
-    SessionConfig s_Cfg;
-    s_Cfg.unfollowDrift = 3.f;
-    Duo d(45, s_Cfg, s_Cfg);
+    Duo d(45);
     d.HostLoads(c_Miami, 3);
     d.ClientLoads(c_Miami, 3, 0.f);
     d.hostWorld.player.pos = FakeWorld::Center(0x1001);
@@ -614,14 +606,102 @@ TEST(Session_SyncCheckMeasuresHowFarApartTheGamesAre) {
     d.clientWorld.npcs.erase(0x1007);
     d.Step(11.0);
 
-    // (The client soon gives that puppet its own AI back, see Session_PuppetThatWontStayPutRunsItsOwnAi:
-    // the check then names it as run by the client's own AI.)
     s_Report = d.host.Status().npcCheck;
     CHECK_MSG(s_Report.onlyOurs == 1 && s_Report.same == 8, "%zu same, %zu only the host's", s_Report.same, s_Report.onlyOurs);
-    CHECK_MSG(s_Report.worst.find("0000000000001003") != std::string::npos && s_Report.worst.find("their AI runs it") != std::string::npos,
+    CHECK_MSG(s_Report.worst.find("0000000000001003") != std::string::npos && s_Report.worst.find("there a puppet") != std::string::npos,
         "worst: %s", s_Report.worst.c_str());
-    CHECK(HasLogLine(d.clientWorld, "1003 doesn't stay where it is put"));
+    CHECK(d.clientWorld.puppets.contains(0x1003));
     CHECK(HasLogLine(d.hostWorld, "sync check: 9 NPCs in both games"));
+}
+
+TEST(Session_NpcRootRotationTravelsWithoutAFullPoseOrPositionChange) {
+    Duo d(54);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = d.clientWorld.player.pos = FakeWorld::Center(0x1000);
+    auto& s_Actor = d.hostWorld.npcs.at(0x1001);
+    s_Actor.flags |= NpcFlag_AnimatedRoot;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    REQUIRE(d.clientWorld.npcRoots.contains(0x1001));
+    const Vec3 s_At = d.clientWorld.npcs.at(0x1001).xf.pos;
+    s_Actor.rootRotation = Normalize(Quat { 0.f, 0.f, 0.707f, 0.707f });
+    d.Step(0.65, false);
+    CHECK(AngleBetween(d.clientWorld.npcRoots.at(0x1001), s_Actor.rootRotation) < 0.004f);
+    CHECK(Distance(s_At, d.clientWorld.npcs.at(0x1001).xf.pos) < 0.01f);
+}
+
+TEST(Session_ShortDatagramBlackoutKeepsTheNpcWithItsOwner) {
+    Duo d(55);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = d.clientWorld.player.pos = FakeWorld::Center(0x1000);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(1.0);
+    REQUIRE(d.clientWorld.puppets.contains(0x1001));
+    d.net->config.cut = true;
+    d.Step(6.0);
+    CHECK(d.client.Synced() && d.clientWorld.puppets.contains(0x1001));
+    d.net->config.cut = false;
+    d.Step(2.0);
+    CHECK(d.clientWorld.puppets.contains(0x1001));
+    CHECK(Distance(d.hostWorld.npcs.at(0x1001).xf.pos, d.clientWorld.npcs.at(0x1001).xf.pos) < 1.f);
+}
+
+TEST(Session_ARecreatedReplicaResumesFollowingItsOwner) {
+    Duo d(57);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = d.clientWorld.player.pos = FakeWorld::Center(0x1000);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+    REQUIRE(d.clientWorld.puppets.contains(0x1001));
+    const auto s_Actor = d.clientWorld.npcs.at(0x1001);
+    d.clientWorld.npcs.erase(0x1001);
+    d.Step(1.0);
+    CHECK(!d.clientWorld.puppets.contains(0x1001));
+    d.clientWorld.npcs.emplace(0x1001, s_Actor);
+    d.Step(1.0);
+    CHECK(d.clientWorld.puppets.contains(0x1001));
+    CHECK(Distance(d.hostWorld.npcs.at(0x1001).xf.pos, d.clientWorld.npcs.at(0x1001).xf.pos) < 1.f);
+}
+
+TEST(Session_NpcReturningToItsFirstOwnerRejectsThatOwnersOldMotion) {
+    SessionConfig s_Config;
+    s_Config.ownerHoldTime = 0.25;
+    Duo d(56, s_Config, s_Config);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    d.hostWorld.player.pos = d.clientWorld.player.pos = FakeWorld::Center(0x1000);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+    REQUIRE(d.clientWorld.puppets.contains(0x1000));
+
+    d.hostWorld.player.pos = FakeWorld::Center(0x1009);
+    d.Step(3.0);
+    REQUIRE(d.hostWorld.puppets.contains(0x1000));
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.Step(3.0);
+    REQUIRE(d.clientWorld.puppets.contains(0x1000));
+
+    // The address and scene still match after the actor returns to the host.
+    // Give the old authority's motion a fresh timestamp to exercise the authority check.
+    MsgNpcSnapshot s_Old;
+    s_Old.epoch = d.host.Status().epoch;
+    s_Old.timeMs = static_cast<uint32_t>(d.t * 1000.0 + 500.0);
+    s_Old.npcs.push_back({ .id = 0x1000, .xf = { { -500.f, 0.f, 0.f }, {} }, .flags = NpcFlag_Alive });
+    Connection s_PreviousDriver(c_ClientEp, 4000);
+    REQUIRE(s_PreviousDriver.SendUnreliable(MsgType::NpcSnapshot, Encode(s_Old)));
+    std::vector<std::vector<uint8_t>> s_Packets;
+    s_PreviousDriver.Flush(d.t, s_Packets);
+    REQUIRE(s_Packets.size() == 1);
+    REQUIRE(d.net->Open(c_HostEp)->SendTo(c_ClientEp, s_Packets.front().data(), s_Packets.front().size()));
+    d.Step(1.0);
+    CHECK(Distance(d.clientWorld.npcs.at(0x1000).xf.pos, FakeWorld::Center(0x1000)) < 15.f);
 }
 
 // The 10-second health line, and nothing at all when the log is quiet.

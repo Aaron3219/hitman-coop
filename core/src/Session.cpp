@@ -179,6 +179,7 @@ void Session::ResetSceneState() {
 
     m_WasSynced = false;
     m_RemoteAvatar.Clear();
+    m_RemotePlaybackTime.reset();
     m_RemotePose.Clear();
     ResetVictim();
     m_HostNpcAlive.clear();
@@ -400,7 +401,7 @@ SessionStatus Session::Status() const {
     s_Status.npcCheck = m_LastCheck;
 
     for (const auto& [s_Id, s_Owner] : m_NpcOwner)
-        s_Status.npcsOwnedByClient += s_Owner == NpcOwner_Client ? 1 : 0;
+        s_Status.npcsOwnedByClient += s_Owner.owner == NpcOwner_Client ? 1 : 0;
 
     s_Status.peerBusy = m_PeerBusyUntil > m_LastTick;
     s_Status.peerPaused = m_PartnerPaused;
@@ -833,21 +834,28 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             m_LogCount.npcsIn += static_cast<uint32_t>(s_Snapshot.npcs.size());
 
             for (const auto& s_Npc : s_Snapshot.npcs) {
-                // (A late one's state is older than what we have: only its position is placed.)
-                if (m_Role == SessionRole::Client && !p_Msg.late)
-                    m_HostNpcs[s_Npc.id] = s_Npc;
+                if (OwnerOf(s_Npc.id) == MyOwner() || s_Npc.authority != AuthorityOf(s_Npc.id))
+                    continue;
 
-                // Only NPCs the sender runs are in it; one we took over since is ours to move.
-                if (OwnerOf(s_Npc.id) != MyOwner()) {
-                    auto& s_Puppet = m_Puppets[s_Npc.id];
-                    s_Puppet.xf.Push(p_Now, s_Snapshot.timeMs, s_Npc.xf);
-                    s_Puppet.lastData = p_Now;
-                    if (!p_Msg.late) {
-                        s_Puppet.storyScene = (s_Npc.flags & NpcFlag_StoryScene) != 0;
-                        if (s_Puppet.storyScene)
-                            m_UnfollowingUntil.erase(s_Npc.id);
-                    }
+                auto& s_Puppet = m_Puppets[s_Npc.id];
+                if (s_Puppet.hasMotionTime && static_cast<int32_t>(s_Snapshot.timeMs - s_Puppet.motionTimeMs) <= 0)
+                    continue;
+
+                if (s_Npc.flags & NpcFlag_Absent) {
+                    s_Puppet = {};
+                    s_Puppet.poseTimeMs = s_Snapshot.timeMs;
+                    s_Puppet.hasPoseTime = true;
+                    m_HostNpcs.erase(s_Npc.id);
                 }
+                else {
+                    s_Puppet.latest = { s_Npc.xf, (s_Npc.flags & NpcFlag_AnimatedRoot) ? std::optional(s_Npc.rootRotation) : std::nullopt };
+                    s_Puppet.motion.Push(p_Now, s_Snapshot.timeMs, s_Puppet.latest);
+                    s_Puppet.present = true;
+                    if (m_Role == SessionRole::Client)
+                        m_HostNpcs[s_Npc.id] = s_Npc;
+                }
+                s_Puppet.motionTimeMs = s_Snapshot.timeMs;
+                s_Puppet.hasMotionTime = true;
             }
 
             break;
@@ -958,7 +966,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::NpcPose: {
             MsgNpcPose s_Pose;
 
-            if (!Decode(p_Msg.payload, s_Pose) || s_Pose.epoch != m_Epoch || !IsSynced() || OwnerOf(s_Pose.id) == MyOwner())
+            if (!Decode(p_Msg.payload, s_Pose) || s_Pose.epoch != m_Epoch || !IsSynced() || OwnerOf(s_Pose.id) == MyOwner() ||
+                s_Pose.authority != AuthorityOf(s_Pose.id))
                 break;
 
             auto& s_Puppet = m_Puppets[s_Pose.id];
@@ -969,14 +978,20 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
 
             // Changes to a pose we haven't got (its full one lost, or the NPC new to us): wait for
             // the next full one.
-            if (!s_Pose.ApplyTo(s_Puppet.poseNow)) {
+            Pose s_Decoded;
+            if (!s_Pose.DecodeAgainst(s_Puppet.keyframe, s_Puppet.keyframeTimeMs, s_Decoded)) {
                 ++m_LogCount.posesWaiting;
                 break;
             }
 
+            if (s_Pose.full) {
+                s_Puppet.keyframe = s_Decoded;
+                s_Puppet.keyframeTimeMs = s_Pose.timeMs;
+            }
+
             s_Puppet.poseTimeMs = s_Pose.timeMs;
             s_Puppet.hasPoseTime = true;
-            s_Puppet.pose.Push(p_Now, s_Pose.timeMs, s_Puppet.poseNow);
+            s_Puppet.pose.Push(p_Now, s_Pose.timeMs, s_Decoded);
             s_Puppet.lastPose = p_Now;
             ++m_LogCount.posesIn;
             break;
@@ -1292,6 +1307,7 @@ void Session::OnSyncChanged(bool p_Synced) {
     m_SentPause = false;
 
     m_RemoteAvatar.Clear();
+    m_RemotePlaybackTime.reset();
     m_RemotePose.Clear();
     ResetVictim();
     m_HostNpcs.clear();
@@ -1393,23 +1409,25 @@ void Session::UpdateAvatar(double p_Now) {
         m_NextAvatarSend = std::max(m_NextAvatarSend + m_Config.avatarInterval, p_Now);
     }
 
-    PlayPair(m_RemoteAvatar, m_RemotePose);
-    PlayPair(m_VictimXf, m_VictimPose);
+    if (m_Config.adaptiveDelay)
+        m_RemoteAvatar.Retarget(std::max(m_RemoteAvatar.Wanted(m_Config.interpolationMin, m_Config.interpolationMax),
+            m_RemotePose.Empty() ? 0.0 : m_RemotePose.Wanted(m_Config.interpolationMin, m_Config.interpolationMax)));
+    m_RemotePlaybackTime = m_RemoteAvatar.PlaybackTime(p_Now);
     Transform s_Xf;
 
-    if (m_RemoteAvatar.Sample(p_Now, s_Xf)) {
+    if (m_RemotePlaybackTime && m_RemoteAvatar.SampleAt(*m_RemotePlaybackTime, s_Xf)) {
         m_World.ShowRemoteAvatar(s_Xf);
         m_RemoteAvatarShown = true;
 
-        if (m_RemotePose.Sample(p_Now, m_PoseScratch))
+        if (m_RemotePose.SampleAt(*m_RemotePlaybackTime, m_PoseScratch))
             m_World.ShowRemotePose(m_PoseScratch);
     }
 
     // The partner's takedown victim, played back on the same delay as the partner.
     if (m_VictimId != 0 && p_Now - m_VictimLastReceive > 0.6)
         ResetVictim();
-    else if (m_VictimId != 0 && m_VictimXf.Sample(p_Now, m_VictimXfScratch) &&
-             m_VictimPose.Sample(p_Now, m_VictimPoseScratch)) {
+    else if (m_VictimId != 0 && m_RemotePlaybackTime && m_VictimXf.SampleAt(*m_RemotePlaybackTime, m_VictimXfScratch) &&
+             m_VictimPose.SampleAt(*m_RemotePlaybackTime, m_VictimPoseScratch)) {
         m_World.ShowRemoteVictim(m_VictimId, m_VictimXfScratch, m_VictimPoseScratch, m_VictimFlags);
         m_VictimShown = true;
     }
@@ -1648,30 +1666,51 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
     }
 
     for (const auto& s_Change : p_Changes) {
-        m_NpcOwner[s_Change.id] = s_Change.owner;
-        m_OwnerChangedAt[s_Change.id] = m_TickNow;
+        const uint64_t s_Id = s_Change.id;
+        if (s_Change.authority <= AuthorityOf(s_Id))
+            continue;
 
-        // Ours now: what the partner streamed is stale.
-        if (s_Change.owner == MyOwner())
-            m_Puppets.erase(s_Change.id);
+        m_NpcOwner[s_Id] = { s_Change.owner, s_Change.authority };
+        m_OwnerChangedAt[s_Id] = m_TickNow;
+        m_World.ClearNpcPose(s_Id);
+        m_Puppets.erase(s_Id);
+        m_PoseSent.erase(s_Id);
+        m_NpcSent.erase(s_Id);
+
+        // Both games start from the outgoing driver's location. A player already
+        // in a paired interaction keeps the game's own alignment for that action.
+        if (!InContact(s_Id))
+            m_World.SetNpcTransform(s_Id, s_Change.xf);
+        if (s_Change.owner == MyOwner()) {
+            m_NpcSent.emplace(s_Id, SentNpc { s_Change.xf, -100.0, 0, {}, m_NpcTick });
+        }
+        else {
+            auto& s_Puppet = m_Puppets[s_Id];
+            s_Puppet.latest.xf = s_Change.xf;
+            s_Puppet.present = true;
+        }
     }
 
+    if (!p_Changes.empty())
+        m_NpcCacheValid = false; // the new driver must publish the seeded location
     ReconcilePuppets();
 }
 
-bool Session::Streaming(uint64_t p_Id) const {
+bool Session::HasRemoteNpc(uint64_t p_Id) const {
     const auto s_It = m_Puppets.find(p_Id);
-    return s_It != m_Puppets.end() && m_TickNow - s_It->second.lastData < m_Config.puppetDataTimeout;
+    return s_It != m_Puppets.end() && s_It->second.present;
 }
 
-// Every listed NPC that is alive and standing is a puppet exactly when the partner runs it and its
-// positions are arriving. A knocked out one lies where it fell in each game. One the partner runs
-// but doesn't send (not in their mission yet: pooled NPCs come in at different times) keeps its
-// own AI here; made a puppet with no positions it stood frozen or slid on its last orders.
+// Replicas keep their driver during gaps in UDP. Only an explicit removal, a new
+// owner, or a genuine local interaction can return the actor to this game's AI.
 void Session::ReconcilePuppets() {
-    for (const auto& s_Npc : Npcs()) {
+    const auto& s_Npcs = Npcs();
+    std::unordered_set<uint64_t> s_Listed;
+    s_Listed.reserve(s_Npcs.size());
+    for (const auto& s_Npc : s_Npcs) {
+        s_Listed.insert(s_Npc.id);
         const bool s_Want = s_Npc.Alive() && !KnockedOut(s_Npc) && OwnerOf(s_Npc.id) != MyOwner() && !InContact(s_Npc.id) &&
-            Streaming(s_Npc.id) && !Unfollowing(s_Npc.id);
+            HasRemoteNpc(s_Npc.id);
         const bool s_Is = m_Puppeted.count(s_Npc.id) != 0;
 
         if (s_Want == s_Is)
@@ -1687,11 +1726,14 @@ void Session::ReconcilePuppets() {
             m_LogCount.staleReleased += s_Stale ? 1 : 0;
             ++m_LogCount.puppetsOff;
             Log(LogLevel::Debug, "npc", "%016llx runs its own AI again: %s", static_cast<unsigned long long>(s_Npc.id),
-                s_Stale ? "no positions from the partner for 5 s" : !s_Npc.Alive() ? "dead" : KnockedOut(s_Npc) ? "knocked out" :
+                s_Stale ? "absent in the owner's game" : !s_Npc.Alive() ? "dead" : KnockedOut(s_Npc) ? "knocked out" :
                 InContact(s_Npc.id) ? "our 47 is on it" : "ours to run now");
             m_Puppeted.erase(s_Npc.id);
             m_World.ClearNpcPose(s_Npc.id);
-            m_Puppets.erase(s_Npc.id);
+            if (const auto s_Puppet = m_Puppets.find(s_Npc.id); s_Puppet != m_Puppets.end()) {
+                s_Puppet->second.posed = false;
+                s_Puppet->second.hasPlaced = false;
+            }
         }
 
         if (s_Want)
@@ -1699,6 +1741,15 @@ void Session::ReconcilePuppets() {
 
         m_World.SetNpcPuppet(s_Npc.id, s_Want);
     }
+
+    std::erase_if(m_Puppeted, [&](uint64_t p_Id) {
+        if (s_Listed.contains(p_Id))
+            return false;
+        ++m_LogCount.puppetsOff;
+        m_World.ClearNpcPose(p_Id);
+        m_World.SetNpcPuppet(p_Id, false);
+        return true;
+    });
 }
 
 void Session::ReleasePuppets() {
@@ -1709,8 +1760,6 @@ void Session::ReleasePuppets() {
 
     m_Puppeted.clear();
     m_Puppets.clear();
-    m_UnfollowingUntil.clear();
-    m_UnfollowCount.clear();
     m_NpcOwner.clear();
     m_OwnerChangedAt.clear();
     m_ClientChasedUntil.clear();
@@ -1760,10 +1809,18 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 if (!s_Npc.Alive() || KnockedOut(s_Npc))
                     continue;
 
+                const auto s_ChangeOwner = [&](uint8_t p_Owner) {
+                    if (OwnerOf(s_Npc.id) == p_Owner)
+                        return;
+                    const auto s_Driver = m_Puppets.find(s_Npc.id);
+                    const auto& s_Seed = OwnerOf(s_Npc.id) != MyOwner() && s_Driver != m_Puppets.end() && s_Driver->second.present
+                        ? s_Driver->second.latest.xf : s_Npc.xf;
+                    s_Changes.push_back({ s_Npc.id, p_Owner, AuthorityOf(s_Npc.id) + 1, s_Seed });
+                };
+
                 // Our own 47 is on it: ours.
                 if (InContact(s_Npc.id)) {
-                    if (OwnerOf(s_Npc.id) != NpcOwner_Host)
-                        s_Changes.push_back({ s_Npc.id, NpcOwner_Host });
+                    s_ChangeOwner(NpcOwner_Host);
 
                     continue;
                 }
@@ -1773,8 +1830,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 // halfway through the arrest, and the client's game crashed (seen with both
                 // players standing together, when everything else stays with the host).
                 if (const auto s_It = m_ClientChasedUntil.find(s_Npc.id); s_It != m_ClientChasedUntil.end() && s_It->second > p_Now) {
-                    if (OwnerOf(s_Npc.id) != NpcOwner_Client)
-                        s_Changes.push_back({ s_Npc.id, NpcOwner_Client });
+                    s_ChangeOwner(NpcOwner_Client);
 
                     continue;
                 }
@@ -1787,8 +1843,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     // current driver if both copies are active.
                     const uint8_t s_Driver = s_HostScene && s_ClientScene ? s_Owner :
                         s_HostScene ? NpcOwner_Host : NpcOwner_Client;
-                    if (s_Driver != s_Owner)
-                        s_Changes.push_back({ s_Npc.id, s_Driver });
+                    s_ChangeOwner(s_Driver);
                     continue;
                 }
 
@@ -1800,8 +1855,11 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     s_It != m_OwnerChangedAt.end() && p_Now - s_It->second < m_Config.ownerHoldTime)
                     continue;
 
-                const float s_ToHost = Distance(s_Local.pos, s_Npc.xf.pos);
-                const float s_ToClient = Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos);
+                const auto s_Driver = m_Puppets.find(s_Npc.id);
+                const auto& s_At = s_Owner == NpcOwner_Client && s_Driver != m_Puppets.end() && s_Driver->second.present
+                    ? s_Driver->second.latest.xf.pos : s_Npc.xf.pos;
+                const float s_ToHost = Distance(s_Local.pos, s_At);
+                const float s_ToClient = Distance(m_RemoteAvatarLast.pos, s_At);
 
                 // The host leads (see ownerHostKeepRange): the client only runs what is near its own
                 // 47 and away from the host's, and nearer the client by a margin.
@@ -1809,9 +1867,9 @@ void Session::UpdateSharedNpcs(double p_Now) {
 
                 if (s_Owner == NpcOwner_Host && !s_HostKeeps && s_ToClient <= m_Config.ownerClaimRange &&
                     s_ToClient + m_Config.ownerHysteresis < s_ToHost)
-                    s_Changes.push_back({ s_Npc.id, NpcOwner_Client });
+                    s_ChangeOwner(NpcOwner_Client);
                 else if (s_Owner == NpcOwner_Client && (s_ToClient > m_Config.ownerReleaseRange || s_ToHost <= m_Config.ownerHostTakeRange))
-                    s_Changes.push_back({ s_Npc.id, NpcOwner_Host });
+                    s_ChangeOwner(NpcOwner_Host);
             }
 
             {
@@ -1863,9 +1921,12 @@ void Session::UpdateSharedNpcs(double p_Now) {
         s_Snapshot.tick = ++m_NpcTick;
         s_Snapshot.timeMs = static_cast<uint32_t>(static_cast<uint64_t>(p_Now * 1000.0));
 
-        const auto s_SendChunk = [&] {
+        const auto s_SendChunk = [&](bool p_Reliable = false) {
             if (!s_Snapshot.npcs.empty()) {
-                m_Conn->SendUnreliable(MsgType::NpcSnapshot, Encode(s_Snapshot));
+                if (p_Reliable)
+                    m_Conn->SendReliable(MsgType::NpcSnapshot, Encode(s_Snapshot));
+                else
+                    m_Conn->SendUnreliable(MsgType::NpcSnapshot, Encode(s_Snapshot));
                 ++m_LogCount.snapshotsOut;
                 m_LogCount.npcsOut += static_cast<uint32_t>(s_Snapshot.npcs.size());
             }
@@ -1874,29 +1935,49 @@ void Session::UpdateSharedNpcs(double p_Now) {
         };
 
         for (const auto& s_Npc : Npcs()) {
-            if (!s_Npc.Alive() || KnockedOut(s_Npc) || OwnerOf(s_Npc.id) != MyOwner())
+            if (OwnerOf(s_Npc.id) != MyOwner())
                 continue;
 
-            auto s_Sent = m_NpcSent.find(s_Npc.id);
+            const auto s_Sent = m_NpcSent.find(s_Npc.id);
+            if (s_Sent != m_NpcSent.end())
+                s_Sent->second.seenTick = m_NpcTick;
+            if (!s_Npc.Alive() || KnockedOut(s_Npc))
+                continue;
+
             const bool s_RefreshDue = s_Sent == m_NpcSent.end() || s_Sent->second.flags != s_Npc.flags ||
                 p_Now - s_Sent->second.time >= c_NpcRefreshInterval;
 
             if (!s_RefreshDue && Distance(s_Sent->second.xf.pos, s_Npc.xf.pos) < c_NpcMoveThreshold &&
-                AngleBetween(s_Sent->second.xf.rot, s_Npc.xf.rot) < c_NpcTurnThreshold)
+                AngleBetween(s_Sent->second.xf.rot, s_Npc.xf.rot) < c_NpcTurnThreshold &&
+                (!(s_Npc.flags & NpcFlag_AnimatedRoot) || AngleBetween(s_Sent->second.rootRotation, s_Npc.rootRotation) < c_NpcTurnThreshold))
                 continue;
 
             if (!s_RefreshDue && m_HaveRemoteAvatar && Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos) > m_Config.npcFarRange &&
                 (m_NpcTick + static_cast<uint32_t>(s_Npc.id)) % 4 != 0)
                 continue;
 
-            m_NpcSent[s_Npc.id] = { s_Npc.xf, p_Now, s_Npc.flags };
+            m_NpcSent[s_Npc.id] = { s_Npc.xf, p_Now, s_Npc.flags, s_Npc.rootRotation, m_NpcTick };
             s_Snapshot.npcs.push_back(s_Npc);
+            s_Snapshot.npcs.back().authority = AuthorityOf(s_Npc.id);
 
             if (s_Snapshot.npcs.size() == kMaxNpcsPerSnapshot)
                 s_SendChunk();
         }
 
         s_SendChunk();
+
+        std::erase_if(m_NpcSent, [&](const auto& p_Entry) {
+            if (p_Entry.second.seenTick == m_NpcTick)
+                return false;
+            if (OwnerOf(p_Entry.first) == MyOwner()) {
+                s_Snapshot.npcs.push_back({ .id = p_Entry.first, .flags = NpcFlag_Absent, .authority = AuthorityOf(p_Entry.first) });
+                if (s_Snapshot.npcs.size() == kMaxNpcsPerSnapshot)
+                    s_SendChunk(true);
+            }
+            m_PoseSent.erase(p_Entry.first);
+            return true;
+        });
+        s_SendChunk(true);
     }
 
     // Skeleton poses of the NPCs we run that are near the partner, so they animate there too.
@@ -1959,7 +2040,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
             // then. Only a few whole ones a round: all at once they overflowed what goes out in a
             // frame, and the same NPCs lost theirs every time. One that needs its first waits a
             // round; one due a refresh sends its changes meanwhile.
-            const bool s_Needs = s_Last.pose.rotations.size() != s_Count || p_Now - s_Last.time > c_PoseHold * 0.5;
+            const bool s_Needs = s_Last.keyframe.size() != s_Count || p_Now - s_Last.time > c_PoseHold * 0.5;
             const bool s_Full = (s_Needs || p_Now - s_Last.fullAt >= m_Config.npcPoseFullEvery) && s_FullBudget > 0;
 
             if (s_Needs && !s_Full)
@@ -1968,6 +2049,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
             s_FullBudget -= s_Full ? 1 : 0;
 
             m_NpcPoseSend.id = s_Id;
+            m_NpcPoseSend.authority = AuthorityOf(s_Id);
             m_NpcPoseSend.full = s_Full;
             m_NpcPoseSend.boneCount = static_cast<uint16_t>(s_Count);
             m_NpcPoseSend.rootPos = m_NpcPoseRead.rootPos;
@@ -1975,37 +2057,26 @@ void Session::UpdateSharedNpcs(double p_Now) {
             m_NpcPoseSend.rotations.clear();
             m_NpcPoseSend.changed.assign(s_Full ? 0 : (s_Count + 7) / 8, 0);
 
-            // What the partner will have of it, so what isn't sent is measured against that.
-            Pose s_Have = s_Last.pose;
-            s_Have.rotations.resize(s_Count);
-
+            if (s_Full) {
+                s_Last.keyframe.resize(s_Count);
+                s_Last.keyframeTimeMs = m_NpcPoseSend.timeMs;
+                s_Last.fullAt = p_Now;
+            }
+            m_NpcPoseSend.baseTimeMs = s_Last.keyframeTimeMs;
             for (size_t b = 0; b < s_Count; ++b) {
-                const Quat s_Q = UnpackQuat(PackQuat(m_NpcPoseRead.rotations[b]));
-
+                const Quat s_Q = m_NpcPoseRead.rotations[b];
+                const uint32_t s_Packed = PackQuat(s_Q);
                 if (s_Full) {
+                    s_Last.keyframe[b] = s_Packed;
                     m_NpcPoseSend.rotations.push_back(s_Q);
-                    s_Have.rotations[b] = s_Q;
                 }
-                // A bone that turned more than about half a degree since they last got it.
-                else if (std::fabs(Dot(s_Q, s_Have.rotations[b])) < 0.99999f) {
+                else if (s_Packed != s_Last.keyframe[b] && std::fabs(Dot(s_Q, UnpackQuat(s_Last.keyframe[b]))) < 0.99999f) {
                     m_NpcPoseSend.changed[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
                     m_NpcPoseSend.rotations.push_back(s_Q);
-                    s_Have.rotations[b] = s_Q;
                 }
             }
 
-            // Standing still: not again for a while (it holds its last pose there meanwhile).
-            if (!s_Full && m_NpcPoseSend.rotations.empty() && Distance(s_Last.pose.rootPos, m_NpcPoseRead.rootPos) < 0.01f &&
-                Distance(s_Last.pose.pelvisPos, m_NpcPoseRead.pelvisPos) < 0.01f && p_Now - s_Last.time < c_PoseHold * 0.3)
-                continue;
-
-            s_Last.pose = std::move(s_Have);
-            s_Last.pose.rootPos = m_NpcPoseRead.rootPos;
-            s_Last.pose.pelvisPos = m_NpcPoseRead.pelvisPos;
             s_Last.time = p_Now;
-
-            if (s_Full)
-                s_Last.fullAt = p_Now;
 
             m_Conn->SendUnreliable(MsgType::NpcPose, Encode(m_NpcPoseSend));
             ++m_LogCount.posesOut;
@@ -2017,18 +2088,12 @@ void Session::UpdateSharedNpcs(double p_Now) {
     UpdatePuppets(p_Now);
 }
 
-void Session::PlayPair(SnapshotBuffer& p_Xf, PoseBuffer& p_Pose) {
-    if (!m_Config.adaptiveDelay)
-        return;
-
-    const double s_Delay = std::max(p_Xf.Wanted(m_Config.interpolationMin, m_Config.interpolationMax),
-        p_Pose.Empty() ? 0.0 : p_Pose.Wanted(m_Config.interpolationMin, m_Config.interpolationMax));
-    p_Xf.Retarget(s_Delay);
-    p_Pose.Retarget(s_Delay);
-}
-
 // Every frame: the partner's NPCs where and how they are there (a moment ago, played back smoothly).
 void Session::UpdatePuppets(double p_Now) {
+    if (!m_RemotePlaybackTime)
+        return;
+
+    const double s_SenderTime = *m_RemotePlaybackTime - std::max(0.0, m_Config.npcInterval - m_Config.avatarInterval);
     Transform s_Local;
     const bool s_HaveLocal = m_World.GetLocalAvatar(s_Local);
     ++m_PuppetFrame;
@@ -2042,24 +2107,21 @@ void Session::UpdatePuppets(double p_Now) {
         if (s_Id == m_VictimId || !m_Puppeted.count(s_Id))
             continue;
 
-        PlayPair(s_Puppet.xf, s_Puppet.pose);
-        Transform s_Xf;
-
-        if (!s_Puppet.xf.Sample(p_Now, s_Xf))
-            continue;
+        NpcMotion s_Motion = s_Puppet.latest;
+        s_Puppet.motion.SampleAt(s_SenderTime, s_Motion);
 
         // Every frame within sight: a puppet's legs keep its last orders, so left alone for a frame
         // it walked off its path and was put back the next (placed every other frame, far ones
         // shook). Only those far beyond sight every other frame.
-        const bool s_Near = !s_HaveLocal || Distance(s_Local.pos, s_Xf.pos) < m_Config.puppetNearRange;
+        const bool s_Near = !s_HaveLocal || Distance(s_Local.pos, s_Motion.xf.pos) < m_Config.puppetNearRange;
 
         if (s_Near || (m_PuppetFrame + static_cast<uint32_t>(s_Id)) % 2 == 0) {
-            m_World.SetNpcTransform(s_Id, s_Xf);
-            s_Puppet.placed = s_Xf;
+            m_World.SetNpcTransform(s_Id, s_Motion.xf, s_Motion.root);
+            s_Puppet.placed = s_Motion.xf;
             s_Puppet.hasPlaced = true;
         }
 
-        if (p_Now - s_Puppet.lastPose < c_PoseHold && s_Puppet.pose.Sample(p_Now, m_NpcPoseScratch)) {
+        if (p_Now - s_Puppet.lastPose < c_PoseHold && s_Puppet.pose.SampleAt(s_SenderTime, m_NpcPoseScratch)) {
             m_World.ShowNpcPose(s_Id, m_NpcPoseScratch);
             s_Puppet.posed = true;
         }
@@ -2203,7 +2265,7 @@ void Session::FinishNpcCheck(double p_Now) {
             s_Why = "a body";
         else if (s_Theirs.flags & NpcCheck_SenderRuns)
             s_Why = std::string("partner runs it; here ") +
-                (m_Puppeted.count(s_Theirs.id) ? "a puppet" : Streaming(s_Theirs.id) ? "positions arriving, not a puppet yet" :
+                (m_Puppeted.count(s_Theirs.id) ? "a puppet" : HasRemoteNpc(s_Theirs.id) ? "positions arriving, not a puppet yet" :
                                                     InContact(s_Theirs.id) ? "our 47 is on it" : "no positions, our AI runs it");
         else
             s_Why = std::string("we run it; there ") + ((s_Theirs.flags & NpcCheck_Puppet) ? "a puppet" : "not a puppet, their AI runs it");
@@ -2251,25 +2313,7 @@ void Session::MeasurePuppetDrift() {
         ++m_LogCount.driftCount;
         m_LogCount.driftMax = std::max(m_LogCount.driftMax, s_Drift);
 
-        // Far from where it was put, check after check (seen in game: one went 30 m off while
-        // placed every frame, then came back): the game moves it itself. Its own AI runs a while.
-        s_It->second.offPlace = !s_It->second.storyScene && s_Drift > m_Config.unfollowDrift ? s_It->second.offPlace + 1 : 0;
-
-        if (s_It->second.offPlace >= 3) {
-            const int s_Times = m_UnfollowCount[s_Npc.id]++;
-            const double s_For = std::min(m_Config.unfollowTimeMax, m_Config.unfollowTime * static_cast<double>(1u << std::min(s_Times, 8)));
-            m_UnfollowingUntil[s_Npc.id] = m_TickNow + s_For;
-            s_It->second.offPlace = 0;
-            ++m_LogCount.unfollowing;
-            Log(LogLevel::Info, "npc", "%016llx doesn't stay where it is put (%.1f m off): its own AI runs it here for %.0f s",
-                static_cast<unsigned long long>(s_Npc.id), s_Drift, s_For);
-        }
     }
-}
-
-bool Session::Unfollowing(uint64_t p_Id) const {
-    const auto s_It = m_UnfollowingUntil.find(p_Id);
-    return s_It != m_UnfollowingUntil.end() && m_TickNow < s_It->second;
 }
 
 std::string Session::LinkSummary() const {
@@ -2316,28 +2360,23 @@ void Session::LogStats(double p_Now) {
 
             if (OwnerOf(s_Npc.id) == MyOwner())
                 ++s_Ours;
-            else if (!Streaming(s_Npc.id))
+            else if (!HasRemoteNpc(s_Npc.id))
                 ++s_Waiting;
         }
     }
 
-    double s_DelaySum = 0.0;
-    size_t s_DelayCount = 0;
     size_t s_Posed = 0;
 
     for (const auto& [s_Id, s_Puppet] : m_Puppets)
-        if (m_Puppeted.count(s_Id)) {
-            s_DelaySum += s_Puppet.xf.Delay();
-            ++s_DelayCount;
+        if (m_Puppeted.count(s_Id))
             s_Posed += s_Puppet.posed ? 1 : 0;
-        }
 
     Log(LogLevel::Info, "stats",
         "%s | link rtt %.0f ms (best %.0f), ping %.0f ms, loss %.1f%%, jitter %.0f ms, out %.0f kbps, in %.0f kbps, %zu unacked, %llu held a frame, %llu dropped, %llu came late%s"
         " | npcs %zu listed, %zu ours, %zu puppets, %zu theirs without data"
         " | sent %.1f snapshots/s (%.0f npcs/s), %.1f poses/s (%.1f whole, %.0f bones each), %zu posed"
         " | got %.1f snapshots/s (%.0f npcs/s), %.1f poses/s, %u waiting for a whole one, %zu puppets posed"
-        " | %u changed hands, puppets +%u -%u (%u for no data, %u didn't stay put, %u hit by our 47) | puppet drift avg %.2f m, max %.2f m"
+        " | %u changed hands, puppets +%u -%u (%u absent at owner, %u hit by our 47) | puppet drift avg %.2f m, max %.2f m"
         " | playback delay npcs %.0f ms, partner %.0f ms",
         IsSynced() ? "together" : "connected, not together", s_Stats.rttMs, m_MinRtt < 1e8 ? m_MinRtt : 0.0, s_Stats.pingMs, s_Stats.lossPercent,
         s_Stats.jitterMs, s_OutKbps, s_InKbps, s_Stats.reliablePending, static_cast<unsigned long long>(s_Stats.unreliableDeferred),
@@ -2347,9 +2386,9 @@ void Session::LogStats(double p_Now) {
         c.snapshotsOut / s_Span, c.npcsOut / s_Span, c.posesOut / s_Span, c.posesFullOut / s_Span,
         c.posesOut ? static_cast<double>(c.poseBonesOut) / c.posesOut : 0.0, m_PoseIds.size(),
         c.snapshotsIn / s_Span, c.npcsIn / s_Span, c.posesIn / s_Span, c.posesWaiting, s_Posed,
-        c.ownerChanges, c.puppetsOn, c.puppetsOff, c.staleReleased, c.unfollowing, c.claims,
+        c.ownerChanges, c.puppetsOn, c.puppetsOff, c.staleReleased, c.claims,
         c.driftCount ? c.driftSum / c.driftCount : 0.0, c.driftMax,
-        s_DelayCount ? s_DelaySum / s_DelayCount * 1000.0 : 0.0, m_RemoteAvatar.Delay() * 1000.0);
+        (m_RemoteAvatar.Delay() + std::max(0.0, m_Config.npcInterval - m_Config.avatarInterval)) * 1000.0, m_RemoteAvatar.Delay() * 1000.0);
 }
 
 } // namespace coop

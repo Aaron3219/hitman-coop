@@ -103,7 +103,7 @@ uint32_t ReplayInput(WorldScript::Source p_Source) {
         case WorldScript::Source::Narrator: return PinId("Trigger");
         case WorldScript::Source::ProgressFlag: return PinId("SetTrue");
         case WorldScript::Source::StoryState: return PinId("SetCurrent");
-        case WorldScript::Source::MissionValue: return PinId("SetValue");
+        case WorldScript::Source::MissionValue: return PinId("SetTrue");
         case WorldScript::Source::StoryReveal: return PinId("Unlock");
         default: return 0;
     }
@@ -545,7 +545,8 @@ WorldScript::Replay WorldScript::PrepareReplay(const Fired& p_Fired, std::string
     }
 
     p_Name = s_Entry.name;
-    p_TargetPin = s_ReplayInput ? s_ReplayInput : p_Fired.pin;
+    p_TargetPin = s_Entry.source == Source::MissionValue ? (p_Fired.bits ? PinId("SetTrue") : PinId("SetFalse")) :
+        (s_ReplayInput ? s_ReplayInput : p_Fired.pin);
     g_Applied.fetch_add(1, std::memory_order_relaxed);
     return s_ReplayInput || CapturesInput(s_Entry.source) ? Replay::Input : Replay::Output;
 }

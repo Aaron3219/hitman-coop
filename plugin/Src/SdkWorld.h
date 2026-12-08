@@ -51,7 +51,7 @@ public:
     void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override;
     void ReleaseRemoteVictim() override;
     void ListNpcs(std::vector<coop::NpcState>& p_Out) const override;
-    void SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf) override;
+    void SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override;
     void SetNpcPuppet(uint64_t p_Id, bool p_Puppet) override;
     bool IsLocallyPaused() const override;
     void SetPartnerPaused(bool p_Paused) override;
@@ -480,11 +480,13 @@ public:
     struct NpcPin {
         void* animator = nullptr;
         coop::Transform xf;
+        std::optional<coop::Quat> animatedRoot;
         double at = -100.0;
         double lookedUpAt = -100.0;
     };
     std::unordered_map<uint64_t, NpcPin> m_NpcPins;
     std::vector<PoseHook::Pin> m_PinScratch;
+    mutable double m_NextRootSources = 0.0;
     float m_PinTestYaw = 0.f; // test: puppets are put down turned by this many degrees
     // The script sync (WorldScript.h): the level's interactions by their place in the scene.
     std::unordered_map<uint64_t, ZEntityRef> m_ScriptRefs;

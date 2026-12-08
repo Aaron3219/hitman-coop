@@ -340,10 +340,21 @@ bool MsgNpcPose::ApplyTo(Pose& p_Base) const {
     return true;
 }
 
+bool MsgNpcPose::DecodeAgainst(const Pose& p_Keyframe, uint32_t p_KeyframeTimeMs, Pose& p_Out) const {
+    if (!full) {
+        if (p_KeyframeTimeMs != baseTimeMs || p_Keyframe.rotations.empty())
+            return false;
+        p_Out = p_Keyframe;
+    }
+    return ApplyTo(p_Out);
+}
+
 void MsgNpcPose::Write(ByteWriter& w) const {
     w.U32(epoch);
     w.U32(timeMs);
     w.U64(id);
+    w.U32(authority);
+    w.U32(baseTimeMs);
 
     for (const Vec3* s_Pos : { &rootPos, &pelvisPos }) {
         w.U16(static_cast<uint16_t>(Millimetres(s_Pos->x)));
@@ -379,7 +390,7 @@ void MsgNpcPose::Write(ByteWriter& w) const {
 }
 
 bool MsgNpcPose::Read(ByteReader& r) {
-    if (!r.U32(epoch) || !r.U32(timeMs) || !r.U64(id))
+    if (!r.U32(epoch) || !r.U32(timeMs) || !r.U64(id) || !r.U32(authority) || !r.U32(baseTimeMs))
         return false;
 
     for (Vec3* s_Pos : { &rootPos, &pelvisPos }) {
@@ -522,6 +533,9 @@ void MsgNpcSnapshot::Write(ByteWriter& w) const {
         w.F32(s_Npc.xf.pos.z);
         w.U32(PackQuat(s_Npc.xf.rot));
         w.U8(s_Npc.flags);
+        w.U32(s_Npc.authority);
+        if (s_Npc.flags & NpcFlag_AnimatedRoot)
+            w.U32(PackQuat(s_Npc.rootRotation));
     }
 }
 
@@ -540,7 +554,7 @@ bool MsgNpcSnapshot::Read(ByteReader& r) {
         uint32_t s_Rot = 0;
 
         if (!r.U64(s_Npc.id) || !r.F32(s_Npc.xf.pos.x) || !r.F32(s_Npc.xf.pos.y) || !r.F32(s_Npc.xf.pos.z) ||
-            !r.U32(s_Rot) || !r.U8(s_Npc.flags))
+            !r.U32(s_Rot) || !r.U8(s_Npc.flags) || !r.U32(s_Npc.authority))
             return false;
 
         if (!(std::fabs(s_Npc.xf.pos.x) <= 1e5f) || !(std::fabs(s_Npc.xf.pos.y) <= 1e5f) || !(std::fabs(s_Npc.xf.pos.z) <= 1e5f))
@@ -548,8 +562,13 @@ bool MsgNpcSnapshot::Read(ByteReader& r) {
 
         s_Npc.xf.rot = UnpackQuat(s_Rot);
 
-        if (s_Npc.flags & ~(NpcFlag_Alive | NpcFlag_Pacified | NpcFlag_StoryScene))
+        if (s_Npc.flags & ~(NpcFlag_Alive | NpcFlag_Pacified | NpcFlag_StoryScene | NpcFlag_Absent | NpcFlag_AnimatedRoot))
             return r.Fail();
+        if (s_Npc.flags & NpcFlag_AnimatedRoot) {
+            if (!r.U32(s_Rot))
+                return false;
+            s_Npc.rootRotation = UnpackQuat(s_Rot);
+        }
     }
 
     return true;
@@ -744,6 +763,12 @@ void MsgNpcOwners::Write(ByteWriter& w) const {
     for (size_t i = 0; i < s_Count; ++i) {
         w.U64(owners[i].id);
         w.U8(owners[i].owner);
+        w.U32(owners[i].authority);
+        const auto& s_Xf = owners[i].xf;
+        w.F32(s_Xf.pos.x);
+        w.F32(s_Xf.pos.y);
+        w.F32(s_Xf.pos.z);
+        w.U32(PackQuat(s_Xf.rot));
     }
 }
 
@@ -759,11 +784,16 @@ bool MsgNpcOwners::Read(ByteReader& r) {
     owners.resize(s_Count);
 
     for (auto& s_Owner : owners) {
-        if (!r.U64(s_Owner.id) || !r.U8(s_Owner.owner))
+        uint32_t s_Rot = 0;
+        auto& s_Pos = s_Owner.xf.pos;
+        if (!r.U64(s_Owner.id) || !r.U8(s_Owner.owner) || !r.U32(s_Owner.authority) ||
+            !r.F32(s_Pos.x) || !r.F32(s_Pos.y) || !r.F32(s_Pos.z) || !r.U32(s_Rot))
             return false;
 
-        if (s_Owner.owner > NpcOwner_Client)
+        if (s_Owner.owner > NpcOwner_Client || !(std::fabs(s_Pos.x) <= 1e5f) || !(std::fabs(s_Pos.y) <= 1e5f) ||
+            !(std::fabs(s_Pos.z) <= 1e5f))
             return r.Fail();
+        s_Owner.xf.rot = UnpackQuat(s_Rot);
     }
 
     return true;

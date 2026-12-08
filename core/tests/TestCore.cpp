@@ -107,13 +107,16 @@ TEST(Protocol_RoundTripAll) {
             NpcState s;
             s.id = 0xFEEDE71590000000ull + i;
             s.xf.pos = { static_cast<float>(i), 1.f, 2.f };
-            s.flags = NpcFlag_Alive;
+            s.flags = NpcFlag_Alive | NpcFlag_AnimatedRoot;
+            s.authority = i + 1;
+            s.rootRotation = Normalize(Quat { 0.1f, 0.2f, 0.3f, 0.9f });
             m.npcs.push_back(s);
         }
 
         const auto s_Bytes = Encode(m);
         CHECK(s_Bytes.size() <= kMaxMessageSize);
         CHECK(Decode(s_Bytes, o) && o.npcs.size() == kMaxNpcsPerSnapshot && o.npcs[31].id == m.npcs[31].id);
+        CHECK(o.npcs.back().authority == m.npcs.back().authority && AngleBetween(o.npcs.back().rootRotation, m.npcs.back().rootRotation) < 0.004f);
 
         m.npcs.push_back(m.npcs[0]); // one over the cap
         CHECK(!Decode(Encode(m), o));
@@ -286,6 +289,8 @@ TEST(Protocol_NpcPoseCarriesOnlyChangedBones) {
     m.epoch = 3;
     m.timeMs = 1234;
     m.id = 0xfeedfacecafebeefull;
+    m.authority = 9;
+    m.baseTimeMs = m.timeMs;
     m.full = true;
     m.boneCount = 231;
     m.rootPos = { 0.001f, -0.25f, 0.f };
@@ -308,6 +313,8 @@ TEST(Protocol_NpcPoseCarriesOnlyChangedBones) {
     c.epoch = 3;
     c.timeMs = 1300;
     c.id = m.id;
+    c.authority = m.authority;
+    c.baseTimeMs = m.timeMs;
     c.full = false;
     c.boneCount = 231;
     c.pelvisPos = { 0.f, 0.03f, 1.04f };
@@ -320,13 +327,29 @@ TEST(Protocol_NpcPoseCarriesOnlyChangedBones) {
     }
 
     s_Bytes = Encode(c);
-    CHECK_MSG(s_Bytes.size() < 80, "%zu bytes", s_Bytes.size());
+    CHECK_MSG(s_Bytes.size() <= 80, "%zu bytes", s_Bytes.size());
     REQUIRE(Decode(s_Bytes, o));
     CHECK(!o.full && o.rotations.size() == 3);
     REQUIRE(o.ApplyTo(s_Have));
     CHECK(std::fabs(Dot(s_Have.rotations[100], s_Turned)) > 0.9999f && std::fabs(Dot(s_Have.rotations[230], s_Turned)) > 0.9999f);
     CHECK(std::fabs(Dot(s_Have.rotations[7], m.rotations[7])) > 0.9999f); // untouched
     CHECK(std::fabs(s_Have.pelvisPos.z - 1.04f) < 0.001f);
+    CHECK(o.authority == m.authority && o.baseTimeMs == m.timeMs);
+    Pose s_Keyframe;
+    REQUIRE(m.ApplyTo(s_Keyframe));
+    Pose s_Decoded;
+    CHECK(!o.DecodeAgainst(s_Keyframe, m.timeMs - 1, s_Decoded));
+    REQUIRE(o.DecodeAgainst(s_Keyframe, m.timeMs, s_Decoded));
+    CHECK(AngleBetween(s_Decoded.rotations[100], s_Turned) < 0.004f);
+
+    // The following frame returned to the keyframe. Its empty delta also works
+    // if the previous delta was lost or a different pose is currently visible.
+    c.timeMs += 40;
+    std::fill(c.changed.begin(), c.changed.end(), uint8_t { 0 });
+    c.rotations.clear();
+    REQUIRE(Decode(Encode(c), o));
+    REQUIRE(o.DecodeAgainst(s_Keyframe, m.timeMs, s_Decoded));
+    CHECK(AngleBetween(s_Decoded.rotations[100], s_Keyframe.rotations[100]) < 0.004f);
 
     // Changes for a pose of another size (or none yet) can't be laid down.
     Pose s_None;
@@ -864,6 +887,21 @@ TEST(Interpolation_PlaysBackWithDelay) {
     stale.pos = { -100, 0, 0 };
     b.Push(2.1, 1000, stale);
     CHECK(b.Sample(5.0, out) && out.pos.x == 10.f);
+}
+
+TEST(Interpolation_OneClockSamplesPoseAndMotionAcrossSenderWrap) {
+    SnapshotBuffer s_Motion(0.1);
+    PoseBuffer s_Poses(0.2);
+    s_Motion.Push(20.0, UINT32_MAX - 99, {});
+    s_Motion.Push(20.2, 100, { { 2.f, 0.f, 0.f }, {} });
+    Pose s_A, s_B, s_Pose;
+    s_B.rootPos.x = 2.f;
+    s_Poses.Push(20.18, 0, s_A);
+    s_Poses.Push(20.39, 200, s_B);
+    const auto s_Time = s_Motion.PlaybackTime(20.25);
+    REQUIRE(s_Time.has_value());
+    REQUIRE(s_Poses.SampleAt(*s_Time, s_Pose));
+    CHECK(std::fabs(s_Pose.rootPos.x - 0.5f) < 0.0001f);
 }
 
 // NPCs are sent only while they move: one standing 1.5 s and then walking must stand still in

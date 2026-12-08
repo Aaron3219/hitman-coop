@@ -232,12 +232,12 @@ TEST(Script_DialogueEffectsAndStoryRevealRestoreNativeState) {
     uint32_t s_Target = 0;
     CHECK(!Restorable({ 1, PinId("OnValue"), Value_None }));
     CHECK(PrepareReplay({ 1, PinId("OnValue"), Value_None }, s_Name, s_Target) == Replay::Skip);
-    const uint32_t s_Inputs[] { PinId("SetValue"), PinId("SetValue"), PinId("SetCurrent"), PinId("Unlock") };
+    const uint32_t s_Inputs[] { PinId("SetTrue"), PinId("SetFalse"), PinId("SetCurrent"), PinId("Unlock") };
     for (size_t i = 0; i < s_Sent.size(); ++i) {
         CHECK(Restorable(s_Sent[i]) && !IsVoice(s_Sent[i]));
         CHECK(PrepareReplay(s_Sent[i], s_Name, s_Target) == Replay::Input && s_Target == s_Inputs[i]);
     }
-    CHECK(PrepareReplay(s_Sent[1], s_Name, s_Target) == Replay::Input && s_Target == PinId("SetValue"));
+    CHECK(PrepareReplay(s_Sent[1], s_Name, s_Target) == Replay::Input && s_Target == PinId("SetFalse"));
     Clear();
 }
 
