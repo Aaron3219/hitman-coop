@@ -9,6 +9,9 @@ static constexpr size_t c_HeaderSize = 2 + 2 + 2 + 4 + 1;
 static constexpr size_t c_MessageHeaderMax = 1 + 1 + 2 + 2;
 static constexpr uint8_t c_FlagReliable = 1;
 
+// How long after the newest packet one it overtook on the way can still come.
+static constexpr double c_OvertakenWithin = 1.0;
+
 Connection::Connection(Endpoint p_Remote, uint16_t p_InitialSeq, uint16_t p_InitialReliableId) :
     m_Remote(p_Remote),
     m_FirstSeq(p_InitialSeq == 0 ? 1 : p_InitialSeq),
@@ -258,7 +261,10 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     // Another game's at this address (over Steam the address is the Steam ID): the partner's game
     // restarted, or this is a new game getting what was sent the crashed one. Taken, it would keep
     // a dead connection alive and set the sequence numbers and the reliable stream wrong.
-    const bool s_JustBehind = m_HasRemoteSeq && !SeqGreater(s_Seq, m_RemoteSeq) && static_cast<uint16_t>(m_RemoteSeq - s_Seq) <= 32;
+    // A late packet is just behind the newest in number, and comes soon after it: a restarted game's
+    // numbers can come close to the crashed one's (it had sent few), but only after a restart's time.
+    const bool s_JustBehind = m_HasRemoteSeq && p_Now - m_LastReceiveTime <= c_OvertakenWithin && !SeqGreater(s_Seq, m_RemoteSeq) &&
+        static_cast<uint16_t>(m_RemoteSeq - s_Seq) <= 32;
 
     if (!IsOurs(s_Ack, s_AckBits, s_JustBehind)) {
         ++m_Stats.packetsForeign;
@@ -342,8 +348,8 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
 // A packet's ack is the newest of our packets the sender got (0, with no bits: none yet; no packet
 // of ours is numbered 0). A sender that has heard us never goes back to "none" in a newer packet;
 // and none can ack a packet we never sent, which is checkable exactly until our numbers have all
-// been used once. A packet just behind the newest of theirs (p_JustBehind) may be from before they
-// heard us, overtaken on the way.
+// been used once. A packet just behind the newest of theirs, and soon after it (p_JustBehind), may
+// be from before they heard us, overtaken on the way.
 bool Connection::IsOurs(uint16_t p_Ack, uint32_t p_AckBits, bool p_JustBehind) const {
     if (p_Ack == 0)
         return p_AckBits == 0 && (!m_RemoteHeardUs || p_JustBehind);

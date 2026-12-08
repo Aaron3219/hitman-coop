@@ -939,6 +939,25 @@ TEST(Connection_IgnoresPacketsMeantForAnEarlierGame) {
     CHECK(s_Game.PopMessage(m) && m.type == MsgType::MissionEvent && m.payload[0] == 8);
 }
 
+// A restarted game's numbers come close to the crashed one's when that had sent only a few packets
+// (it crashed in its first load). Its packets are no late ones of the crashed game's all the same:
+// that one has been silent for as long as the restart took.
+TEST(Connection_IgnoresARestartedRemoteThatHadSentLittle) {
+    Connection s_Host({ 1, 1 });
+    Connection s_Partner({ 2, 2 });
+    s_Partner.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+
+    for (int i = 0; i < 10; ++i) {
+        Deliver(s_Partner, s_Host, i * 0.1);
+        Deliver(s_Host, s_Partner, i * 0.1);
+    }
+
+    Connection s_Restarted({ 1, 1 });
+    s_Restarted.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+    CHECK(Deliver(s_Restarted, s_Host, 30.0) == 0);
+    CHECK(s_Host.Stats().packetsForeign == 1);
+}
+
 // A partner that has acked only our first packet has heard us. When packet numbers began at 0,
 // that ack read the same as "none yet", and a restarted game at that address passed for the
 // partner.

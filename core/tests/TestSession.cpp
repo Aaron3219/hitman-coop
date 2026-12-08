@@ -1376,6 +1376,43 @@ TEST(Session_PartnerWhoCrashedWhileLoadingGetsBackInOverSteam) {
     CHECK(s_Synced);
 }
 
+// The same when the game crashes in the first load, right after joining: the crashed game had sent
+// few packets, so the restarted one's numbers come close to them. They aren't taken for late
+// packets of the crashed game's, which would keep its connection alive and the player out.
+TEST(Session_PartnerWhoCrashedInTheFirstLoadGetsBackInOverSteam) {
+    Duo d(117);
+    const Endpoint s_HostSteam = Endpoint::Steam(76561198000000001ull);
+    const Endpoint s_ClientSteam = Endpoint::Steam(76561198000000002ull);
+    d.HostLoads(c_Paris, 2);
+    d.host.Host(std::make_unique<MultiSocket>(d.net->Open(c_HostEp), nullptr, d.net->Open(s_HostSteam)));
+    d.client.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+
+    while (d.client.Status().state != SessionState::Connected && d.t < 2.0)
+        d.Step(d.dt);
+
+    REQUIRE(ClientCrashesWhileLoading(d)); // it loads the host's mission at once, and crashes
+
+    FakeWorld s_World("again");
+    Session s_Again(s_World, Duo::WithName({}, "Client"));
+    s_Again.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    StepWithoutClient(d, 2.0, &s_Again);
+
+    CHECK_MSG(s_Again.Status().state == SessionState::Connected, "joiner: %s", s_Again.Status().message.c_str());
+    const SessionStatus s_Host = d.host.Status();
+    CHECK(s_Host.state == SessionState::Connected && s_Host.peerName == "Client" && !s_Host.peerBusy);
+
+    s_World.LoadScene(c_Paris, 2, 0.f);
+    s_Again.OnLocalSceneLoaded();
+    bool s_Synced = false;
+
+    for (int i = 0; i < 240 && !s_Synced; ++i) {
+        StepWithoutClient(d, d.dt, &s_Again);
+        s_Synced = d.host.Synced() && s_Again.Synced();
+    }
+
+    CHECK(s_Synced);
+}
+
 // The same address back soon (the mod retries 2 s after a dropped connection): over Steam that is
 // the same Steam ID, so it's the partner, not a third player, even while their old connection's
 // last packets are fresh. It isn't turned away, and gets in once that has been silent a moment.
@@ -1401,18 +1438,23 @@ TEST(Session_SameAddressBackSoonIsNotTurnedAway) {
     CHECK(d.host.Status().state == SessionState::Connected && d.host.Status().peerName == "Client");
 }
 
-// Anyone else is still turned away while the partner loads: their place is kept.
+// Anyone else is still turned away while the partner loads: their place is kept. The host listens
+// on every way in; the partner joined directly.
 TEST(Session_OnlyThePartnerTakesTheLoadingPartnersPlace) {
-    const auto s_TurnedAway = [](uint32_t p_Seed, const Endpoint& p_From, const char* p_Name) {
+    const Endpoint s_HostRelay = Endpoint::Relay(1);
+    const Endpoint s_HostSteam = Endpoint::Steam(76561198000000001ull);
+
+    const auto s_TurnedAway = [&](uint32_t p_Seed, const Endpoint& p_From, const char* p_Name, const Endpoint& p_To = c_HostEp) {
         Duo d(p_Seed);
         d.HostLoads(c_Paris, 2);
         d.ClientLoads(c_Paris, 2, 0.f);
-        d.Start();
+        d.host.Host(std::make_unique<MultiSocket>(d.net->Open(c_HostEp), d.net->Open(s_HostRelay), d.net->Open(s_HostSteam)));
+        d.client.Join(d.net->Open(c_ClientEp), c_HostEp, d.t);
 
         if (!d.StepUntilSynced(2.0) || !ClientCrashesWhileLoading(d))
             return false;
 
-        const SessionStatus s_Joiner = JoinWithoutClient(d, p_From, p_Name);
+        const SessionStatus s_Joiner = JoinWithoutClient(d, p_From, p_Name, p_To);
         const SessionStatus s_Host = d.host.Status();
         return s_Joiner.state == SessionState::Failed && s_Joiner.message.find("two players") != std::string::npos &&
             s_Host.state == SessionState::Connected && s_Host.peerName == "Client" && s_Host.peerBusy &&
@@ -1422,6 +1464,9 @@ TEST(Session_OnlyThePartnerTakesTheLoadingPartnersPlace) {
     CHECK(s_TurnedAway(110, { 0x0A000003, 50000 }, "Third"));             // someone else
     CHECK(s_TurnedAway(111, { c_ClientEp.ip, 50001 }, "Housemate"));      // behind the same router, another name
     CHECK(s_TurnedAway(112, { 0x0A000003, 50000 }, "Client"));            // the partner's name from another address
+    // The partner's name another way in: nothing there to tell whether it's the same player.
+    CHECK(s_TurnedAway(118, Endpoint::Steam(76561198000000003ull), "Client", s_HostSteam));
+    CHECK(s_TurnedAway(119, Endpoint::Relay(3), "Client", s_HostRelay));
 }
 
 // Playback lag follows the link: small on a steady one, larger when packets come unevenly.

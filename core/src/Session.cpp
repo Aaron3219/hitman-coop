@@ -32,22 +32,21 @@ static bool VersionsDiffer(const std::string& p_A, const std::string& p_B) {
 }
 
 // Whether a newcomer at p_From, saying p_Hello, is the partner at p_Partner (named p_PartnerName in
-// their handshake) back from a restarted game: the same name, and where both addresses tell
-// computers apart, the same one. A restarted game has a new port but keeps its IP; the co-op
-// server gives every join a new number, so there only the name tells; two Steam IDs are two people.
+// their handshake) back from a restarted game: the same name, coming the same way in, and where
+// the address tells computers apart, the same one. A restarted game has a new port but keeps its
+// IP; two Steam IDs are two people; the co-op server gives every join a new number, so there only
+// the name tells. The same name another way in tells nothing (many keep the default "Agent").
 static bool IsPartnerBack(const MsgHello& p_Hello, const Endpoint& p_From, const std::string& p_PartnerName, const Endpoint& p_Partner) {
     if (p_Hello.playerName.empty() || p_Hello.playerName != p_PartnerName)
         return false;
 
-    const auto s_IsIp = [](const Endpoint& p_Ep) { return !p_Ep.IsRelay() && !p_Ep.IsSteam(); };
+    if (p_From.IsRelay() || p_Partner.IsRelay())
+        return p_From.IsRelay() && p_Partner.IsRelay();
 
-    if (s_IsIp(p_From) && s_IsIp(p_Partner))
-        return p_From.ip == p_Partner.ip;
+    if (p_From.IsSteam() || p_Partner.IsSteam())
+        return p_From.IsSteam() && p_Partner.IsSteam() && p_From.steamId == p_Partner.steamId;
 
-    if (p_From.IsSteam() && p_Partner.IsSteam())
-        return p_From.steamId == p_Partner.steamId;
-
-    return true;
+    return p_From.ip == p_Partner.ip;
 }
 
 const char* SessionStateName(SessionState p_State) {
