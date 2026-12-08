@@ -8,6 +8,11 @@ Both players always need the same version.
 - Mitigated a crash when the partner puts away their camera. The partner's stand-in skips the
   camera model and both players can still use their own cameras. Showing the camera again needs
   a safe way to retire the game's interaction reference before destroying the stand-in's copy.
+- A player whose game crashed while loading a mission can join again as soon as it restarts. The
+  host kept their place for the crashed game for the whole time a load may take (2 minutes) and
+  turned the restarted game away with "This session already has two players". The same player
+  coming back (the same name, and the same IP when joining by address) now takes the place; anyone
+  else is still turned away while the partner loads. Joining again over Steam still waits.
 
 ## 0.15.0 (2026-12-01): made for game 3.300, with Steam invites
 

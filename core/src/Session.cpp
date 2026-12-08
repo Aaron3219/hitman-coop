@@ -31,6 +31,25 @@ static bool VersionsDiffer(const std::string& p_A, const std::string& p_B) {
     return !p_A.empty() && !p_B.empty() && p_A != p_B;
 }
 
+// Whether a newcomer at p_From, saying p_Hello, is the partner at p_Partner (named p_PartnerName in
+// their handshake) back from a restarted game: the same name, and where both addresses tell
+// computers apart, the same one. A restarted game has a new port but keeps its IP; the co-op
+// server gives every join a new number, so there only the name tells; two Steam IDs are two people.
+static bool IsPartnerBack(const MsgHello& p_Hello, const Endpoint& p_From, const std::string& p_PartnerName, const Endpoint& p_Partner) {
+    if (p_Hello.playerName.empty() || p_Hello.playerName != p_PartnerName)
+        return false;
+
+    const auto s_IsIp = [](const Endpoint& p_Ep) { return !p_Ep.IsRelay() && !p_Ep.IsSteam(); };
+
+    if (s_IsIp(p_From) && s_IsIp(p_Partner))
+        return p_From.ip == p_Partner.ip;
+
+    if (p_From.IsSteam() && p_Partner.IsSteam())
+        return p_From.steamId == p_Partner.steamId;
+
+    return true;
+}
+
 const char* SessionStateName(SessionState p_State) {
     switch (p_State) {
         case SessionState::Idle: return "Idle";
@@ -573,8 +592,21 @@ void Session::ReceivePackets(double p_Now) {
 
             if (m_Conn) {
                 // Our partner, silent a while, is most likely this newcomer reconnecting from a new
-                // address: make room (a partner who said they are loading keeps their place).
-                if (p_Now - m_Conn->LastReceiveTime() > c_ReplaceSilence && p_Now >= m_PeerBusyUntil) {
+                // address: make room. A partner who said they are loading keeps their place from
+                // anyone else, but not from themselves: their game crashed in the load and this is
+                // the restarted one (otherwise they'd be turned away until the load's grace ran out).
+                MsgHello s_Newcomer;
+                const bool s_Silent = p_Now - m_Conn->LastReceiveTime() > c_ReplaceSilence;
+                const bool s_Busy = p_Now < m_PeerBusyUntil;
+                const bool s_PartnerBack = s_Silent && s_Busy && m_PeerHandshaken && Decode(s_Hello.payload, s_Newcomer) &&
+                    IsPartnerBack(s_Newcomer, s_From, m_PeerName, m_Conn->Remote());
+
+                if (s_PartnerBack) {
+                    Log(LogLevel::Info, "net", "'%s' is back from %s (silent %.0f s while their game loaded): taking them back",
+                        m_PeerName.c_str(), s_From.ToString().c_str(), p_Now - m_Conn->LastReceiveTime());
+                }
+
+                if (s_Silent && (!s_Busy || s_PartnerBack)) {
                     DropPeer((m_PeerName.empty() ? std::string("Your friend") : m_PeerName) + " lost connection.");
                 }
                 else {
