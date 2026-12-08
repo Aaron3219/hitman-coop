@@ -167,7 +167,9 @@ void SdkWorld::OnSceneCleared() {
     m_ScriptRefs.clear();
     m_VoiceEmitters.clear();
     m_ObservedStages.clear();
-    m_CompletedStepRoots.clear();
+    m_StoryScenes.clear();
+    m_StoryActors.clear();
+    m_NextStoryActorScan = 0.0;
     m_ItemSpawnerKeys.clear();
     m_HiddenQuestSpawners.clear();
     m_MissionFlags.clear();
@@ -1386,6 +1388,33 @@ std::vector<int32_t> MatchBones(const std::vector<int32_t>& p_Source, const std:
 bool ActorDown(ZActor* p_Actor) {
     return p_Actor->IsDead() || Pacified(p_Actor);
 }
+
+bool HeroInPairedCombat(const ZHitman5* p_Hero) {
+    // Read the active movements tested by ZHeroVictimMovementConditionEntity. This
+    // field is separate from the SDK's movement restrictions. Resolve it from the
+    // native condition so an unknown game layout cannot freeze bystanders.
+    static const uint32_t s_Offset = [] {
+        const auto s_Matches = CrashGuards::FindAll(
+            "48 8B 51 20 48 8B D9 48 85 D2 0F 84 ? ? ? ? 0F B6 49 50 B8 01 00 00 00 48 D3 E0 48 85 82 ? ? ? ? 0F 97 C0 3A 43 38");
+        uint32_t s_Field = 0;
+        if (s_Matches.size() == 1)
+            std::memcpy(&s_Field, reinterpret_cast<const void*>(s_Matches.front() + 31), sizeof(s_Field));
+        if (!s_Field || s_Field % alignof(uint64_t) || s_Field > sizeof(ZHitman5) - sizeof(uint64_t))
+            s_Field = 0;
+        BlackBox::Note("victim", "native hero movement mask %s", s_Field ? "available" : "unavailable");
+        return s_Field;
+    }();
+    constexpr auto s_Bit = [](EBaseMovementType p_Type) { return uint64_t{ 1 } << static_cast<unsigned>(p_Type); };
+    using Move = EBaseMovementType;
+    constexpr uint64_t c_Paired = s_Bit(Move::eMovementTakeDown) | s_Bit(Move::eMovementSilentTakedown) |
+        s_Bit(Move::eMovementCloseCombat) | s_Bit(Move::eMovementRecoveryFinisher) | s_Bit(Move::eMovementFiberWireKill) |
+        s_Bit(Move::eMovementGrabVictim) | s_Bit(Move::eMovementContextKill) | s_Bit(Move::eMovementSnapNeck) |
+        s_Bit(Move::eMovementPullVictimFromWindow) | s_Bit(Move::eMovementPushVictimThroughWindowAndRail) |
+        s_Bit(Move::eMovementKickVictimOverLedge) | s_Bit(Move::eMovementCoupDeGrace);
+    uint64_t s_Movements = 0;
+    return p_Hero && s_Offset && CopyGuarded(reinterpret_cast<const uint8_t*>(p_Hero) + s_Offset, &s_Movements, sizeof(s_Movements)) &&
+        (s_Movements & c_Paired) != 0;
+}
 }
 
 void SdkWorld::PickLocalVictim() {
@@ -1394,17 +1423,10 @@ void SdkWorld::PickLocalVictim() {
     uint64_t s_BestId = 0;
     float s_BestScore = 1e9f;
 
-    // Whoever 47 is taking down, including the moment they go down. Body handling has its own
-    // stream, keyed by the actor the game flags as dragged or dumped.
-    if (m_InScene && GetLocalAvatar(s_Local)) {
-        // How fast our 47 moves: walking past an NPC isn't contact (a takedown or a fight has 47
-        // all but stopped). Within arm's reach while walking held the NPC still in the partner's
-        // game and passed it between the games.
-        const double s_Dt = m_Now - m_VictimPickAt;
-        const float s_Speed = s_Dt > 0.0 && s_Dt < 0.5 ? coop::Distance(s_Local.pos, m_VictimPickPrev) / static_cast<float>(s_Dt) : 0.f;
-        m_VictimPickPrev = s_Local.pos;
-        m_VictimPickAt = m_Now;
-
+    const auto s_Player = SDK()->GetLocalPlayer();
+    const bool s_Combat = m_InScene && s_Player && HeroInPairedCombat(s_Player.m_pInterfaceRef);
+    // Keep the last victim for the transition to the separate body stream.
+    if ((s_Combat || m_LocalVictim) && GetLocalAvatar(s_Local)) {
         for (const auto& [s_Id, s_Actor] : m_NpcsById) {
             if (!s_Actor || !s_Actor->m_bEnabled || m_HeldDown.count(s_Id) || s_Actor == m_RemoteVictim)
                 continue;
@@ -1420,14 +1442,11 @@ void SdkWorld::PickLocalVictim() {
             const bool s_Down = ActorDown(s_Actor);
             float s_Score;
 
-            // (No time yet on the frame it goes down: it was dropped right there, released standing
-            // to the partner, whose copy then got up again.)
             if (s_Actor == m_LocalVictim && s_Down && (m_LocalVictimDownAt < 0.0 || m_Now - m_LocalVictimDownAt < 0.5) &&
                      s_Distance < 3.f)
                 s_Score = s_Distance - 5.f;
-            // (A fist fight starts from a little further than a takedown.)
-            else if (!s_Down && s_Distance < 1.25f && (s_Speed < 0.7f || s_Actor == m_LocalVictim))
-                s_Score = s_Distance;
+            else if (s_Combat && !s_Down && s_Distance < 1.25f)
+                s_Score = s_Distance - (s_Actor == m_LocalVictim ? 2.f : 0.f);
             else
                 continue;
 
@@ -2862,6 +2881,8 @@ void SdkWorld::ListNpcs(std::vector<coop::NpcState>& p_Out) const {
         // Knocked out on the partner's screen: dead here only for want of a knock-out call.
         if (m_HeldDown.count(s_Id))
             s_State.flags = coop::NpcFlag_Alive | coop::NpcFlag_Pacified;
+        else if (s_State.flags == coop::NpcFlag_Alive && m_StoryActors.contains(s_Id))
+            s_State.flags |= coop::NpcFlag_StoryScene;
 
         m_NpcsById[s_Id] = s_Actor;
         p_Out.push_back(s_State);
@@ -6195,6 +6216,8 @@ void SdkWorld::FindDoors() {
     const STypeID* s_State = s_Type("ZStateEntity");
     const STypeID* s_StateProxy = s_Type("ZStateProxyEntity");
     const STypeID* s_Drama = s_Type("ZDramaSituation2");
+    const STypeID* s_DramaProxy = s_Type("ZDramaSituation2Proxy");
+    const STypeID* s_Fork = s_Type("ZSignalForkEntity_Void");
     const STypeID* s_Timer = s_Type("ZTimerEntity");
     const auto s_HasType = [](const ZEntityRef& p_Ref, const STypeID* p_Type) {
         return p_Ref && p_Type && p_Ref.QueryInterface(p_Type);
@@ -6213,7 +6236,12 @@ void SdkWorld::FindDoors() {
     std::unordered_set<const void*> s_LocalPresentation, s_HeroSequences, s_SpeechObjects, s_PrivateObjects, s_WatchedObjects, s_SceneRoots;
     std::unordered_map<const void*, std::pair<ZEntityRef, ZEntityBlueprintFactoryBase*>> s_PlaybackTemplates;
     std::unordered_map<const void*, std::pair<ZEntityRef, ZEntityBlueprintFactoryBase*>> s_SequenceOwners;
-    std::unordered_map<const void*, uint64_t> s_ValueKeys;
+    struct NativeValue {
+        uint64_t key;
+        ZEntityRef ref;
+        bool stage;
+    };
+    std::unordered_map<const void*, NativeValue> s_Values;
     std::unordered_map<const void*, std::pair<uint64_t, ZEntityRef>> s_Sequences;
     std::vector<std::pair<uint64_t, ZEntityRef>> s_Directors;
     std::unordered_map<void*, uint64_t> s_Volumes;
@@ -6251,7 +6279,8 @@ void SdkWorld::FindDoors() {
     m_ScriptRefs.clear();
     m_VoiceEmitters.clear();
     m_ObservedStages.clear();
-    m_CompletedStepRoots.clear();
+    m_StoryScenes.clear();
+    m_StoryActors.clear();
     m_ItemSpawnerKeys.clear();
     m_ItemSpawners.clear();
     m_MissionFlags.clear();
@@ -6378,7 +6407,7 @@ void SdkWorld::FindDoors() {
             m_BodyContainers.emplace(p_Key, BodyContainer { p_Ref, s_Native });
 
         if (const auto* s_Template = ScriptBlueprint(p_Placement.blueprint)) {
-            if (s_Template->pinConnections.size())
+            if (s_Template->pinConnections.size() || s_Template->inputPinForwardings.size() || s_Template->outputPinForwardings.size())
                 s_Instances.push_back({ p_Key, p_Ref, static_cast<ZTemplateEntityBlueprintFactory*>(p_Placement.blueprint) });
 
             if (s_Template->rootEntityIndex >= 0 && static_cast<size_t>(s_Template->rootEntityIndex) < s_Template->subEntities.size() &&
@@ -6392,8 +6421,10 @@ void SdkWorld::FindDoors() {
         // sequence track is what makes a whole prefab local.
         if (p_Placement.parent && s_IsNative(p_Ref, s_HeroCamera))
             s_PlaybackTemplates.try_emplace(p_Placement.parent.m_pObj, p_Placement.parent, p_Placement.parentFactory);
-        if (s_HasType(p_Ref, s_Value) || s_HasType(p_Ref, s_State))
-            s_ValueKeys.try_emplace(p_Ref.m_pObj, p_Key);
+        if (s_IsNative(p_Ref, s_State))
+            s_Values.try_emplace(p_Ref.m_pObj, NativeValue { p_Key, p_Ref, true });
+        else if (s_IsNative(p_Ref, s_Value))
+            s_Values.try_emplace(p_Ref.m_pObj, NativeValue { p_Key, p_Ref, false });
 
         if (s_IsNative(p_Ref, s_Sequence)) {
             s_Sequences.try_emplace(p_Ref.m_pObj, p_Key, p_Ref);
@@ -6492,13 +6523,12 @@ void SdkWorld::FindDoors() {
 
         const uint64_t s_Blueprint = p_Placement.blueprint ? p_Placement.blueprint->m_ridResource.GetID() : 0;
 
-        if (s_Blueprint == MissionGraph::c_OpportunityStep) {
+        if (s_Blueprint == MissionGraph::c_OpportunityStep && p_Ref.GetProperty<bool>("CompletionPermanent").Get()) {
             const auto s_Completed = TemplateMember(p_Ref, p_Placement.blueprint, s_Blueprint, MissionGraph::c_OpportunityStepCompleted);
             if (s_Completed && !s_WatchedObjects.contains(s_Completed.m_pObj)) {
                 const int s_Index = p_Placement.blueprint->GetSubEntityIndex(MissionGraph::c_OpportunityStepCompleted);
                 const uint64_t s_Key = (p_Key ^ p_Placement.blueprint->GetSubEntityId(s_Index)) * 0x100000001B3ull + 0x9E3779B97F4A7C15ull;
-                const uint64_t s_WatchKey = s_WatchSignal(s_Key, s_Completed, WorldScript::Source::ProgressFlag, "completed mission story step");
-                m_CompletedStepRoots.emplace(s_WatchKey, p_Ref);
+                s_WatchSignal(s_Key, s_Completed, WorldScript::Source::ProgressFlag, "completed mission story step");
             }
         }
 
@@ -6515,8 +6545,16 @@ void SdkWorld::FindDoors() {
         if (s_Blueprint == MissionGraph::c_FocusedInteraction)
             s_WatchSignal(p_Key, p_Ref, WorldScript::Source::LocalPresentation, "local focused interaction");
 
-        if (s_Blueprint == MissionGraph::c_DialogLine || s_Blueprint == MissionGraph::c_ActorOneLiner ||
-            s_Blueprint == MissionGraph::c_DramaSituation)
+        if (s_Blueprint == MissionGraph::c_DramaSituation &&
+            (p_Ref.GetProperty<bool>("m_bTerminateOnDone").Get() ||
+             p_Ref.GetProperty<EExclusionLayer>("m_eExclusionLayer").Get() == EExclusionLayer::EL_STORY)) {
+            const auto s_Playing = TemplateMember(p_Ref, p_Placement.blueprint, s_Blueprint, MissionGraph::c_DramaPlaying);
+            const auto s_Screenplay = TemplateMember(p_Ref, p_Placement.blueprint, s_Blueprint, MissionGraph::c_DramaScreenplay);
+            if (s_Playing && s_Screenplay)
+                m_StoryScenes.push_back({ s_Playing, s_Screenplay });
+        }
+
+        if (MissionGraph::ScenePlayback(s_Blueprint) || s_IsNative(p_Ref, s_Drama) || s_IsNative(p_Ref, s_DramaProxy))
             s_SpeechObjects.insert(p_Ref.m_pObj);
 
         if (s_Blueprint == MissionGraph::c_IntelSpeech) {
@@ -6641,6 +6679,15 @@ void SdkWorld::FindDoors() {
         return nullptr;
     };
 
+    MissionGraph::OutcomeGraph s_Outcomes;
+    std::unordered_set<const void*> s_FocusedValues;
+    using MissionGraph::Pin;
+    using MissionGraph::Side;
+    using WorldScript::PinId;
+    const auto s_Pin = [](const ZEntityRef& p_Ref, const ZString& p_Name, Side p_Side) {
+        return Pin { p_Ref.m_pObj, Hash::Crc32(p_Name.c_str(), p_Name.size()), p_Side };
+    };
+
     for (const auto& s_Instance : s_Instances) {
         const auto& s_Template = *s_Instance.factory->m_pTemplateEntityBlueprint;
         const size_t s_Count = s_Template.subEntities.size();
@@ -6659,6 +6706,7 @@ void SdkWorld::FindDoors() {
             const void* action = nullptr;
             bool value = false;
             bool stage = false;
+            bool forwardsInput = false;
         };
         std::vector<Node> s_Nodes(s_Count);
         std::vector<MissionGraph::Flow> s_Flow(s_Count);
@@ -6668,6 +6716,9 @@ void SdkWorld::FindDoors() {
             s_Node.ref = ZEntityRef(s_Instance.factory->GetSubEntity(s_Instance.ref.m_pObj, static_cast<int>(i)));
             if (!s_Node.ref)
                 continue;
+            auto* s_Blueprint = s_Instance.factory->GetSubEntityBlueprint(static_cast<int>(i));
+            if (const auto* s_Nested = ScriptBlueprint(s_Blueprint))
+                s_Node.forwardsInput = s_Nested->inputPinForwardings.size() != 0;
             if (s_Condition)
                 s_Node.condition = s_Node.ref.QueryInterface(s_Condition);
             s_Node.value = s_IsNative(s_Node.ref, s_Value);
@@ -6677,13 +6728,14 @@ void SdkWorld::FindDoors() {
             }
             if (s_Node.value)
                 s_Node.effect = s_Node.ref;
-            else if (s_HasType(s_Node.ref, s_ValueSet)) {
-                if (const auto* s_Target = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_Node.ref, "m_rValueEntity"));
-                    s_Target && s_HasType(*s_Target, s_Value))
-                    s_Node.effect = *s_Target;
+            else if (auto* s_Setter = s_ValueSet ? static_cast<ZEntityImpl*>(s_Node.ref.QueryInterface(s_ValueSet)) : nullptr) {
+                ZEntityRef s_SetterRef;
+                s_Setter->GetID(s_SetterRef);
+                if (const auto* s_Target = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_SetterRef, "m_rValueEntity")); s_Target && *s_Target)
+                    if (auto* s_Native = s_Value ? static_cast<ZEntityImpl*>(s_Target->QueryInterface(s_Value)) : nullptr)
+                        s_Native->GetID(s_Node.effect);
             }
             else {
-                auto* s_Blueprint = s_Instance.factory->GetSubEntityBlueprint(static_cast<int>(i));
                 s_Node.effect = s_IsNative(s_Node.ref, s_State) ? s_Node.ref :
                     TemplateMember(s_Node.ref, s_Blueprint, MissionGraph::c_StateTemplate, MissionGraph::c_StateEntity);
                 if (!s_Node.effect) {
@@ -6705,10 +6757,11 @@ void SdkWorld::FindDoors() {
                 s_Flow[i] = MissionGraph::Flow::Action;
             }
         }
+        for (const auto& s_Link : s_Template.inputPinForwardings)
+            if (s_Valid(s_Link))
+                s_Nodes[s_Link.fromID].forwardsInput = true;
 
         std::vector<MissionGraph::Connection> s_Links;
-        std::vector<MissionGraph::Connection> s_EffectLinks;
-        std::vector<size_t> s_EffectOrigins;
         std::unordered_map<uint64_t, uint8_t> s_FocusedFlags;
         std::vector<bool> s_Resets(s_Count);
         for (const auto& s_Link : s_Template.pinConnections) {
@@ -6728,16 +6781,6 @@ void SdkWorld::FindDoors() {
             if (s_Flow[s_To] != MissionGraph::Flow::LocalPresentation ||
                 WorldScript::LocalPresentationInput(Hash::Crc32(s_Link.toPinName.c_str(), s_Link.toPinName.size())))
                 s_Links.push_back({ s_From, s_To });
-
-            const auto& s_Target = s_Nodes[s_To];
-            if (!s_Target.effect || (s_Target.stage
-                ? s_Link.toPinName == "SetCurrent" || s_Link.toPinName == "SetTrue"
-                : s_Link.toPinName == "SetTrue" || s_Link.toPinName == "SetFalse" || s_Link.toPinName == "SetValue" ||
-                    s_Link.toPinName == "Toggle"))
-                s_EffectLinks.push_back({ s_From, s_To });
-            if (s_Flow[s_From] == MissionGraph::Flow::Action || s_SpeechObjects.contains(s_Nodes[s_From].ref.m_pObj) ||
-                s_HasType(s_Nodes[s_From].ref, s_Drama))
-                s_EffectOrigins.push_back(s_From);
 
             if (s_Link.toPinName == "SetFalse" || s_Link.toPinName == "SetValue" || s_Link.toPinName == "Toggle")
                 s_Resets[s_To] = true;
@@ -6760,26 +6803,53 @@ void SdkWorld::FindDoors() {
                     s_Instance.factory->GetSubEntityBlueprint(s_Link.fromID), s_Link.fromPinName, 0))
                     s_LocalActions.insert(s_Action);
 
-        const uint64_t s_Blueprint = s_Instance.factory->m_ridResource.GetID();
-        if (!s_EffectOrigins.empty() && s_Blueprint != MissionGraph::c_ActorOneLiner &&
-            s_Blueprint != MissionGraph::c_DialogLine && s_Blueprint != MissionGraph::c_IntelSpeech) {
-            const auto s_Effects = MissionGraph::SharedEffects(s_Flow, s_EffectLinks, s_EffectOrigins);
-            for (size_t i = 0; i < s_Effects.size(); ++i) {
-                const auto& s_Node = s_Nodes[i];
-                if (!s_Effects[i] || s_Private[i] || !s_Node.effect || s_PrivateObjects.contains(s_Node.effect.m_pObj))
-                    continue;
+        const bool s_Playback = MissionGraph::ScenePlayback(s_Instance.factory->m_ridResource.GetID());
+        const auto s_Output = [&](const Node& p_Node, const ZString& p_Name) {
+            const auto s_From = s_Pin(p_Node.ref, p_Name, Side::Output);
+            if ((s_SpeechObjects.contains(s_From.entity) && MissionGraph::SceneCompleted(s_From.id)) ||
+                (s_Actions.contains(s_From.entity) && WorldScript::ActionCompleted(s_From.id)))
+                s_Outcomes.CompleteAt(s_From);
 
-                // A seat or another focused interaction supplies a per-player observation.
-                // The presence sync owns its combined value.
-                const bool s_Presence = std::ranges::any_of(s_FocusedFlags, [i](const auto& p_Flag) {
-                    return static_cast<uint32_t>(p_Flag.first) == i && p_Flag.second == 3;
-                });
-                if (!s_Presence)
-                    if (const auto s_Effect = s_ValueKeys.find(s_Node.effect.m_pObj); s_Effect != s_ValueKeys.end())
-                        s_WatchState(s_Effect->second, s_Node.effect, s_Node.effect,
-                            s_Node.stage ? WorldScript::Source::StoryState : WorldScript::Source::MissionValue);
+            // These native relays return a result on the current call. A timer or a
+            // separate scene has its own lifecycle and its own completion signal.
+            if (std::string_view(p_Name.c_str(), p_Name.size()).starts_with("Out") && s_IsNative(p_Node.ref, s_Fork))
+                s_Outcomes.Connect({ s_From.entity, PinId("In"), Side::Input }, s_From);
+            if (s_From.id == PinId("OnTrue") || s_From.id == PinId("OnFalse")) {
+                if (s_IsNative(p_Node.ref, s_Poll))
+                    s_Outcomes.Connect({ s_From.entity, PinId("Poll"), Side::Input }, s_From);
+                if (s_IsNative(p_Node.ref, s_StateProxy))
+                    s_Outcomes.Connect({ s_From.entity, PinId("Get"), Side::Input }, s_From);
             }
+            return s_From;
+        };
+        const auto s_Input = [&](const Node& p_Node, const ZString& p_Name) {
+            const auto s_To = s_Pin(p_Node.ref, p_Name, Side::Input);
+            if (!s_Playback && p_Node.effect && !s_PrivateObjects.contains(p_Node.effect.m_pObj)) {
+                const bool s_Write = p_Node.stage ? s_To.id == PinId("SetCurrent") || s_To.id == PinId("SetTrue") :
+                    s_To.id == PinId("SetTrue") || s_To.id == PinId("SetFalse") || s_To.id == PinId("SetValue") || s_To.id == PinId("Toggle");
+                if (s_Write)
+                    s_Outcomes.Writes(s_To, p_Node.effect.m_pObj);
+            }
+            return s_To;
+        };
+        const auto s_Connectable = [&](const SEntityTemplatePinConnection& p_Link) {
+            return s_Valid(p_Link) && s_Nodes[p_Link.fromID].ref && s_Nodes[p_Link.toID].ref &&
+                s_Flow[p_Link.fromID] != MissionGraph::Flow::LocalPresentation && s_Flow[p_Link.toID] != MissionGraph::Flow::LocalPresentation &&
+                !s_Private[p_Link.fromID] && !s_Private[p_Link.toID];
+        };
+        for (const auto& s_Link : s_Template.pinConnections) {
+            if (!s_Connectable(s_Link))
+                continue;
+            const auto& s_Target = s_Nodes[s_Link.toID];
+            if (s_Target.effect || s_Target.forwardsInput || s_Flow[s_Link.toID] == MissionGraph::Flow::Relay)
+                s_Outcomes.Connect(s_Output(s_Nodes[s_Link.fromID], s_Link.fromPinName), s_Input(s_Target, s_Link.toPinName));
         }
+        for (const auto& s_Link : s_Template.inputPinForwardings)
+            if (s_Connectable(s_Link))
+                s_Outcomes.Connect(s_Pin(s_Nodes[s_Link.fromID].ref, s_Link.fromPinName, Side::Input), s_Input(s_Nodes[s_Link.toID], s_Link.toPinName));
+        for (const auto& s_Link : s_Template.outputPinForwardings)
+            if (s_Connectable(s_Link))
+                s_Outcomes.Connect(s_Output(s_Nodes[s_Link.fromID], s_Link.fromPinName), s_Pin(s_Nodes[s_Link.toID].ref, s_Link.toPinName, Side::Output));
 
         std::unordered_set<size_t> s_Focused;
         for (const auto& [s_Pair, s_Edges] : s_FocusedFlags) {
@@ -6787,6 +6857,7 @@ void SdkWorld::FindDoors() {
             if (s_Edges == 3 && !s_Private[s_Node] &&
                 s_BindPresence(s_Nodes[s_Node].condition, s_Key(s_Node), MissionPresence::Kind::Value)) {
                 s_Focused.insert(s_Node);
+                s_FocusedValues.insert(s_Nodes[s_Node].ref.m_pObj);
                 MissionPresence::RegisterOutput(s_Nodes[s_Node].ref.m_pObj, s_Nodes[s_Node].condition);
             }
         }
@@ -6823,6 +6894,16 @@ void SdkWorld::FindDoors() {
         }
     }
 
+    size_t s_SharedValues = 0;
+    for (const auto* s_Object : s_Outcomes.Values()) {
+        const auto s_Value = s_Values.find(s_Object);
+        if (s_Value == s_Values.end() || s_FocusedValues.contains(s_Object) || s_WatchedObjects.contains(s_Object))
+            continue;
+        const auto& [s_Key, s_Ref, s_Stage] = s_Value->second;
+        s_WatchState(s_Key, s_Ref, s_Ref, s_Stage ? WorldScript::Source::StoryState : WorldScript::Source::MissionValue);
+        ++s_SharedValues;
+    }
+
     std::erase_if(m_Presence, [&](const auto& p_Binding) { return s_PrivatePredicates.contains(p_Binding.second.condition); });
 
     for (auto& [s_Key, s_Door] : m_Doors)
@@ -6848,6 +6929,7 @@ void SdkWorld::FindDoors() {
                 std::to_string(s_Shared) + " of a kind that is shared with the partner");
         if (m_Trace)
             m_Trace("script: " + std::to_string(m_Presence.size()) + " shared presence predicates, " +
+                std::to_string(s_SharedValues) + " values from authored scene outcomes, " +
                 std::to_string(s_LocalActions.size()) + " local presentation actions, " +
                 std::to_string(m_BodyContainers.size()) + " native body containers");
     }
@@ -8126,6 +8208,7 @@ void SdkWorld::UpdateMissionSync(bool p_Synced) {
     UpdatePeerVoices();
     UpdatePeerMissionActions();
     UpdateStorySelection();
+    UpdateStoryActors();
 
     if (!p_Synced) {
         if (m_Now >= m_NextOfflineNpcScan) {
@@ -8138,6 +8221,37 @@ void SdkWorld::UpdateMissionSync(bool p_Synced) {
         std::vector<coop::BodyChange> s_Bodies, s_Held;
         CollectItemChanges(s_Items);
         CollectBodyChanges(s_Bodies, s_Held);
+    }
+}
+
+void SdkWorld::UpdateStoryActors() {
+    if (m_Now < m_NextStoryActorScan)
+        return;
+    m_NextStoryActorScan = m_Now + 0.1;
+    m_StoryActors.clear();
+    const auto s_Current = [](const ZEntityRef& p_State) {
+        const auto* s_Value = PropertyAddress(p_State, "m_bIsCurrent");
+        return s_Value && *s_Value;
+    };
+    for (const auto& s_Scene : m_StoryScenes) {
+        if (!s_Current(s_Scene.playing))
+            continue;
+        ForEachEntityInProperty(s_Scene.screenplay, "m_aRoles", [&](const ZEntityRef& p_Role) {
+            if (!p_Role)
+                return;
+            auto s_Role = TemplateMember(p_Role, p_Role.GetBlueprintFactory(), MissionGraph::c_ScreenplayRole, MissionGraph::c_ScreenplayRoleEntity);
+            if (!s_Role)
+                s_Role = p_Role;
+            if (const auto* s_Active = PropertyAddress(s_Role, "m_bActive"); s_Active && !*s_Active)
+                return;
+            const auto* s_Bound = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_Role, "m_rActor"));
+            const auto* s_Provider = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_Role, "m_rActorProvider"));
+            auto* s_Actor = s_Bound && *s_Bound ? s_Bound->QueryInterface<ZActor>() : nullptr;
+            if (!s_Actor && s_Provider && *s_Provider)
+                s_Actor = s_Provider->QueryInterface<ZActor>();
+            if (const auto s_Id = NpcIdOf(s_Actor))
+                m_StoryActors.insert(s_Id);
+        });
     }
 }
 
@@ -8364,19 +8478,6 @@ bool SignalMissionPin(const ZEntityRef& p_Ref, uint32_t p_Pin, const ZObjectRef&
     }
 }
 
-bool CommitMissionStep(ZEntityRef p_Step, const ZEntityRef& p_Latch, const ZObjectRef& p_True, const ZObjectRef& p_Empty) noexcept {
-    __try {
-        // The story template exposes its completion latch to dependencies only when
-        // CompletionPermanent is set. Our partner's committed step satisfies it here.
-        if (!p_Step.SetProperty(Hash::Crc32("CompletionPermanent"), p_True))
-            return false;
-        p_Latch.SignalInputPin(WorldScript::PinId("SetTrue"), p_Empty);
-        return true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 }
 
 bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring, std::optional<uint64_t> p_VoiceSpeaker) {
@@ -8419,10 +8520,7 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restor
     std::string s_Name;
     uint32_t s_TargetPin = 0;
     const auto s_Replay = WorldScript::PrepareReplay(p_Pin, s_Name, s_TargetPin);
-    const auto s_Step = m_CompletedStepRoots.find(p_Pin.key);
-    const bool s_CommitStep = s_Step != m_CompletedStepRoots.end() && WorldScript::Restorable(p_Pin);
-
-    if (s_Replay == WorldScript::Replay::Skip && !s_CommitStep) {
+    if (s_Replay == WorldScript::Replay::Skip) {
         RememberScriptPin(p_Pin);
         return true;
     }
@@ -8438,11 +8536,7 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restor
     const WorldScript::ReplayScope s_Scope;
     bool s_Applied;
 
-    if (s_CommitStep) {
-        const ZVariant<bool> s_True(true);
-        s_Applied = CommitMissionStep(s_Step->second, s_Ref, s_True, {});
-    }
-    else if (p_Pin.key == m_IngramPhotoOfferKey) {
+    if (p_Pin.key == m_IngramPhotoOfferKey) {
         const auto s_Spawner = m_ScriptRefs.find(m_IngramPhotoSpawnerKey);
         s_Applied = s_Spawner != m_ScriptRefs.end() && !m_LocalQuestItems.contains(MissionGraph::c_IngramPhoto) &&
             !m_PeerQuestItems.contains(MissionGraph::c_IngramPhoto) &&
@@ -8465,6 +8559,10 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restor
             s_Voice.handle = ReadVoiceHandle(s_Voice.entity, m_VoiceHandleOffset);
         if (!s_Applied)
             WorldScript::StopPeerVoice(s_Voice.entity.m_pObj);
+    }
+    else if (s_TargetPin == WorldScript::PinId("SetValue") && p_Pin.kind == WorldScript::Value_Bool && s_Replay == WorldScript::Replay::Input) {
+        const auto* s_Current = PropertyAddress(s_Ref, "m_bValue");
+        s_Applied = (s_Current && (*s_Current != 0) == (p_Pin.bits != 0)) || SignalMissionPin(s_Ref, s_TargetPin, s_Data, true);
     }
     else {
         s_Applied = SignalMissionPin(s_Ref, s_TargetPin, s_Data, s_Replay == WorldScript::Replay::Input);

@@ -496,7 +496,6 @@ public:
     std::unordered_map<uint64_t, VoiceEmitter> m_VoiceEmitters;
     uint32_t m_VoiceHandleOffset = 0;
     std::unordered_map<uint64_t, ZEntityRef> m_ObservedStages;
-    std::unordered_map<uint64_t, ZEntityRef> m_CompletedStepRoots;
     std::unordered_map<const void*, uint64_t> m_ItemSpawnerKeys;
     std::unordered_map<uint64_t, ZEntityRef> m_ItemSpawners;
     std::unordered_set<uint64_t> m_SpawnerPickups;
@@ -514,6 +513,13 @@ public:
         ZEntityRef root, tracked, hintTracked;
     };
     std::vector<MissionStory> m_MissionStories;
+    struct StoryScene {
+        ZEntityRef playing, screenplay;
+    };
+    std::vector<StoryScene> m_StoryScenes;
+    std::unordered_set<uint64_t> m_StoryActors;
+    double m_NextStoryActorScan = 0.0;
+    void UpdateStoryActors();
     uint64_t m_SelectedStory = 0;
     std::optional<uint64_t> m_PeerStory;
     double m_PeerStoryUntil = 0.0;
@@ -878,8 +884,6 @@ private:
     float m_GlowColour[3] { 0.71f, 0.40f, 1.0f };
     int m_GlowColoured = 0;          // render settings recoloured in this scene
     double m_GlowColouredAt = -100.0;
-    coop::Vec3 m_VictimPickPrev {};  // our 47 at the last victim pick (its speed)
-    double m_VictimPickAt = -100.0;
     mutable std::vector<int32_t> m_SilhouetteParents;
     mutable const void* m_SilhouetteParentsOf = nullptr;
     mutable std::string m_SilhouetteWhy, m_SilhouetteTold; // why the partner's silhouette is or isn't drawn (the log)

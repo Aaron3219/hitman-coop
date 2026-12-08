@@ -512,6 +512,41 @@ TEST(Session_PuppetThatWontStayPutRunsItsOwnAi) {
     CHECK(d.clientWorld.puppets.count(0x1001));
 }
 
+TEST(Session_StoryNpcKeepsTheGameRunningItsScene) {
+    SessionConfig s_Cfg;
+    s_Cfg.unfollowDrift = 3.f;
+    Duo d(45, s_Cfg, s_Cfg);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1001);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+    REQUIRE(d.clientWorld.puppets.contains(0x1001));
+
+    d.clientWorld.npcs.at(0x1001).flags |= NpcFlag_StoryScene;
+    d.Step(2.0);
+    REQUIRE(d.hostWorld.puppets.contains(0x1001));
+    REQUIRE(!d.clientWorld.puppets.contains(0x1001));
+
+    // Shared prerequisites can start the host's copy of the scene too. The NPC
+    // stays with the client even when the host is nearer and placement drifts.
+    d.hostWorld.npcs.at(0x1001).flags |= NpcFlag_StoryScene;
+    d.hostWorld.unplaceable.insert(0x1001);
+    d.Step(11.0);
+    CHECK(d.hostWorld.puppets.contains(0x1001));
+    CHECK(!d.clientWorld.puppets.contains(0x1001));
+    CHECK(!HasLogLine(d.hostWorld, "1001 doesn't stay where it is put"));
+
+    d.hostWorld.unplaceable.clear();
+    d.hostWorld.npcs.at(0x1001).flags &= ~NpcFlag_StoryScene;
+    d.clientWorld.npcs.at(0x1001).flags &= ~NpcFlag_StoryScene;
+    d.Step(5.0);
+    CHECK(!d.hostWorld.puppets.contains(0x1001));
+    CHECK(d.clientWorld.puppets.contains(0x1001));
+}
+
 // Players crossing back and forth by an NPC: it changes hands at most once in ownerHoldTime (each
 // change wakes an AI with old orders: flipping NPCs slid and walked through walls).
 TEST(Session_NpcOwnershipHoldsAWhile) {

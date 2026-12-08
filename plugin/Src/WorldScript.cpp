@@ -80,22 +80,7 @@ bool IsMilestone(WorldScript::Source p_Source, uint32_t p_Pin) {
         case WorldScript::Source::MissionValue: return p_Pin == PinId("OnValue");
         case WorldScript::Source::StoryReveal: return p_Pin == PinId("OnTrue");
         case WorldScript::Source::LocalPresentation: return false;
-        case WorldScript::Source::Action:
-            switch (p_Pin) {
-                case PinId("Activated"):
-                case PinId("ActivatedVoid"):
-                case PinId("Completed"):
-                case PinId("OnCompleted"):
-                case PinId("ActionCompleted"):
-                case PinId("OnActionCompleted"):
-                case PinId("Executed"):
-                case PinId("ExecutedData"):
-                case PinId("OnExecuted"):
-                case PinId("ItemUsed"):
-                case PinId("OnUsed"):
-                case PinId("OnSuccess"): return true;
-                default: return false;
-            }
+        case WorldScript::Source::Action: return WorldScript::ActionCompleted(p_Pin);
     }
 
     return false;
@@ -546,7 +531,7 @@ WorldScript::Replay WorldScript::PrepareReplay(const Fired& p_Fired, std::string
         if (s_Story && s_Entry.storyStage <= s_Stage)
             return Replay::Skip;
 
-        if (s_Seen.applied && s_Seen.kind == p_Fired.kind && s_Seen.bits == p_Fired.bits &&
+        if (s_Entry.source != Source::MissionValue && s_Seen.applied && s_Seen.kind == p_Fired.kind && s_Seen.bits == p_Fired.bits &&
             (PlaysOnce(s_Entry.source) || s_Now - s_Seen.applied < DuplicateWindow(s_Entry.source)))
             return Replay::Skip;
 

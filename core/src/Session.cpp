@@ -842,6 +842,11 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                     auto& s_Puppet = m_Puppets[s_Npc.id];
                     s_Puppet.xf.Push(p_Now, s_Snapshot.timeMs, s_Npc.xf);
                     s_Puppet.lastData = p_Now;
+                    if (!p_Msg.late) {
+                        s_Puppet.storyScene = (s_Npc.flags & NpcFlag_StoryScene) != 0;
+                        if (s_Puppet.storyScene)
+                            m_UnfollowingUntil.erase(s_Npc.id);
+                    }
                 }
             }
 
@@ -1063,6 +1068,11 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             // something only that game knows of): the client's game runs it that long (as for a
             // takedown), unless our own 47 is on it too.
             if (m_Role == SessionRole::Host && Decode(p_Msg.payload, s_Claim) && s_Claim.epoch == m_Epoch && IsSynced()) {
+                if (s_Claim.kind == NpcClaim_StoryScene) {
+                    m_ClientStoryUntil[s_Claim.id] = p_Now + std::clamp(s_Claim.tenths / 10.0, 0.5, 3.0);
+                    m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
+                    break;
+                }
                 double& s_Until = m_ClientChasedUntil[s_Claim.id];
                 s_Until = std::max(s_Until, p_Now + std::clamp(s_Claim.tenths / 10.0, 0.5, 120.0));
                 m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
@@ -1704,6 +1714,8 @@ void Session::ReleasePuppets() {
     m_NpcOwner.clear();
     m_OwnerChangedAt.clear();
     m_ClientChasedUntil.clear();
+    m_ClientStoryUntil.clear();
+    m_StoryClaimRenewAt.clear();
     m_ClaimedUntil.clear();
     m_ClaimToldUntil.clear();
     m_ContactId = 0;
@@ -1726,9 +1738,23 @@ void Session::UpdateSharedNpcs(double p_Now) {
         m_NextOwnerCheck = p_Now + m_Config.ownerCheckInterval;
         Transform s_Local;
 
+        if (m_Role == SessionRole::Client) {
+            for (const auto& s_Npc : Npcs()) {
+                if (!(s_Npc.flags & NpcFlag_StoryScene) || !s_Npc.Alive() || KnockedOut(s_Npc))
+                    continue;
+                auto& s_RenewAt = m_StoryClaimRenewAt[s_Npc.id];
+                if (p_Now >= s_RenewAt) {
+                    m_Conn->SendReliable(MsgType::NpcClaim, Encode(MsgNpcClaim { m_Epoch, s_Npc.id, 30, NpcClaim_StoryScene }));
+                    s_RenewAt = p_Now + 1.0;
+                }
+            }
+            std::erase_if(m_StoryClaimRenewAt, [p_Now](const auto& p_Claim) { return p_Claim.second < p_Now - 3.0; });
+        }
+
         if (m_Role == SessionRole::Host && m_HaveRemoteAvatar && m_World.GetLocalAvatar(s_Local)) {
             const auto& s_Npcs = Npcs();
             std::vector<NpcOwnership> s_Changes;
+            std::erase_if(m_ClientStoryUntil, [p_Now](const auto& p_Claim) { return p_Claim.second <= p_Now; });
 
             for (const auto& s_Npc : s_Npcs) {
                 if (!s_Npc.Alive() || KnockedOut(s_Npc))
@@ -1753,6 +1779,19 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     continue;
                 }
 
+                const uint8_t s_Owner = OwnerOf(s_Npc.id);
+                const bool s_HostScene = (s_Npc.flags & NpcFlag_StoryScene) != 0;
+                const bool s_ClientScene = m_ClientStoryUntil.contains(s_Npc.id);
+                if (s_HostScene || s_ClientScene) {
+                    // A scene can start twice when its prerequisites are shared. Keep its
+                    // current driver if both copies are active.
+                    const uint8_t s_Driver = s_HostScene && s_ClientScene ? s_Owner :
+                        s_HostScene ? NpcOwner_Host : NpcOwner_Client;
+                    if (s_Driver != s_Owner)
+                        s_Changes.push_back({ s_Npc.id, s_Driver });
+                    continue;
+                }
+
                 if (s_Npc.tension >= m_Config.ownerBusyTension)
                     continue;
 
@@ -1763,7 +1802,6 @@ void Session::UpdateSharedNpcs(double p_Now) {
 
                 const float s_ToHost = Distance(s_Local.pos, s_Npc.xf.pos);
                 const float s_ToClient = Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos);
-                const uint8_t s_Owner = OwnerOf(s_Npc.id);
 
                 // The host leads (see ownerHostKeepRange): the client only runs what is near its own
                 // 47 and away from the host's, and nearer the client by a margin.
@@ -1840,7 +1878,8 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 continue;
 
             auto s_Sent = m_NpcSent.find(s_Npc.id);
-            const bool s_RefreshDue = s_Sent == m_NpcSent.end() || p_Now - s_Sent->second.time >= c_NpcRefreshInterval;
+            const bool s_RefreshDue = s_Sent == m_NpcSent.end() || s_Sent->second.flags != s_Npc.flags ||
+                p_Now - s_Sent->second.time >= c_NpcRefreshInterval;
 
             if (!s_RefreshDue && Distance(s_Sent->second.xf.pos, s_Npc.xf.pos) < c_NpcMoveThreshold &&
                 AngleBetween(s_Sent->second.xf.rot, s_Npc.xf.rot) < c_NpcTurnThreshold)
@@ -1850,7 +1889,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 (m_NpcTick + static_cast<uint32_t>(s_Npc.id)) % 4 != 0)
                 continue;
 
-            m_NpcSent[s_Npc.id] = { s_Npc.xf, p_Now };
+            m_NpcSent[s_Npc.id] = { s_Npc.xf, p_Now, s_Npc.flags };
             s_Snapshot.npcs.push_back(s_Npc);
 
             if (s_Snapshot.npcs.size() == kMaxNpcsPerSnapshot)
@@ -2214,7 +2253,7 @@ void Session::MeasurePuppetDrift() {
 
         // Far from where it was put, check after check (seen in game: one went 30 m off while
         // placed every frame, then came back): the game moves it itself. Its own AI runs a while.
-        s_It->second.offPlace = s_Drift > m_Config.unfollowDrift ? s_It->second.offPlace + 1 : 0;
+        s_It->second.offPlace = !s_It->second.storyScene && s_Drift > m_Config.unfollowDrift ? s_It->second.offPlace + 1 : 0;
 
         if (s_It->second.offPlace >= 3) {
             const int s_Times = m_UnfollowCount[s_Npc.id]++;

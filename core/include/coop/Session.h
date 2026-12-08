@@ -547,6 +547,7 @@ private:
     struct SentNpc {
         Transform xf;
         double time;
+        uint8_t flags;
     };
 
     std::unordered_map<uint64_t, SentNpc> m_NpcSent;        // what the partner last got of the NPCs we run
@@ -569,13 +570,14 @@ private:
         bool hasPlaced = false;
         int offPlace = 0;           // drift checks in a row it was far from where we put it
         bool posed = false;
+        bool storyScene = false;
     };
     std::unordered_map<uint64_t, double> m_OwnerChangedAt; // host: when each NPC last changed hands
     double m_TickNow = 0.0;                                 // the time of the tick under way
     std::unordered_map<uint64_t, Puppet> m_Puppets;   // NPCs the partner runs, as they stream them
     std::unordered_set<uint64_t> m_Puppeted;          // NPCs the world has as puppets now
-    // Puppets that don't stay where they're put (the game moves them itself: a scripted walk, a
-    // ladder, a vehicle): their own AI runs until then, so at least their legs match their path.
+    // Ordinary puppets that don't stay where they're put (on a ladder or a vehicle, for example)
+    // temporarily run locally. Authored scenes keep following the game running the scene.
     std::unordered_map<uint64_t, double> m_UnfollowingUntil;
     std::unordered_map<uint64_t, int> m_UnfollowCount; // times each was let go (the next time doubles)
     Transform m_RemoteAvatarLast;
@@ -584,6 +586,8 @@ private:
     // Host: NPCs the client's game says are after the client's 47 (hunting, arresting, fighting),
     // and until when (the client sends its alerts a few times a second).
     std::unordered_map<uint64_t, double> m_ClientChasedUntil;
+    std::unordered_map<uint64_t, double> m_ClientStoryUntil;
+    std::unordered_map<uint64_t, double> m_StoryClaimRenewAt;
     // The NPC our 47 is in contact with (fighting, choking, subduing), standing, and until when:
     // it must be run by our own game. On the client it was a puppet whose AI the partner's game
     // ran, and fists went through it without a reaction. The host keeps its own; a client's is

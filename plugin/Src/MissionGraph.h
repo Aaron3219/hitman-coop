@@ -2,6 +2,8 @@
 
 #include <array>
 #include <span>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "WorldScript.h"
 
@@ -47,33 +49,66 @@ inline std::vector<bool> LocalSources(std::span<const Flow> p_Nodes, std::span<c
     return s_Sources;
 }
 
-// Follow authored continuations from an action or a line of dialogue to the
-// values it changes. Private playback is a boundary for both directions.
-inline std::vector<bool> SharedEffects(std::span<const Flow> p_Nodes, std::span<const Connection> p_Connections,
-    std::span<const size_t> p_Origins) {
-    std::vector<bool> s_Effects(p_Nodes.size()), s_Seen(p_Nodes.size());
-    std::vector<std::vector<size_t>> s_Outgoing(p_Nodes.size());
-    std::vector<size_t> s_Pending(p_Origins.begin(), p_Origins.end());
-    for (const auto& s_Link : p_Connections)
-        if (s_Link.from < p_Nodes.size() && s_Link.to < p_Nodes.size())
-            s_Outgoing[s_Link.from].push_back(s_Link.to);
+constexpr bool SceneCompleted(uint32_t p_Pin) {
+    using WorldScript::PinId;
+    switch (p_Pin) {
+        case PinId("Done"):
+        case PinId("OnDone"):
+        case PinId("Completed"):
+        case PinId("OnCompleted"):
+        case PinId("Finished"):
+        case PinId("AudioDone"):
+        case PinId("OnFinished"): return true;
+        default: return false;
+    }
+}
 
-    while (!s_Pending.empty()) {
-        const size_t s_Node = s_Pending.back();
-        s_Pending.pop_back();
-        if (s_Node >= p_Nodes.size() || s_Seen[s_Node] || p_Nodes[s_Node] == Flow::LocalPresentation)
-            continue;
-        s_Seen[s_Node] = true;
-        for (const size_t s_Target : s_Outgoing[s_Node]) {
-            if (p_Nodes[s_Target] == Flow::Predicate)
-                s_Effects[s_Target] = true;
-            if (p_Nodes[s_Target] == Flow::Relay || p_Nodes[s_Target] == Flow::Predicate)
-                s_Pending.push_back(s_Target);
+enum class Side { Input, Output };
+
+struct Pin {
+    const void* entity;
+    uint32_t id;
+    Side side;
+
+    bool operator==(const Pin&) const = default;
+};
+
+struct PinHash {
+    size_t operator()(const Pin& p_Pin) const noexcept {
+        return std::hash<const void*>{}(p_Pin.entity) ^ (static_cast<size_t>(p_Pin.id) << 1) ^ static_cast<size_t>(p_Pin.side);
+    }
+};
+
+// Template forwards connect ports on the same live entity across blueprint boundaries.
+// Keeping the port and its direction distinguishes completion from playback and reset.
+class OutcomeGraph {
+public:
+    void Connect(Pin p_From, Pin p_To) { m_Outgoing[p_From].push_back(p_To); }
+    void CompleteAt(Pin p_Pin) { m_Origins.insert(p_Pin); }
+    void Writes(Pin p_Input, const void* p_Value) { m_Writes.try_emplace(p_Input, p_Value); }
+
+    std::unordered_set<const void*> Values() const {
+        std::unordered_set<const void*> s_Values;
+        std::unordered_set<Pin, PinHash> s_Seen;
+        std::vector<Pin> s_Pending(m_Origins.begin(), m_Origins.end());
+        while (!s_Pending.empty()) {
+            const auto s_Pin = s_Pending.back();
+            s_Pending.pop_back();
+            if (!s_Seen.insert(s_Pin).second)
+                continue;
+            if (const auto s_Write = m_Writes.find(s_Pin); s_Write != m_Writes.end())
+                s_Values.insert(s_Write->second);
+            if (const auto s_Links = m_Outgoing.find(s_Pin); s_Links != m_Outgoing.end())
+                s_Pending.insert(s_Pending.end(), s_Links->second.begin(), s_Links->second.end());
         }
+        return s_Values;
     }
 
-    return s_Effects;
-}
+private:
+    std::unordered_set<Pin, PinHash> m_Origins;
+    std::unordered_map<Pin, std::vector<Pin>, PinHash> m_Outgoing;
+    std::unordered_map<Pin, const void*, PinHash> m_Writes;
+};
 
 inline constexpr uint64_t c_PeepingHelper = 0x00B1A420D1C26192;
 inline constexpr uint64_t c_Peephole = 0x00D99F82CAD76FB0;
@@ -84,6 +119,13 @@ inline constexpr uint64_t c_IngramPhotoSetpiece = 0x00E2F94A06763E36;
 inline constexpr uint64_t c_DubaiScenario = 0x006DE61CDCE4C98D;
 inline constexpr uint64_t c_ActorOneLiner = 0x0059C4DA2C277B37;
 inline constexpr uint64_t c_DramaSituation = 0x00BD25C96EAAC850;
+inline constexpr uint64_t c_DramaPlaying = 0xB65523F579EF6FF5;
+inline constexpr uint64_t c_DramaScreenplay = 0xE1E547B67BE4198A;
+inline constexpr uint64_t c_ScreenplayRole = 0x0064725514B34594;
+inline constexpr uint64_t c_ScreenplayRoleEntity = 0x8CEC3FE1AF9B7887;
+inline constexpr uint64_t c_DramaProxy = 0x00900EB78F2E0F5E;
+inline constexpr uint64_t c_TalkTo = 0x00C0E761C7C18EA7;
+inline constexpr uint64_t c_TalkToLambic = 0x0091B55E6C41F785;
 inline constexpr uint64_t c_Opportunity = 0x00F0DE6F7BD2126A;
 inline constexpr uint64_t c_OpportunityTracked = 0xEFF872E2C5A6F284;
 inline constexpr uint64_t c_OpportunityHintTracked = 0xDD12BBBB71E6B79F;
@@ -102,6 +144,11 @@ inline constexpr uint64_t c_StateEntity = 0x101C483D6AC6D733;
 inline constexpr uint64_t c_StateSetTemplate = 0x00C854B2D821C680;
 inline constexpr uint64_t c_StateSetProxy = 0xD6ED03FEB3794C79;
 inline constexpr uint64_t c_DartmoorScenario = 0x0061ABD80908FB2A;
+
+constexpr bool ScenePlayback(uint64_t p_Blueprint) {
+    return p_Blueprint == c_DramaSituation || p_Blueprint == c_DramaProxy || p_Blueprint == c_TalkTo ||
+        p_Blueprint == c_TalkToLambic || p_Blueprint == c_ActorOneLiner || p_Blueprint == c_DialogLine || p_Blueprint == c_IntelSpeech;
+}
 
 constexpr bool LocalPlayerOnly(uint64_t p_Blueprint) {
     return p_Blueprint == c_PeepingHelper || p_Blueprint == c_Peephole || p_Blueprint == c_FocusedInteraction ||

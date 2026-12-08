@@ -37,6 +37,24 @@ constexpr uint32_t PinId(const char* p_Name) {
     return ~s_Hash;
 }
 
+constexpr bool ActionCompleted(uint32_t p_Pin) {
+    switch (p_Pin) {
+        case PinId("Activated"):
+        case PinId("ActivatedVoid"):
+        case PinId("Completed"):
+        case PinId("OnCompleted"):
+        case PinId("ActionCompleted"):
+        case PinId("OnActionCompleted"):
+        case PinId("Executed"):
+        case PinId("ExecutedData"):
+        case PinId("OnExecuted"):
+        case PinId("ItemUsed"):
+        case PinId("OnUsed"):
+        case PinId("OnSuccess"): return true;
+        default: return false;
+    }
+}
+
 constexpr bool LocalPresentationInput(uint32_t p_Pin) {
     switch (p_Pin) {
         case PinId("Enter"):

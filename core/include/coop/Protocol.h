@@ -20,7 +20,7 @@ namespace coop {
 //     join it (it would share NPCs by other rules), and updates itself.
 // 22: body handling has its own ordered state and position stream.
 // 23: the host restores mission state when the peer becomes ready.
-constexpr uint32_t kProtocolVersion = 26;
+constexpr uint32_t kProtocolVersion = 27;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;
@@ -115,6 +115,7 @@ struct OutfitDesc {
 enum NpcFlags : uint8_t {
     NpcFlag_Alive = 1 << 0,
     NpcFlag_Pacified = 1 << 1,
+    NpcFlag_StoryScene = 1 << 2,
 };
 
 struct NpcState {
@@ -160,15 +161,16 @@ struct MsgSceneInfo {
     bool Read(ByteReader& r);
 };
 
-// Client to host: our 47 hit (shot, threw something at, struck) an NPC the host's game runs. The
-// hit lands in our game, where the NPC was a puppet whose own AI was off: it ignored knock-outs. The
-// client runs it from that moment (it is un-puppeted at once), and the host hands it over.
+enum NpcClaimKind : uint8_t { NpcClaim_Contact = 0, NpcClaim_StoryScene = 1 };
+
+// Client to host: this game is running a reaction or an authored story scene for the actor.
 struct MsgNpcClaim {
     uint32_t epoch = 0;
     uint64_t id = 0;
     // How long the claim is for, in tenths of a second (a hit: 3 s; an NPC looking into a noise
     // its game heard: the length of an investigation).
     uint16_t tenths = 30;
+    uint8_t kind = NpcClaim_Contact;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

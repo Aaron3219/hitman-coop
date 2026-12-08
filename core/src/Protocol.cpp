@@ -272,10 +272,11 @@ void MsgNpcClaim::Write(ByteWriter& w) const {
     w.U32(epoch);
     w.U64(id);
     w.U16(tenths);
+    w.U8(kind);
 }
 
 bool MsgNpcClaim::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U64(id) && r.U16(tenths) && id != 0;
+    return r.U32(epoch) && r.U64(id) && r.U16(tenths) && r.U8(kind) && id != 0 && kind <= NpcClaim_StoryScene;
 }
 
 void MsgSceneReady::Write(ByteWriter& w) const {
@@ -547,7 +548,7 @@ bool MsgNpcSnapshot::Read(ByteReader& r) {
 
         s_Npc.xf.rot = UnpackQuat(s_Rot);
 
-        if (s_Npc.flags & ~(NpcFlag_Alive | NpcFlag_Pacified))
+        if (s_Npc.flags & ~(NpcFlag_Alive | NpcFlag_Pacified | NpcFlag_StoryScene))
             return r.Fail();
     }
 

@@ -237,24 +237,55 @@ TEST(Script_DialogueEffectsAndStoryRevealRestoreNativeState) {
         CHECK(Restorable(s_Sent[i]) && !IsVoice(s_Sent[i]));
         CHECK(PrepareReplay(s_Sent[i], s_Name, s_Target) == Replay::Input && s_Target == s_Inputs[i]);
     }
+    CHECK(PrepareReplay(s_Sent[1], s_Name, s_Target) == Replay::Input && s_Target == PinId("SetValue"));
     Clear();
 }
 
-TEST(Script_SharedEffectsFollowAuthoredRelaysAndStopAtPrivatePlayback) {
-    using MissionGraph::Flow;
-    const Flow s_Nodes[] {
-        Flow::Other, Flow::Relay, Flow::Predicate, Flow::Predicate,
-        Flow::LocalPresentation, Flow::Predicate, Flow::Other, Flow::Predicate
-    };
-    const MissionGraph::Connection s_Links[] {
-        { 0, 1 }, { 1, 2 }, { 2, 1 }, { 2, 3 }, { 1, 4 }, { 4, 5 }, { 1, 6 }, { 6, 7 }
-    };
-    const size_t s_Origins[] { 0 };
-    const auto s_Effects = MissionGraph::SharedEffects(s_Nodes, s_Links, s_Origins);
-    CHECK(s_Effects[2]);
-    CHECK(s_Effects[3]);
-    CHECK(!s_Effects[5]);
-    CHECK(!s_Effects[7]);
+TEST(Script_ConversationCompletionFollowsTemplateForwardsToTheNativeValue) {
+    using namespace MissionGraph;
+    int s_Line, s_Conversation, s_Wrapper, s_Bool;
+    const Pin s_LineDone { &s_Line, PinId("OnFinished"), Side::Output };
+    const Pin s_ConversationDone { &s_Conversation, PinId("OnDone"), Side::Output };
+    const Pin s_GreetingsDone { &s_Wrapper, PinId("GreetingsDone"), Side::Output };
+    const Pin s_PromptEnabled { &s_Bool, PinId("SetTrue"), Side::Input };
+    OutcomeGraph s_Graph;
+    s_Graph.CompleteAt(s_LineDone);
+    s_Graph.Connect(s_LineDone, s_ConversationDone);
+    s_Graph.Connect(s_ConversationDone, s_GreetingsDone);
+    s_Graph.Connect(s_GreetingsDone, s_PromptEnabled);
+    s_Graph.Writes(s_PromptEnabled, &s_Bool);
+    CHECK(s_Graph.Values() == std::unordered_set<const void*>{ &s_Bool });
+}
+
+TEST(Script_CompletionFollowsRelayAndSetterForwardsWithoutPlaybackFlags) {
+    using namespace MissionGraph;
+    int s_TalkTo, s_Fork, s_Wrapper, s_Setter, s_Value, s_PrepareEscort, s_WrongSide;
+    const Pin s_TalkDone { &s_TalkTo, PinId("OnDone"), Side::Output };
+    const Pin s_TalkStarted { &s_TalkTo, PinId("OnStart"), Side::Output };
+    const Pin s_RelayIn { &s_Fork, PinId("In"), Side::Input };
+    const Pin s_RelayOut { &s_Fork, PinId("Out02"), Side::Output };
+    const Pin s_Reset { &s_Wrapper, PinId("SetFalse"), Side::Input };
+    const Pin s_NativeReset { &s_Setter, PinId("SetFalse"), Side::Input };
+    const Pin s_RuntimeState { &s_PrepareEscort, PinId("SetCurrent"), Side::Input };
+    const Pin s_Unrelated { &s_WrongSide, PinId("SetTrue"), Side::Input };
+    CHECK(SceneCompleted(s_TalkDone.id));
+    CHECK(!SceneCompleted(s_TalkStarted.id));
+    CHECK(!SceneCompleted(PinId("OnAborted")));
+    CHECK(!ActionCompleted(PinId("Started")));
+
+    OutcomeGraph s_Graph;
+    s_Graph.CompleteAt(s_TalkDone);
+    s_Graph.Connect(s_TalkDone, s_RelayIn);
+    s_Graph.Connect(s_RelayIn, s_RelayOut);
+    s_Graph.Connect(s_RelayOut, s_RelayIn);
+    s_Graph.Connect(s_RelayOut, s_Reset);
+    s_Graph.Connect(s_Reset, s_NativeReset);
+    s_Graph.Writes(s_NativeReset, &s_Value);
+    s_Graph.Connect(s_TalkStarted, s_RuntimeState);
+    s_Graph.Writes(s_RuntimeState, &s_PrepareEscort);
+    s_Graph.Connect({ &s_Wrapper, s_Reset.id, Side::Output }, s_Unrelated);
+    s_Graph.Writes(s_Unrelated, &s_WrongSide);
+    CHECK(s_Graph.Values() == std::unordered_set<const void*>{ &s_Value });
 }
 
 TEST(Script_StoryDoesNotReturnToTheStaffAfterTheEscort) {
