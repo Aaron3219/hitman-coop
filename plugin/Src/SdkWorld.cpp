@@ -9,6 +9,7 @@
 #include "RigScan.h"
 #include "Hooks.h"
 #include "BoneProbe.h"
+#include "StandInItems.h"
 
 #include "coop/GameEvents.h"
 #include "coop/Math.h"
@@ -5744,7 +5745,8 @@ void SdkWorld::UpdateStandInItem() {
 void SdkWorld::UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where) {
     // Hidden (out of the mission, or far off): nothing to give away. The same item in hand and on
     // the back (a frame mid-draw): only in hand.
-    std::string s_Want = m_PartnerHidden ? std::string() : p_Slot.wanted;
+    const auto s_Visual = m_PartnerHidden ? std::string_view() : StandInItems::VisualRepositoryId(p_Slot.wanted);
+    std::string s_Want(s_Visual);
 
     if (&p_Slot == &m_BackSlot && s_Want == m_HandSlot.wanted)
         s_Want.clear();

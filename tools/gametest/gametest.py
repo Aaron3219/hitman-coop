@@ -794,6 +794,16 @@ def scenario_extras(g, r, ctx):
     r.check("the report names the mod's function and what the mod was doing", "FaultForTest" in text and "the mod was in:" in text and "code:" in text,
             [l for l in text.splitlines() if "hitmancoop" in l.lower()][:2])
 
+    camera = "F3F8AC31-195D-4701-9E7C-775D621A405A"
+    for slot, attach in (("hand", 0), ("back", 3)):
+        since = len(g.log())
+        g.command(f"standinitem {attach} 0 {camera}")
+        handled = g.wait_log(rf"\|\s+attach {attach} weapon 0 \[{camera}\]", 5, since)
+        request = g.wait_log(rf"(?i)(asked for {camera}|{camera} can't be made here)", 2, since)
+        r.check(f"the stand-in's {slot} skips creating the camera", bool(handled) and not request and g.running(),
+                request or handled or "stand-in command result missing")
+        g.command(f"standinitem {attach} 0 off")
+
     # Items for the stand-in: given, taken, given again, hand and back (the 0.13.95 rifle crash was
     # the second give after a take). What 47 has on him is used.
     for i in range(4):

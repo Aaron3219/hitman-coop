@@ -3,6 +3,12 @@
 All notable changes to HITMAN Co-op, created by **Jordan Rodrigues**.
 Both players always need the same version.
 
+## Unreleased
+
+- Mitigated a crash when the partner puts away their camera. The partner's stand-in skips the
+  camera model and both players can still use their own cameras. Showing the camera again needs
+  a safe way to retire the game's interaction reference before destroying the stand-in's copy.
+
 ## 0.15.0 (2026-12-01): made for game 3.300, with Steam invites
 
 Both players need 0.15.0 (network protocol 19: it doesn't connect to 0.14.0). 0.14.0 updates itself
