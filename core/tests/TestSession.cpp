@@ -1317,6 +1317,68 @@ TEST(Session_PartnerWhoCrashedWhileLoadingGetsBackInThroughTheRelay) {
     CHECK(d.host.Status().peerAddress == Endpoint::Relay(3).ToString());
 }
 
+// Over Steam the restarted game comes back at the very same address (the Steam ID), and Steam
+// hands it what the host still sent the crashed game. The host takes the player back all the
+// same, and they play on: nothing of the old connection gets mixed into the new one.
+TEST(Session_PartnerWhoCrashedWhileLoadingGetsBackInOverSteam) {
+    Duo d(113);
+    const Endpoint s_HostSteam = Endpoint::Steam(76561198000000001ull);
+    const Endpoint s_ClientSteam = Endpoint::Steam(76561198000000002ull);
+    d.HostLoads(c_Paris, 2);
+    d.ClientLoads(c_Paris, 2, 0.f);
+    d.host.Host(std::make_unique<MultiSocket>(d.net->Open(c_HostEp), nullptr, d.net->Open(s_HostSteam)));
+    d.client.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(5.0); // a while together: the old connection's sequence numbers are well past a new one's
+    REQUIRE(ClientCrashesWhileLoading(d));
+
+    FakeWorld s_World("again");
+    Session s_Again(s_World, Duo::WithName({}, "Client"));
+    s_Again.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    StepWithoutClient(d, 2.0, &s_Again);
+
+    CHECK_MSG(s_Again.Status().state == SessionState::Connected, "joiner: %s", s_Again.Status().message.c_str());
+    const SessionStatus s_Host = d.host.Status();
+    CHECK(s_Host.state == SessionState::Connected && s_Host.peerName == "Client" && !s_Host.peerBusy);
+
+    // And they play on: the restarted game loads the mission and both sync.
+    s_World.LoadScene(c_Paris, 2, 0.f);
+    s_Again.OnLocalSceneLoaded();
+    bool s_Synced = false;
+
+    for (int i = 0; i < 240 && !s_Synced; ++i) {
+        StepWithoutClient(d, d.dt, &s_Again);
+        s_Synced = d.host.Synced() && s_Again.Synced();
+    }
+
+    CHECK(s_Synced);
+}
+
+// The same address back soon (the mod retries 2 s after a dropped connection): over Steam that is
+// the same Steam ID, so it's the partner, not a third player, even while their old connection's
+// last packets are fresh. It isn't turned away, and gets in once that has been silent a moment.
+TEST(Session_SameAddressBackSoonIsNotTurnedAway) {
+    Duo d(114);
+    const Endpoint s_HostSteam = Endpoint::Steam(76561198000000001ull);
+    const Endpoint s_ClientSteam = Endpoint::Steam(76561198000000002ull);
+    d.HostLoads(c_Paris, 2);
+    d.ClientLoads(c_Paris, 2, 0.f);
+    d.host.Host(std::make_unique<MultiSocket>(d.net->Open(c_HostEp), nullptr, d.net->Open(s_HostSteam)));
+    d.client.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(5.0);
+
+    StepWithoutClient(d, 1.0); // the client's session is gone, its last packets a second old
+
+    FakeWorld s_World("again");
+    Session s_Again(s_World, Duo::WithName({}, "Client"));
+    s_Again.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    StepWithoutClient(d, 4.0, &s_Again);
+
+    CHECK_MSG(s_Again.Status().state == SessionState::Connected, "joiner: %s", s_Again.Status().message.c_str());
+    CHECK(d.host.Status().state == SessionState::Connected && d.host.Status().peerName == "Client");
+}
+
 // Anyone else is still turned away while the partner loads: their place is kept.
 TEST(Session_OnlyThePartnerTakesTheLoadingPartnersPlace) {
     const auto s_TurnedAway = [](uint32_t p_Seed, const Endpoint& p_From, const char* p_Name) {

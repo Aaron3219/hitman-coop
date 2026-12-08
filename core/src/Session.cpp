@@ -581,7 +581,15 @@ void Session::ReceivePackets(double p_Now) {
         if (!Connection::IsPacket(s_Buffer, static_cast<size_t>(s_Size)))
             continue;
 
-        if (m_Role == SessionRole::Host && (!m_Conn || s_From != m_Conn->Remote())) {
+        // The partner's packets go to the connection. The rest only matters to a host, as a handshake:
+        // a newcomer, or the partner's own address with packets their connection doesn't take
+        // (their game restarted: over Steam the address is the Steam ID, so it comes back the same).
+        const bool s_Ours = m_Conn && s_From == m_Conn->Remote() && m_Conn->Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now);
+
+        if (!s_Ours && m_Role != SessionRole::Host)
+            continue;
+
+        if (!s_Ours) {
             // A delayed sample from the previous peer can arrive after Disconnect.
             // Admit a new endpoint only when it actually starts a handshake.
             Connection s_Offer(s_From);
@@ -609,6 +617,12 @@ void Session::ReceivePackets(double p_Now) {
                 if (s_Silent && (!s_Busy || s_PartnerBack)) {
                     DropPeer((m_PeerName.empty() ? std::string("Your friend") : m_PeerName) + " lost connection.");
                 }
+                else if (s_From == m_Conn->Remote()) {
+                    // The partner's own address (over Steam their Steam ID): their new game, or a late
+                    // copy of their first Hello. Not a third player: it gets in once the old
+                    // connection has been silent a moment (sooner, a late copy could end a live one).
+                    continue;
+                }
                 else {
                     RejectStranger(s_From, "This session already has two players.");
                     continue;
@@ -619,11 +633,6 @@ void Session::ReceivePackets(double p_Now) {
             m_PeerAcceptedAt = p_Now;
             m_PeerHandshaken = false;
             HandleMessage(s_Hello, p_Now);
-        }
-        else {
-            if (!m_Conn || s_From != m_Conn->Remote() ||
-                !m_Conn->Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now))
-                continue;
         }
 
         Message s_Msg;
@@ -2354,9 +2363,10 @@ std::string Session::LinkSummary() const {
 
     const ConnectionStats s_Stats = m_Conn->Stats();
     char s_Text[256];
-    std::snprintf(s_Text, sizeof(s_Text), " (rtt %.0f ms, loss %.1f%%, jitter %.0f ms, %llu packets out, %llu in, %llu resent, %zu waiting for an ack%s)",
+    std::snprintf(s_Text, sizeof(s_Text), " (rtt %.0f ms, loss %.1f%%, jitter %.0f ms, %llu packets out, %llu in, %llu resent, %zu waiting for an ack%s%s)",
         s_Stats.rttMs, s_Stats.lossPercent, s_Stats.jitterMs, static_cast<unsigned long long>(s_Stats.packetsSent),
         static_cast<unsigned long long>(s_Stats.packetsReceived), static_cast<unsigned long long>(s_Stats.resends), s_Stats.reliablePending,
+        s_Stats.packetsForeign ? (", " + std::to_string(s_Stats.packetsForeign) + " from another game at that address").c_str() : "",
         m_ConnectedAt >= 0.0 ? (", connected " + std::to_string(static_cast<int>(m_TickNow - m_ConnectedAt)) + " s").c_str() : "");
     return s_Text;
 }

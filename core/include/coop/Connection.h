@@ -42,6 +42,7 @@ struct ConnectionStats {
     uint64_t unreliableDropped = 0;
     uint64_t unreliableDeferred = 0; // didn't fit a flush, sent with the next
     uint64_t unreliableLate = 0;     // ours received in a packet overtaken by a newer one (still delivered, marked late)
+    uint64_t packetsForeign = 0;     // from this address but another game's connection (a restarted one), ignored
     size_t reliablePending = 0;
     // Of the partner's packets, the share that never arrived (recent, smoothed), and how much the
     // round trip varies.
@@ -65,7 +66,8 @@ public:
     // Builds the datagrams that should go out now.
     void Flush(double p_Now, std::vector<std::vector<uint8_t>>& p_Out);
 
-    // Processes one datagram from the remote. Returns false if it was malformed (and ignored).
+    // Processes one datagram from the remote. Returns false if it was ignored: malformed, or another
+    // connection's at the same address (the remote's game restarted; see IsOurs).
     bool Receive(const uint8_t* p_Data, size_t p_Size, double p_Now);
 
     bool PopMessage(Message& p_Out);
@@ -104,6 +106,7 @@ private:
         const std::vector<uint8_t>* payload;
     };
 
+    bool IsOurs(uint16_t p_Ack, uint32_t p_AckBits, bool p_JustBehind) const;
     void ProcessAcks(uint16_t p_Ack, uint32_t p_AckBits, double p_Now);
     void OnPacketAcked(SentPacket& p_Packet, double p_Now, bool p_Direct);
     void DeliverReliable(uint16_t p_Id, MsgType p_Type, std::vector<uint8_t> p_Payload);
@@ -116,6 +119,7 @@ private:
     std::array<SentPacket, 1024> m_SentPackets {};
 
     bool m_HasRemoteSeq = false;
+    bool m_RemoteHeardUs = false; // a packet of theirs acked one of ours
     uint16_t m_RemoteSeq = 0;
     uint32_t m_RecvBits = 0;
     bool m_AckDirty = false;

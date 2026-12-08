@@ -247,6 +247,19 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
         return false;
     }
 
+    // Another game's at this address (over Steam the address is the Steam ID): the partner's game
+    // restarted, or this is a new game getting what was sent the crashed one. Taken, it would keep
+    // a dead connection alive and set the sequence numbers and the reliable stream wrong.
+    const bool s_JustBehind = m_HasRemoteSeq && !SeqGreater(s_Seq, m_RemoteSeq) && static_cast<uint16_t>(m_RemoteSeq - s_Seq) <= 32;
+
+    if (!IsOurs(s_Ack, s_AckBits, s_JustBehind)) {
+        ++m_Stats.packetsForeign;
+        return false;
+    }
+
+    if (s_Ack != 0 || s_AckBits != 0)
+        m_RemoteHeardUs = true;
+
     m_Stats.bytesReceived += p_Size;
     ++m_Stats.packetsReceived;
     m_LastReceiveTime = p_Now;
@@ -316,6 +329,18 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     }
 
     return true;
+}
+
+// A packet's ack is the newest of our packets the sender got (0 with no bits: none yet). A sender
+// that has heard us never goes back to "none" in a newer packet; and none can ack a packet we
+// never sent, which is checkable exactly until our sequence numbers have all been used once. A
+// packet just behind the newest of theirs (p_JustBehind) may be from before they heard us,
+// overtaken on the way.
+bool Connection::IsOurs(uint16_t p_Ack, uint32_t p_AckBits, bool p_JustBehind) const {
+    if (p_Ack == 0 && p_AckBits == 0)
+        return !m_RemoteHeardUs || p_JustBehind;
+
+    return m_Stats.packetsSent >= 65536 || static_cast<uint16_t>(m_LocalSeq - 1 - p_Ack) < m_Stats.packetsSent;
 }
 
 void Connection::ProcessAcks(uint16_t p_Ack, uint32_t p_AckBits, double p_Now) {

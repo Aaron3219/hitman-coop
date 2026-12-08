@@ -10,9 +10,11 @@ Both players always need the same version.
   a safe way to retire the game's interaction reference before destroying the stand-in's copy.
 - A player whose game crashed while loading a mission can join again as soon as it restarts. The
   host kept their place for the crashed game for the whole time a load may take (2 minutes) and
-  turned the restarted game away with "This session already has two players". The same player
-  coming back (the same name, and the same IP when joining by address) now takes the place; anyone
-  else is still turned away while the partner loads. Joining again over Steam still waits.
+  turned the restarted game away with "This session already has two players" (over Steam it got
+  no answer at all). The same player coming back (the same name, and the same IP or Steam ID) now
+  takes the place; anyone else is still turned away while the partner loads. Over Steam the
+  restarted game comes back at the same address, and the crashed game's connection and the new
+  one no longer get mixed up.
 
 ## 0.15.0 (2026-12-01): made for game 3.300, with Steam invites
 

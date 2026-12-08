@@ -70,9 +70,12 @@ private:
 };
 
 inline uint64_t EndpointKey(const coop::Endpoint& p_Endpoint) {
-    // IPv4 keys fit in 48 bits; relay peers get the top bit so they can't collide.
+    // IPv4 keys fit in 48 bits; relay peers get the top bit and Steam IDs the next, so they can't collide.
     if (p_Endpoint.IsRelay())
         return (1ull << 63) | p_Endpoint.relayPeer;
+
+    if (p_Endpoint.IsSteam())
+        return (1ull << 62) | (p_Endpoint.steamId & ((1ull << 62) - 1));
 
     return (static_cast<uint64_t>(p_Endpoint.ip) << 16) | p_Endpoint.port;
 }
