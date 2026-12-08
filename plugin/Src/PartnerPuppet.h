@@ -9,6 +9,8 @@
 
 #include "coop/Protocol.h"
 
+#include "FactoryLifetime.h"
+
 #include "Glacier/ZEntity.h"
 #include "Glacier/ZResource.h"
 
@@ -30,7 +32,8 @@ public:
     // Builds the helper entities for this actor. False if the game refused any of them; the
     // caller then keeps teleporting the stand-in.
     bool Attach(ZEntityRef p_Actor, const coop::Transform& p_At, const TraceFn& p_Trace);
-    void Detach();
+    // Deletes the helper entities; returns how many there were.
+    int Detach();
     // Stops walking the actor (it counts as arrived) but keeps the helper entities: deleting them
     // while the actor's AI still held them crashed the game a moment later (it read their freed
     // names), whenever the partner's pose took over again after a gap.
@@ -44,16 +47,11 @@ public:
         m_Goal = { 1e9f, 1e9f, 1e9f };
         m_LastSend = -1e9;
     }
-    // The scene was unloaded and took the helper entities with it.
-    void Forget();
-    // The retire probe (SdkWorld): the helpers let go of the actor and are switched off, then
-    // deleted. Returns how many were deleted. ReleaseFactories drops the helper classes.
-    int Retire();
-    void ReleaseFactories() {
-        m_Factories.reset();
-        m_LastReport.clear();
-    }
-    bool RetireFactories(uint64_t p_CurrentScene, bool p_SceneAllocated);
+    // Before every scene clear (SdkWorld::RetireHelpers): the helpers let go of the actor, are
+    // switched off and deleted, then the helper classes are released if nothing built from them
+    // is left.
+    FactoryLifetime::Teardown Retire();
+    int LiveHelpers() const { return m_Built.Live(); }
     // The helper classes' resource indices (-1 when not loaded), for the lifetime trace.
     std::vector<std::pair<const char*, int>> FactoryIndices() const;
     bool Attached() const { return m_Attached; }
@@ -97,11 +95,12 @@ private:
     bool m_WasMoving = false;
 
     struct Factories {
-        uint64_t scene = 0;
         TResourcePtr<ZTemplateEntityFactory> spatial;
         TResourcePtr<ZTemplateEntityFactory> patrol;
         TResourcePtr<ZTemplateEntityFactory> promoter;
         TResourcePtr<ZTemplateEntityFactory> lookAt;
     };
     std::optional<Factories> m_Factories;
+    // The helpers built from m_Factories and not deleted yet.
+    FactoryLifetime::Ledger m_Built;
 };

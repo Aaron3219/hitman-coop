@@ -5,8 +5,13 @@ Both players always need the same version.
 
 ## Unreleased
 
-- Release the stand-in's scene factories when the next map or menu is allocated, so the game can
-  unmount the previous mission's packages. Keep the factories during an in-place mission restart.
+- Fixed a crash when starting a mission after leaving another to the main menu (seen going from
+  Dubai to Dartmoor): the stand-in's helpers (its AI modifier, the perceptibility switches and the
+  steering entities) are now deleted before every scene clear, and the templates they were built
+  from released only after that. Before, the templates were released when the next scene loaded
+  while the helpers lived on, and the next clear read the freed memory. Releasing them also lets
+  the game unmount the previous mission's packages. A helper that is still alive keeps its
+  template loaded.
 - Mitigated a crash on Restart Mission after the partner left (game 3.300): the stand-in the
   restart leaves behind is no longer activated again while it still holds the actor ID the restart
   released. The stand-in itself still outlives the restart until it can be retired safely.
@@ -15,8 +20,8 @@ Both players always need the same version.
   trace reports left-over stand-ins sharing an actor ID in use and the resources the stand-in and
   its helpers hold, with the packages whose unmount they would block; destroyed item copies are
   checked for
-  interactions the game still lists. A test-channel probe (`retire`) tries deleting the stand-in's
-  helpers, or the stand-in too, before each scene clear.
+  interactions the game still lists. A test-channel probe (`retire standin`) tries deleting the
+  stand-in itself before each scene clear.
 - Mitigated a crash when the partner puts away their camera. The partner's stand-in skips the
   camera model and both players can still use their own cameras. Showing the camera again needs
   a safe way to retire the game's interaction reference before destroying the stand-in's copy.

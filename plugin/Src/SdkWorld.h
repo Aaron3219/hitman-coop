@@ -11,6 +11,7 @@
 #include "coop/BodyHandling.h"
 #include "coop/Session.h"
 
+#include "FactoryLifetime.h"
 #include "Log.h"
 #include "PartnerPuppet.h"
 #include "PoseHook.h"
@@ -269,16 +270,15 @@ public:
     // Test channel: the stand-in's actor disabled or enabled the way level scripts do it
     // (ZActorPickerEffectState), or its geometry shown.
     std::string StandInTest(const std::string& p_What);
-    // Test channel: the retire probe, which tries the delete the root fix needs and logs each step
-    // (black box too), so a crash report names the step it died in. "helpers": at each scene clear,
-    // before the game's own, the stand-in's helper entities let go of it, are switched off and
-    // deleted, then their factories are released. "standin": that, then the stand-in is deleted
-    // too (disabled first on Restart Mission's ContractFailed, a moment before the clear). "off",
-    // "status". Armed until "off"; never on unless asked for.
+    // Test channel: the retire probe, which tries deleting the stand-in itself and logs each step
+    // (black box too), so a crash report names the step it died in. Its helpers are deleted at
+    // every scene clear anyway (RetireHelpers). "standin": at each scene clear, before the game's
+    // own, the stand-in is deleted too (disabled first on Restart Mission's ContractFailed, a
+    // moment before the clear). "off", "status". Armed until "off"; never on unless asked for.
     std::string RetireProbeTest(const std::string& p_Arg);
     // Restart Mission's ContractFailed: comes a frame or two before the scene is cleared.
     void OnRestartIntent();
-    // Each frame: how long the game has run on since the probe's last delete.
+    // Each frame: how long the game has run on since the last delete at a scene clear.
     void UpdateRetireProbe();
     // Each frame: interactions still naming an item the mod destroyed (InteractionWatch.h).
     void UpdateInteractionWatch();
@@ -452,7 +452,7 @@ public:
         coop::Transform from, to;
     } m_Probe;
     void UpdateBodyProbe();
-    std::unordered_map<uint64_t, ZEntityRef> m_BodyUnseen; // the scene's, freed with it
+    std::unordered_map<uint64_t, ZEntityRef> m_BodyUnseen; // the mod's: deleted by RetireHelpers before each clear
     void RememberBodyOutfit(Body& p_Body, ZActor* p_Actor);
     bool TryApplyPeerBody(const coop::BodyChange& p_Change);
     void RetryPeerBodies();
@@ -814,13 +814,15 @@ private:
     ZEntityRef m_PartnerAi;
     ZEntityRef m_PartnerUnseen;
     int m_LastStandInRuntimeId = -1; // kept through scene clear to identify the outgoing actor in tests
-    enum class RetireProbe { Off, Helpers, StandIn };
+    enum class RetireProbe { Off, StandIn };
     RetireProbe m_RetireProbe = RetireProbe::Off; // not reset with the scene: armed until "off"
     double m_RetireDisabledAt = -1.0;             // the stand-in disabled at restart intent
-    double m_RetireDoneAt = -1.0;                 // the last probe delete
+    double m_RetireDoneAt = -1.0;                 // the last delete at a scene clear
     std::string m_RetireDone;
     int m_RetireReported = 0;
-    void RetireHelpersForProbe();
+    // Before every scene clear: the stand-in's helpers are deleted, then the templates they were
+    // built from released if nothing built from them is left (FactoryLifetime.h).
+    void RetireHelpers();
     void RetireStandInForProbe();
     // Every item copy the mod destroys goes through here, so the interaction manager can be
     // checked for entries still naming its entities: right after, a frame later and 2 s later.
@@ -833,17 +835,25 @@ private:
     };
     std::vector<DestroyedItem> m_DestroyedItems;
     bool m_InteractionWatchTold = false;
-    // Keep the installed templates while the engine still owns an instance. A restart can
-    // preserve instances through ClearScene, so clearing our own references is too early.
+    // The templates the stand-in's AI modifier and perceptibility switches are built from, and how
+    // many of those helpers are alive: a template goes only once none is (FactoryLifetime.h).
     struct QnFactories {
-        uint64_t scene = 0;
         TResourcePtr<ZTemplateEntityBlueprintFactory> blueprint;
         TResourcePtr<ZTemplateEntityFactory> factory;
     };
     std::optional<QnFactories> m_AiFactories;
     std::optional<QnFactories> m_UnseenFactories;
-    void RetireSceneFactories();
-    static ZEntityRef SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, std::optional<QnFactories>& p_Keep);
+    FactoryLifetime::Ledger m_AiBuilt;
+    FactoryLifetime::Ledger m_UnseenBuilt;
+    // Body perceptibility switches already switched off and let go of (ClearBodyUnseen), waiting
+    // for the next RetireHelpers.
+    std::vector<ZEntityRef> m_SpentUnseen;
+    // Counted in p_Built when the game built it.
+    static ZEntityRef SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, std::optional<QnFactories>& p_Keep,
+        FactoryLifetime::Ledger& p_Built);
+    // Switched off, deleted and counted out of p_Built. Every helper built by SpawnQn ends here:
+    // one only forgotten keeps its template loaded for the rest of the session.
+    static void DeleteHelper(ZEntityRef& p_Helper, FactoryLifetime::Ledger& p_Built);
     int m_PartnerRig = 0; // 0: skeletons not compared yet, 1: compared (m_BoneMap)
     std::vector<int32_t> m_RigParents; // the stand-in's skeleton
     std::vector<int32_t> m_BoneMap;    // its bone -> the partner's 47 bone (empty: the same)

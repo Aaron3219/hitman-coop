@@ -225,40 +225,16 @@ void SdkWorld::TraceSceneLifetime(const char* p_Phase) const {
 }
 
 void SdkWorld::OnSceneCleared() {
-    // The retire probe, when asked for, deletes before the game's clear what is otherwise left
-    // behind below (only deactivated, or not touched at all).
-    if (m_RetireProbe != RetireProbe::Off) {
-        RetireHelpersForProbe();
+    // The scene does not own the stand-in's helpers: left alive, Restart Mission switched them on
+    // again against the torn-down actor (crashes at +0x322f55 and +0x322e91, 3.280.0), and the next
+    // clear read their released templates (+0xf196c3, 3.300.0). So they go before the game's clear.
+    RetireHelpers();
 
-        if (m_RetireProbe == RetireProbe::StandIn)
-            RetireStandInForProbe();
-    }
+    // The retire probe, when asked for, deletes the stand-in too.
+    if (m_RetireProbe == RetireProbe::StandIn)
+        RetireStandInForProbe();
 
     m_DestroyedItems.clear();
-
-    // The scene owns every entity in it, including our stand-in. Deleting it here instead left the
-    // game holding a freed actor (crash at +0x60a58c on Restart Mission, 3.280.0); see CrashGuards.
-    // The "unseen" modifier is switched off (that ends its frame update, which otherwise ran on
-    // against the torn-down actor: crash at +0x322f55 after a restart, 3.280.0) and let go of its
-    // actor: Restart Mission rebuilds the mission with our entities still in it and switches them
-    // on again, and it then read its long-freed actor (crash at +0x322e91 on the third restart).
-    // With no actor both its start and its update do nothing.
-    if (m_PartnerUnseen && m_PartnerUnseen.GetEntity()) {
-        m_PartnerUnseen.GetEntity()->Deactivate(0);
-        m_PartnerUnseen.SetProperty("m_rActor", TEntityRef<ZActor>());
-    }
-
-    // The same switch on bodies the partner put away (0.13.0 on): left pointing at its body, a
-    // restart rebuilt it and it read the torn-down actor. Players' games went down when the partner
-    // restarted, and on leaving the mission.
-    for (auto& [s_Id, s_Unseen] : m_BodyUnseen) {
-        if (s_Unseen && s_Unseen.GetEntity()) {
-            s_Unseen.GetEntity()->Deactivate(0);
-            s_Unseen.SetProperty("m_rActor", TEntityRef<ZActor>());
-        }
-    }
-
-    m_BodyUnseen.clear();
 
     // Copies of the partner's items, and the stand-in's, are the scene's: freed with it.
     m_Copies.clear();
@@ -324,7 +300,6 @@ void SdkWorld::OnSceneCleared() {
     m_RigBones = 0;
     m_RigHidden = false;
     CrashGuards::SetKnowledge(nullptr);
-    m_Puppet.Forget();
     m_TakedownVictim = nullptr;
     PoseHook::SetSource(nullptr);
     PoseHook::SetTarget(nullptr);
@@ -837,9 +812,6 @@ void SdkWorld::UpdatePartnerGlow(bool p_Show) {
 }
 
 bool SdkWorld::UpdateSceneState() {
-    if (!m_InScene)
-        RetireSceneFactories();
-
     if (!m_SceneLoading || m_InScene)
         return false;
 
@@ -989,31 +961,10 @@ constexpr const char* c_PartnerUnseenJson = "{\"tempHash\":\"00C0FFEE4A0D0003\",
 
 }
 
-void SdkWorld::RetireSceneFactories() {
-    const auto* s_Context = Globals::Hitman5Module ? Globals::Hitman5Module->m_pEntitySceneContext : nullptr;
-    if (!s_Context)
-        return;
-
-    const bool s_Allocated = s_Context->m_pScene && s_Context->m_LoadingStage >= ESceneLoadingStage::eLoading_SceneAllocated;
-    const uint64_t s_Scene = s_Context->m_SceneConfig.m_ridSceneFactory.GetID();
-    const auto s_Retire = [&](std::optional<QnFactories>& p_Factories, const char* p_Name) {
-        if (p_Factories && FactoryLifetime::CanRelease(p_Factories->scene, s_Scene, s_Allocated)) {
-            // Destroy the factory before the blueprint. Their SDK destructors release the
-            // dependencies, including the class blueprints in the game's mounted packages.
-            p_Factories.reset();
-            CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "retired %s factories after allocating the next scene", p_Name);
-        }
-    };
-    s_Retire(m_AiFactories, "stand-in AI");
-    s_Retire(m_UnseenFactories, "perceptibility");
-    if (m_Puppet.RetireFactories(s_Scene, s_Allocated))
-        CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "retired steering factories after allocating the next scene");
-}
-
-ZEntityRef SdkWorld::SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, std::optional<QnFactories>& p_Keep) {
+ZEntityRef SdkWorld::SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, std::optional<QnFactories>& p_Keep,
+    FactoryLifetime::Ledger& p_Built) {
     if (!p_Keep) {
         auto& s_Resources = p_Keep.emplace();
-        s_Resources.scene = Globals::Hitman5Module->m_pEntitySceneContext->m_SceneConfig.m_ridSceneFactory.GetID();
         if (!SDK()->LoadQnEntity(ZString(std::string_view(p_Json)), s_Resources.blueprint, s_Resources.factory) ||
             !s_Resources.blueprint || !s_Resources.factory) {
             p_Keep.reset();
@@ -1023,7 +974,20 @@ ZEntityRef SdkWorld::SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef 
 
     ZEntityRef s_Entity;
     Functions::ZEntityManager_NewEntity->Call(Globals::EntityManager, s_Entity, ZString(std::string_view(p_Name)), p_Keep->factory, p_Parent, {}, -1);
+
+    if (s_Entity)
+        p_Built.Built();
+
     return s_Entity;
+}
+
+void SdkWorld::DeleteHelper(ZEntityRef& p_Helper, FactoryLifetime::Ledger& p_Built) {
+    if (p_Helper) {
+        Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, p_Helper, {});
+        p_Built.Deleted();
+    }
+
+    p_Helper = {};
 }
 
 namespace {
@@ -1040,7 +1004,7 @@ void SdkWorld::GuardPartnerAi(bool p_Unseen) {
     // Pointed at the stand-in through the engine's property setter, so its change handlers run.
     // (Writing the field directly crashed the game a few seconds later.)
     if (!m_PartnerAi) {
-        if (ZEntityRef s_Ai = SpawnQn(c_PartnerAiJson, "HitmanCoopPartnerAi", s_Scene.m_entityRef, m_AiFactories)) {
+        if (ZEntityRef s_Ai = SpawnQn(c_PartnerAiJson, "HitmanCoopPartnerAi", s_Scene.m_entityRef, m_AiFactories, m_AiBuilt)) {
             if (s_Ai.SetProperty("m_pActor", TEntityRef<IActor>(m_Partner))) {
                 s_Ai.GetEntity()->Activate(0);
                 // As IOI's own templates do it (a role's OnGetIActor into SetIActor, then Set): the
@@ -1060,20 +1024,24 @@ void SdkWorld::GuardPartnerAi(bool p_Unseen) {
                 m_PartnerAi = s_Ai;
                 s_Done += " deaf-and-blind";
             }
-            else
+            else {
+                DeleteHelper(s_Ai, m_AiBuilt);
                 s_Done += " (deaf-and-blind: m_pActor not set)";
+            }
         }
     }
 
     if (p_Unseen && !m_PartnerUnseen) {
-        if (ZEntityRef s_Unseen = SpawnQn(c_PartnerUnseenJson, "HitmanCoopPartnerUnseen", s_Scene.m_entityRef, m_UnseenFactories)) {
+        if (ZEntityRef s_Unseen = SpawnQn(c_PartnerUnseenJson, "HitmanCoopPartnerUnseen", s_Scene.m_entityRef, m_UnseenFactories, m_UnseenBuilt)) {
             if (s_Unseen.SetProperty("m_rActor", TEntityRef<ZActor>(m_Partner))) {
                 s_Unseen.GetEntity()->Activate(0);
                 m_PartnerUnseen = s_Unseen;
                 s_Done += " unseen";
             }
-            else
+            else {
+                DeleteHelper(s_Unseen, m_UnseenBuilt);
                 s_Done += " (unseen: m_rActor not set)";
+            }
         }
     }
 
@@ -2492,18 +2460,18 @@ void DeleteEntity(ZEntityRef& p_Entity) {
 
 std::string SdkWorld::RetireProbeTest(const std::string& p_Arg) {
     if (p_Arg == "helpers")
-        m_RetireProbe = RetireProbe::Helpers;
+        return "retire: the helpers are deleted at every scene clear now; \"standin\" deletes the stand-in too";
     else if (p_Arg == "standin")
         m_RetireProbe = RetireProbe::StandIn;
     else if (p_Arg == "off")
         m_RetireProbe = RetireProbe::Off;
     else if (p_Arg != "status")
-        return "retire: helpers|standin|off|status";
+        return "retire: standin|off|status";
 
     if (p_Arg != "status")
         CoopLog::Fmt(coop::LogLevel::Warn, "probe", "retire probe %s", p_Arg == "off" ? "off" : ("armed: " + p_Arg + " at each scene clear").c_str());
 
-    const char* s_Mode = m_RetireProbe == RetireProbe::Off ? "off" : m_RetireProbe == RetireProbe::Helpers ? "helpers" : "standin";
+    const char* s_Mode = m_RetireProbe == RetireProbe::Off ? "off" : "standin";
     char s_Last[160] = "none";
 
     if (!m_RetireDone.empty())
@@ -2529,60 +2497,111 @@ void SdkWorld::OnRestartIntent() {
         CrashGuards::RuntimeIdOf(m_PartnerActor), !s_Was ? "already disabled" : s_Done ? "disabled" : "could not be disabled (IActor not found)");
 }
 
-void SdkWorld::RetireHelpersForProbe() {
-    // Each step is logged before it runs: a crash report's black box then names the one it died in.
-    const auto s_Step = [](const char* p_What) { CoopLog::Fmt(coop::LogLevel::Warn, "probe", "%s", p_What); };
-    int s_Deleted = 0;
+void SdkWorld::RetireHelpers() {
+    const bool s_Loaded = m_AiFactories || m_UnseenFactories || !m_Puppet.FactoryIndices().empty();
 
-    if (m_PartnerAi) {
-        s_Step("AI modifier: letting go of the stand-in, switching off, deleting");
-        m_PartnerAi.SetProperty("m_pActor", TEntityRef<IActor>());
-
-        if (auto* s_Entity = m_PartnerAi.GetEntity())
-            s_Entity->Deactivate(0);
-
-        DeleteEntity(m_PartnerAi);
-        ++s_Deleted;
+    if (!s_Loaded && !m_PartnerAi && !m_PartnerUnseen && m_BodyUnseen.empty() && m_SpentUnseen.empty() && m_Puppet.LiveHelpers() == 0) {
+        m_RetireDone = "0 helpers";
+        return;
     }
 
-    const auto s_RetireUnseen = [&](ZEntityRef& p_Unseen) {
-        if (auto* s_Entity = p_Unseen ? p_Unseen.GetEntity() : nullptr) {
-            s_Entity->Deactivate(0);
-            p_Unseen.SetProperty("m_rActor", TEntityRef<ZActor>());
-            ++s_Deleted;
-        }
+    // Each step is logged before it runs (the black box keeps debug lines at any log level), so a
+    // crash report names the step it died in.
+    const auto s_Step = [](const char* p_What) { CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s", p_What); };
+    TraceSceneLifetime("clear: before deleting helpers");
 
-        DeleteEntity(p_Unseen);
-    };
+    const auto s_Ai = FactoryLifetime::DeleteThenRelease(
+        m_AiBuilt,
+        [&] {
+            if (!m_PartnerAi)
+                return 0;
 
-    if (m_PartnerUnseen) {
-        s_Step("unseen modifier: switching off, letting go of the stand-in, deleting");
-        s_RetireUnseen(m_PartnerUnseen);
-    }
+            s_Step("AI modifier: letting go of the stand-in, switching off, deleting");
+            m_PartnerAi.SetProperty("m_pActor", TEntityRef<IActor>());
 
-    if (!m_BodyUnseen.empty()) {
-        s_Step("body unseen modifiers: switching off, letting go, deleting");
+            if (auto* s_Entity = m_PartnerAi.GetEntity())
+                s_Entity->Deactivate(0);
 
-        for (auto& [s_Id, s_Unseen] : m_BodyUnseen)
-            s_RetireUnseen(s_Unseen);
+            DeleteHelper(m_PartnerAi, m_AiBuilt);
+            return 1;
+        },
+        [&] {
+            if (m_AiFactories)
+                s_Step("releasing the AI modifier's template");
 
-        m_BodyUnseen.clear();
-    }
+            m_AiFactories.reset();
+        });
 
-    s_Step("steering helpers: letting go of the stand-in, switching off, deleting");
-    s_Deleted += m_Puppet.Retire();
+    const auto s_Unseen = FactoryLifetime::DeleteThenRelease(
+        m_UnseenBuilt,
+        [&] {
+            int s_Count = 0;
+            // Switched off first (that ends its frame update), then let go of its actor.
+            const auto s_Retire = [&](ZEntityRef& p_Unseen) {
+                if (auto* s_Entity = p_Unseen ? p_Unseen.GetEntity() : nullptr) {
+                    s_Entity->Deactivate(0);
+                    p_Unseen.SetProperty("m_rActor", TEntityRef<ZActor>());
+                }
 
-    TraceSceneLifetime("probe: helpers deleted");
-    s_Step("releasing the helper factories");
-    m_AiFactories.reset();
-    m_UnseenFactories.reset();
-    m_Puppet.ReleaseFactories();
-    TraceSceneLifetime("probe: factories released");
+                if (p_Unseen)
+                    ++s_Count;
 
-    m_RetireDone = std::to_string(s_Deleted) + " helpers and their factories";
+                DeleteHelper(p_Unseen, m_UnseenBuilt);
+            };
+
+            if (m_PartnerUnseen) {
+                s_Step("unseen modifier: switching off, letting go of the stand-in, deleting");
+                s_Retire(m_PartnerUnseen);
+            }
+
+            if (!m_BodyUnseen.empty()) {
+                s_Step("body unseen modifiers: switching off, letting go, deleting");
+
+                for (auto& [s_Id, s_Body] : m_BodyUnseen)
+                    s_Retire(s_Body);
+
+                m_BodyUnseen.clear();
+            }
+
+            if (!m_SpentUnseen.empty()) {
+                s_Step("body unseen modifiers switched off earlier: deleting");
+
+                for (auto& s_Spent : m_SpentUnseen) {
+                    if (s_Spent)
+                        ++s_Count;
+
+                    DeleteHelper(s_Spent, m_UnseenBuilt);
+                }
+
+                m_SpentUnseen.clear();
+            }
+
+            return s_Count;
+        },
+        [&] {
+            if (m_UnseenFactories)
+                s_Step("releasing the perceptibility template");
+
+            m_UnseenFactories.reset();
+        });
+
+    s_Step("steering helpers: letting go of the stand-in, switching off, deleting, releasing their classes");
+    const auto s_Steering = m_Puppet.Retire();
+    TraceSceneLifetime("clear: helpers deleted");
+
+    const int s_Deleted = s_Ai.deleted + s_Unseen.deleted + s_Steering.deleted;
+    const int s_Alive = s_Ai.alive + s_Unseen.alive + s_Steering.alive;
+
+    if (s_Alive > 0)
+        CoopLog::Fmt(coop::LogLevel::Warn, "lifetime",
+            "deleted %d helpers before the scene clear; %d more the mod lost track of are alive, so their templates stay loaded (AI %d, perceptibility %d, steering %d)",
+            s_Deleted, s_Alive, s_Ai.alive, s_Unseen.alive, s_Steering.alive);
+    else
+        CoopLog::Fmt(coop::LogLevel::Info, "lifetime", "deleted %d helpers and released their templates before the scene clear", s_Deleted);
+
+    m_RetireDone = std::to_string(s_Deleted) + " helpers";
     m_RetireDoneAt = m_Now;
     m_RetireReported = 0;
-    CoopLog::Fmt(coop::LogLevel::Warn, "probe", "deleted %d helpers and released their factories before the scene clear", s_Deleted);
 }
 
 void SdkWorld::RetireStandInForProbe() {
@@ -2619,6 +2638,8 @@ void SdkWorld::RetireStandInForProbe() {
     m_RetireDisabledAt = -1.0;
 
     m_RetireDone += ", the stand-in";
+    m_RetireDoneAt = m_Now;
+    m_RetireReported = 0;
     CoopLog::Fmt(coop::LogLevel::Warn, "probe", "deleted the stand-in before the scene clear");
 }
 
@@ -2629,7 +2650,9 @@ void SdkWorld::UpdateRetireProbe() {
     if (m_RetireDoneAt < 0.0 || m_RetireReported >= static_cast<int>(std::size(c_Marks)) || m_Now - m_RetireDoneAt < c_Marks[m_RetireReported])
         return;
 
-    CoopLog::Fmt(coop::LogLevel::Warn, "probe", "the game ran on %.0f s after deleting %s (in a mission %d; guard 4 %u, NPC scan %u, retired activations stopped %u)",
+    // Info while the probe is armed, debug (the black box) otherwise: every clear deletes helpers.
+    CoopLog::Fmt(m_RetireProbe == RetireProbe::Off ? coop::LogLevel::Debug : coop::LogLevel::Info, "lifetime",
+        "the game ran on %.0f s after deleting %s (in a mission %d; guard 4 %u, NPC scan %u, retired activations stopped %u)",
         c_Marks[m_RetireReported], m_RetireDone.c_str(), m_InScene ? 1 : 0, CrashGuards::EmptySlots(), CrashGuards::EmptyNpcCandidates(),
         CrashGuards::BlockedActivates());
     ++m_RetireReported;
@@ -5050,10 +5073,13 @@ void SdkWorld::MakeBodyUnseen(uint64_t p_Id, ZActor* p_Actor) {
     ZEntityRef s_Ref;
     p_Actor->GetID(s_Ref);
 
-    if (ZEntityRef s_Unseen = SpawnQn(c_PartnerUnseenJson, "HitmanCoopBodyUnseen", s_Scene.m_entityRef, m_UnseenFactories);
-        s_Unseen && s_Unseen.SetProperty("m_rActor", TEntityRef<ZActor>(s_Ref))) {
-        s_Unseen.GetEntity()->Activate(0);
-        m_BodyUnseen.emplace(p_Id, s_Unseen);
+    if (ZEntityRef s_Unseen = SpawnQn(c_PartnerUnseenJson, "HitmanCoopBodyUnseen", s_Scene.m_entityRef, m_UnseenFactories, m_UnseenBuilt)) {
+        if (s_Unseen.SetProperty("m_rActor", TEntityRef<ZActor>(s_Ref))) {
+            s_Unseen.GetEntity()->Activate(0);
+            m_BodyUnseen.emplace(p_Id, s_Unseen);
+        }
+        else
+            DeleteHelper(s_Unseen, m_UnseenBuilt);
     }
 }
 
@@ -5069,6 +5095,11 @@ void SdkWorld::ClearBodyUnseen(uint64_t p_Id) {
         s_Unseen.GetEntity()->Deactivate(0);
         s_Unseen.SetProperty("m_rActor", TEntityRef<ZActor>());
     }
+
+    // Switched off and without an actor it does nothing, but it is still alive: deleted with the
+    // other helpers before the next scene clear, so its template is not released under it.
+    if (s_Unseen)
+        m_SpentUnseen.push_back(s_Unseen);
 
     m_BodyUnseen.erase(s_It);
 }

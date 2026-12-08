@@ -73,7 +73,9 @@ ZEntityRef PartnerPuppet::Spawn(TResourcePtr<ZTemplateEntityFactory>& p_Factory,
         Globals::EntityManager, s_Entity, ZString(std::string_view(p_Name)), p_Factory, s_Scene.m_entityRef, s_ExternalRefs, -1
     );
 
-    if (!s_Entity && m_Trace)
+    if (s_Entity)
+        m_Built.Built();
+    else if (m_Trace)
         m_Trace(std::string("puppet: could not create ") + p_Name);
 
     return s_Entity;
@@ -82,10 +84,8 @@ ZEntityRef PartnerPuppet::Spawn(TResourcePtr<ZTemplateEntityFactory>& p_Factory,
 PartnerPuppet::Load PartnerPuppet::Request(const TraceFn& p_Trace) {
     m_Trace = p_Trace;
 
-    if (!m_Factories) {
-        auto& s_Factories = m_Factories.emplace();
-        s_Factories.scene = Globals::Hitman5Module->m_pEntitySceneContext->m_SceneConfig.m_ridSceneFactory.GetID();
-    }
+    if (!m_Factories)
+        m_Factories.emplace();
 
     struct Item { TResourcePtr<ZTemplateEntityFactory>* factory; ZRuntimeResourceID id; const char* name; };
     const Item s_Items[] = {
@@ -204,10 +204,14 @@ void PartnerPuppet::SendTo(const coop::Transform& p_Goal, bool p_Final, double p
     m_LastSend = p_Now;
 }
 
-void PartnerPuppet::Detach() {
-    const auto Delete = [](ZEntityRef& p_Entity) {
-        if (p_Entity)
+int PartnerPuppet::Detach() {
+    int s_Deleted = 0;
+    const auto Delete = [&](ZEntityRef& p_Entity) {
+        if (p_Entity) {
             Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, p_Entity, {});
+            m_Built.Deleted();
+            ++s_Deleted;
+        }
 
         p_Entity = {};
     };
@@ -223,37 +227,42 @@ void PartnerPuppet::Detach() {
 
     m_Actor = {};
     m_Attached = false;
+    return s_Deleted;
 }
 
-int PartnerPuppet::Retire() {
-    // As a level script would let go of an actor: the promoters and the look-at stop naming it.
-    for (auto& s_Slot : m_Slots)
-        if (s_Slot.promoter)
-            SetTyped(s_Slot.promoter, "m_pActor", "TEntityRef<IActor>", TEntityRef<IActor>());
+FactoryLifetime::Teardown PartnerPuppet::Retire() {
+    return FactoryLifetime::DeleteThenRelease(
+        m_Built,
+        [this] {
+            // As a level script would let go of an actor: the promoters and the look-at stop naming it.
+            for (auto& s_Slot : m_Slots)
+                if (s_Slot.promoter)
+                    SetTyped(s_Slot.promoter, "m_pActor", "TEntityRef<IActor>", TEntityRef<IActor>());
 
-    if (m_LookAt)
-        SetTyped(m_LookAt, "m_aActors", "TArray<TEntityRef<ZActor>>", TArray<TEntityRef<ZActor>>());
+            if (m_LookAt)
+                SetTyped(m_LookAt, "m_aActors", "TArray<TEntityRef<ZActor>>", TArray<TEntityRef<ZActor>>());
 
-    int s_Count = 0;
-    const auto Deactivate = [&](ZEntityRef& p_Entity) {
-        if (auto* s_Entity = p_Entity ? p_Entity.GetEntity() : nullptr) {
-            s_Entity->Deactivate(0);
-            ++s_Count;
-        }
-    };
+            const auto Deactivate = [](ZEntityRef& p_Entity) {
+                if (auto* s_Entity = p_Entity ? p_Entity.GetEntity() : nullptr)
+                    s_Entity->Deactivate(0);
+            };
 
-    Deactivate(m_LookAt);
-    Deactivate(m_LookTarget);
+            Deactivate(m_LookAt);
+            Deactivate(m_LookTarget);
 
-    for (auto& s_Slot : m_Slots) {
-        Deactivate(s_Slot.promoter);
-        Deactivate(s_Slot.patrol);
-        Deactivate(s_Slot.target);
-    }
+            for (auto& s_Slot : m_Slots) {
+                Deactivate(s_Slot.promoter);
+                Deactivate(s_Slot.patrol);
+                Deactivate(s_Slot.target);
+            }
 
-    Detach();
-    m_Paused = false;
-    return s_Count;
+            m_Paused = false;
+            return Detach();
+        },
+        [this] {
+            m_Factories.reset();
+            m_LastReport.clear();
+        });
 }
 
 void PartnerPuppet::Pause() {
@@ -265,27 +274,6 @@ void PartnerPuppet::Pause() {
             SetTyped(s_Slot.patrol, "m_fStopMoveDistance", "float32", 100000.f);
 
     m_Paused = true;
-}
-
-void PartnerPuppet::Forget() {
-    m_Actor = {};
-    m_LookTarget = {};
-    m_LookAt = {};
-
-    for (auto& s_Slot : m_Slots)
-        s_Slot = {};
-
-    m_Attached = false;
-    m_Paused = false;
-}
-
-bool PartnerPuppet::RetireFactories(uint64_t p_CurrentScene, bool p_SceneAllocated) {
-    if (!m_Factories || !FactoryLifetime::CanRelease(m_Factories->scene, p_CurrentScene, p_SceneAllocated))
-        return false;
-
-    m_Factories.reset();
-    m_LastReport.clear();
-    return true;
 }
 
 std::vector<std::pair<const char*, int>> PartnerPuppet::FactoryIndices() const {
