@@ -5,6 +5,12 @@ Both players always need the same version.
 
 ## Unreleased
 
+- Mitigated a crash when loading a mission again after leaving it to the main menu (seen with
+  Dartmoor, game 3.300 Steam; Epic crashes in the same code but the guard is unverified there):
+  the game's decal processor no longer reads a render node
+  the menu's scene clear had freed. The stand-in, which outlives that clear, still asks for it; the
+  cause and the remaining work are in `docs/rc-e-standin-render-node.md`. Each skipped request is
+  logged as "reload decal guard".
 - Fixed a crash when starting a mission after leaving another to the main menu (seen going from
   Dubai to Dartmoor): the stand-in's helpers (its AI modifier, the perceptibility switches and the
   steering entities) are now deleted before every scene clear, and the templates they were built
