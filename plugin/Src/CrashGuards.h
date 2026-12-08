@@ -78,6 +78,9 @@ namespace CrashGuards {
     uint32_t EmptySlots();
     // Player NPC scan: how many candidates referred to an empty actor-manager slot.
     uint32_t EmptyNpcCandidates();
+    // Reload decal guard (RC-E, a MITIGATION): decal commands for a render node the scene clear had
+    // freed, skipped. Each one is the left-over stand-in's stale renderable at work.
+    uint32_t FreedDecalNodes();
     void NoteCalmed(int32_t p_Wanted);
     // Test: where in HITMAN3.exe the calmed requests came from (return addresses, most frequent first).
     void NoteCalmedFrom(const void* const* p_Frames, int p_Count);

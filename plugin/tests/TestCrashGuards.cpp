@@ -7,6 +7,7 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <span>
 
 namespace {
     constexpr size_t c_Lookup = CrashGuards::c_NpcCandidateLookupOffset;
@@ -196,6 +197,95 @@ TEST(CrashGuards_ForgottenActorLeavesAGuardListWithoutAGap) {
     CHECK(s_List[0] == &s_Actors[0] && s_List[2] == &s_Actors[2]);
     CHECK(s_List[1] != nullptr && s_List[1] != &s_Actors[1]);
     CHECK(s_List[3] == nullptr);
+}
+
+namespace {
+    // The decal processor's type-2 command ("drop the decals of render node idx"), as 3.300.0 has it
+    // (+0x13009e1): rbx is the node, null for a freed one. A test entry sets the registers up the
+    // way the game does (rbx node, rsi processor) and the native "next command" (inc ebp; add
+    // rdi,140h) returns 1. Past the patched bytes, the call that follows is replaced by returning
+    // (rcx << 16) | rdx, so the test sees both what the call would get and the node's decal count.
+    constexpr size_t c_DecalSite = 12;
+    constexpr size_t c_DecalResume = c_DecalSite + CrashGuards::c_DecalNodePatchLength;
+    constexpr size_t c_DecalNext = 48;
+
+    std::array<uint8_t, 80> DecalProcessor() {
+        std::array<uint8_t, 80> s_Code {};
+        // push rbp; push rdi; push rbx; push rsi; mov rbx,rcx; mov esi,5A5Ah
+        constexpr uint8_t c_Entry[] = { 0x55, 0x57, 0x53, 0x56, 0x48, 0x89, 0xCB, 0xBE, 0x5A, 0x5A, 0, 0 };
+        static_assert(sizeof(c_Entry) == c_DecalSite);
+        // movzx edx,word ptr [rbx+62h]; test dx,dx; je next; mov rcx,rsi
+        constexpr uint8_t c_Read[] = { 0x0F, 0xB7, 0x53, 0x62, 0x66, 0x85, 0xD2, 0x0F, 0x84,
+            c_DecalNext - (c_DecalSite + 13), 0, 0, 0, 0x48, 0x8B, 0xCE };
+        static_assert(sizeof(c_Read) == CrashGuards::c_DecalNodePatchLength);
+        // mov rax,rcx; shl rax,16; or rax,rdx; pop rsi; pop rbx; pop rdi; pop rbp; ret
+        constexpr uint8_t c_Call[] = { 0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE0, 0x10, 0x48, 0x09, 0xD0, 0x5E, 0x5B, 0x5F, 0x5D, 0xC3 };
+        // inc ebp; add rdi,140h; mov eax,1; pop rsi; pop rbx; pop rdi; pop rbp; ret
+        constexpr uint8_t c_Next[] = { 0xFF, 0xC5, 0x48, 0x81, 0xC7, 0x40, 0x01, 0, 0, 0xB8, 1, 0, 0, 0, 0x5E, 0x5B, 0x5F, 0x5D, 0xC3 };
+        static_assert(c_DecalResume + sizeof(c_Call) <= c_DecalNext && c_DecalNext + sizeof(c_Next) <= 80);
+        std::ranges::copy(c_Entry, s_Code.begin());
+        std::ranges::copy(c_Read, s_Code.begin() + c_DecalSite);
+        std::ranges::copy(c_Call, s_Code.begin() + c_DecalResume);
+        std::ranges::copy(c_Next, s_Code.begin() + c_DecalNext);
+        return s_Code;
+    }
+
+    std::span<const uint8_t> DecalSite(const std::array<uint8_t, 80>& p_Code) { return std::span(p_Code).subspan(c_DecalSite); }
+}
+
+TEST(CrashGuards_DecalDropForAFreedRenderNodeGoesToTheNextCommand) {
+    // RC-E: a stand-in that outlived the scene clear asked for the decals of a render node the clear
+    // had freed to be dropped; the processor read the null node (+0x13009e1 reading 0x62, 3.300.0).
+    const auto s_Free = [](uint8_t* p_Code) { VirtualFree(p_Code, 0, MEM_RELEASE); };
+    const std::unique_ptr<uint8_t, decltype(s_Free)> s_Buffer(
+        static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)), s_Free);
+    REQUIRE(s_Buffer);
+
+    const auto s_Code = DecalProcessor();
+    std::ranges::copy(s_Code, s_Buffer.get());
+    auto* s_Site = s_Buffer.get() + c_DecalSite;
+    auto* s_Stub = s_Buffer.get() + 128;
+    std::atomic<uint32_t> s_Skipped { 0 };
+    const auto s_Guard = CrashGuards::BuildDecalNodeGuard({ s_Site, s_Code.size() - c_DecalSite }, s_Skipped);
+    REQUIRE(!s_Guard.empty());
+    REQUIRE(s_Guard.size() <= 4096 - 128);
+    std::ranges::copy(s_Guard, s_Stub);
+    constexpr uint8_t c_Jump[] = { 0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x90, 0x90 }; // jmp qword ptr [rip+0]
+    std::ranges::copy(c_Jump, s_Site);
+    std::memcpy(s_Site + 6, &s_Stub, sizeof(s_Stub));
+
+    DWORD s_Previous = 0;
+    REQUIRE(VirtualProtect(s_Buffer.get(), 4096, PAGE_EXECUTE_READ, &s_Previous));
+    REQUIRE(FlushInstructionCache(GetCurrentProcess(), s_Buffer.get(), 4096));
+    const auto s_Process = reinterpret_cast<uint64_t (*)(const uint8_t*)>(s_Buffer.get());
+    std::array<uint8_t, 0x64> s_Node {};
+
+    // Freed: counted and on to the next command, as the game does for a node with no decals.
+    CHECK(s_Process(nullptr) == 1);
+    CHECK(s_Skipped.load() == 1);
+    // A live node with no decals: the game's own test still decides.
+    CHECK(s_Process(s_Node.data()) == 1);
+    // A live node with decals: on to the call with the processor in rcx and the count in edx.
+    s_Node[0x62] = 7;
+    CHECK(s_Process(s_Node.data()) == 0x5A5A0007);
+    CHECK(s_Skipped.load() == 1);
+}
+
+TEST(CrashGuards_DecalNodeGuardRejectsAnUnverifiedSite) {
+    std::atomic<uint32_t> s_Skipped { 0 };
+    auto s_Code = DecalProcessor();
+    CHECK(CrashGuards::BuildDecalNodeGuard(DecalSite(s_Code).first(CrashGuards::c_DecalNodePatchLength), s_Skipped).empty());
+    s_Code[c_DecalSite + 3] = 0x60; // another field of the node
+    CHECK(CrashGuards::BuildDecalNodeGuard(DecalSite(s_Code), s_Skipped).empty());
+    s_Code = DecalProcessor();
+    s_Code[c_DecalSite + 15] = 0xCF; // mov rcx,rdi: not the processor
+    CHECK(CrashGuards::BuildDecalNodeGuard(DecalSite(s_Code), s_Skipped).empty());
+    s_Code = DecalProcessor();
+    s_Code[c_DecalSite + 9] += 2; // the branch skips somewhere other than the next command
+    CHECK(CrashGuards::BuildDecalNodeGuard(DecalSite(s_Code), s_Skipped).empty());
+    s_Code = DecalProcessor();
+    s_Code[c_DecalNext + 5] = 0x48; // the next command is a different size
+    CHECK(CrashGuards::BuildDecalNodeGuard(DecalSite(s_Code), s_Skipped).empty());
 }
 
 TEST(CrashGuards_NpcCandidateRejectsAnUnverifiedContinuation) {

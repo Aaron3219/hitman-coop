@@ -13,6 +13,16 @@ namespace CrashGuards {
     // p_Code starts at the candidate loop head and ends at the executable section boundary.
     std::vector<uint8_t> BuildNpcCandidateGuard(std::span<const uint8_t> p_Code, std::atomic<uint32_t>& p_Skipped);
 
+    // MITIGATION for RC-E (docs/rc-e-standin-render-node.md): the decal processor's command "drop the
+    // decals of render node idx" reads the node's decal count with no null check (movzx edx,word
+    // ptr [rbx+62h]; test dx,dx; je next; mov rcx,rsi: +0x13009e1 on 3.300.0). The stand-in outlives
+    // the scene clear and asks that for a node the clear freed. p_Code starts at that read and
+    // reaches past the branch target, which must be the processor's "next command" (inc ebp; add
+    // rdi,140h). The code counts a null node in p_Skipped and goes there, as the game does for a
+    // node with no decals; otherwise it runs the original bytes. It uses rax only on the null path.
+    inline constexpr std::size_t c_DecalNodePatchLength = 16;
+    std::vector<uint8_t> BuildDecalNodeGuard(std::span<const uint8_t> p_Code, std::atomic<uint32_t>& p_Skipped);
+
     // Put in place of a list entry that must no longer match: lists are read up to their first null,
     // so an entry is never cleared while other threads read it.
     inline void* const c_Forgotten = reinterpret_cast<void*>(1);

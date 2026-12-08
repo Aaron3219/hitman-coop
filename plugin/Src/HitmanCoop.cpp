@@ -168,6 +168,12 @@ void HitmanCoop::LogGuardHits(double p_Now) {
     if (const uint32_t s_Empty = CrashGuards::EmptyNpcCandidates(), s_New = s_Due(m_EmptyCandidateHits, s_Empty); s_New)
         CoopLog::Fmt(coop::LogLevel::Warn, "guard", "restart NPC scan skipped %u empty actor slots (%u in all)", s_New, s_Empty);
 
+    // RC-E (docs/rc-e-standin-render-node.md): each hit is the left-over stand-in's renderable
+    // naming a render node a scene clear freed. A count here means the root cause is still there.
+    if (const uint32_t s_Freed = CrashGuards::FreedDecalNodes(), s_New = s_Due(m_FreedDecalNodeHits, s_Freed); s_New)
+        CoopLog::Fmt(coop::LogLevel::Warn, "guard", "reload decal guard skipped %u decal drops for a freed render node (%u in all; it would have crashed)",
+            s_New, s_Freed);
+
     if (const uint32_t s_Blocked = CrashGuards::BlockedActivates(), s_New = s_Due(m_BlockedActivateHits, s_Blocked); s_New) {
         // Which game code tried: the native caller that activates a left-over stand-in.
         std::string s_Callers;
@@ -2301,7 +2307,7 @@ void HitmanCoop::RunTestChannel(double p_Now) {
     // The same as numbers, and the last sync check, for test scripts.
     s_Json << ",\"npc\":{\"puppets\":" << s_Status.npcsPuppeted << ",\"clientOwns\":" << s_Status.npcsOwnedByClient
            << ",\"guardPuppets\":" << CrashGuards::PuppetCount() << ",\"skippedThinks\":" << CrashGuards::SkippedThinks()
-           << ",\"emptyCandidates\":" << CrashGuards::EmptyNpcCandidates()
+           << ",\"emptyCandidates\":" << CrashGuards::EmptyNpcCandidates() << ",\"freedDecalNodes\":" << CrashGuards::FreedDecalNodes()
            << ",\"emptySlots\":" << CrashGuards::EmptySlots() << ",\"blockedActivates\":" << CrashGuards::BlockedActivates()
            << ",\"check\":{\"at\":" << s_Status.npcCheck.at << ",\"compared\":" << s_Status.npcCheck.compared << ",\"same\":" << s_Status.npcCheck.same
            << ",\"fewMetres\":" << s_Status.npcCheck.fewMetres << ",\"outOfPlace\":" << s_Status.npcCheck.outOfPlace << ",\"onlyTheirs\":"
