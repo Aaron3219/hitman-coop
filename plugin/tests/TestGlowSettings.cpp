@@ -126,6 +126,25 @@ TEST(GlowSettings_FoundOnARetryStopsTheRetries) {
     CHECK_MSG(s_Searches == 0, "%d searches", s_Searches);
 }
 
+TEST(GlowSettings_ASearchOfTheEntityListFindsItsEntriesAgain) {
+    // That search may find the list can't be looked up by id (after Update): none found in it
+    // before may be left, unchecked, to be recoloured (one may have been deleted since).
+    GlowSettings::Cache s_Cache = Settled(10.0);
+    s_Cache.Add({ Entity(12), 0x1234, {}, true });
+    CHECK(!s_Cache.Update(11.0, { c_A, c_B }).searchManager);
+    CHECK(s_Cache.Entries().size() == 2); // kept while the list isn't searched
+
+    const GlowSettings::Plan s_Plan = s_Cache.Update(12.0, { c_A, c_B, c_C }); // a part loaded
+    CHECK(s_Plan.searchManager);
+    REQUIRE(s_Cache.Entries().size() == 1);
+    CHECK(!s_Cache.Entries()[0].fromManager);
+
+    s_Cache.Add({ Entity(12), 0x1234, {}, true });
+    s_Cache.SearchAll();
+    CHECK(s_Cache.Update(13.0, { c_A, c_B, c_C }).searchManager);
+    CHECK(s_Cache.Entries().size() == 1);
+}
+
 TEST(GlowSettings_OneEntryPerEntity) {
     GlowSettings::Cache s_Cache = Settled(10.0);
     CHECK(!s_Cache.Add({ Entity(10), 0x9999, {}, true }));

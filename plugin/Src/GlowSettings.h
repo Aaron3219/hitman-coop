@@ -68,7 +68,7 @@ public:
         // them: those are listed again.
         if (s_Plan.removed) {
             std::erase_if(m_Found, [&](const Found& p_Found) {
-                return p_Found.fromManager || std::ranges::find(p_Loaded, p_Found.part) == p_Loaded.end();
+                return !p_Found.fromManager && std::ranges::find(p_Loaded, p_Found.part) == p_Loaded.end();
             });
             s_Plan.searchManager = true;
         }
@@ -103,9 +103,15 @@ public:
             m_ApplyNow = false;
 
             // Not to be looked up: the entity manager's are listed again before each recolour.
-            if (!m_ManagerCheckable && std::erase_if(m_Found, [](const Found& p_Found) { return p_Found.fromManager; }))
+            if (!m_ManagerCheckable && std::ranges::any_of(m_Found, [](const Found& p_Found) { return p_Found.fromManager; }))
                 s_Plan.searchManager = true;
         }
+
+        // The entity manager's list searched: the ones found in it before are found again, so all
+        // of them are listed now. The search may find the list can't be looked up by id, and then
+        // none is checked before the recolour: one left over could have been deleted since.
+        if (s_Plan.searchManager)
+            std::erase_if(m_Found, [](const Found& p_Found) { return p_Found.fromManager; });
 
         return s_Plan;
     }
