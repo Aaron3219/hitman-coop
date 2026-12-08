@@ -16,6 +16,12 @@
 
 namespace coop {
 
+struct WorldSnapshot {
+    std::vector<ItemChange> items;
+    std::vector<BodyChange> bodies;
+    std::vector<MsgMissionEvent> events;
+};
+
 // Everything the session needs from the game. The real implementation talks to ZHMModSDK;
 // the tests use a fake world, so the sync logic runs and is tested without the game.
 class IGameWorld {
@@ -38,6 +44,7 @@ public:
     virtual void ShowRemoteAvatar(const Transform& p_Xf) = 0;
     virtual void HideRemoteAvatar() = 0;
     virtual void SetRemoteOutfit(const OutfitDesc& p_Outfit) = 0;
+    virtual void ClearRemoteOutfit() {}
 
     // Skeleton pose of the local 47 / for the partner's stand-in. Optional: a world without
     // skeletons (the connection test) keeps the defaults.
@@ -74,13 +81,15 @@ public:
 
     virtual void OnPeerMissionEvent(const std::string& p_Name, const std::string& p_Json) = 0;
     virtual void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) { OnPeerMissionEvent(p_Name, p_Data); }
+    virtual void OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) { OnPeerWorldEvent(p_Name, p_Data); }
+    virtual void BeginWorldSync(bool /*p_Host*/) {}
+    virtual void CollectWorldSnapshot(WorldSnapshot& /*p_Out*/) const {}
 
     // Scene items our player took or put back since the last call (see ItemChange).
     virtual void CollectItemChanges(std::vector<ItemChange>& p_Out) { (void)p_Out; }
     // The partner took one (hide it here) or put it back (show it there).
     virtual void ApplyPeerItem(const ItemChange& p_Change) { (void)p_Change; }
-    // Out of sync (the partner left, restarted, went elsewhere): what they held is back here, and
-    // what we hold gets reported again next time.
+    // Out of sync: clear temporary item playback. Persistent changes belong to the current scene.
     virtual void ResetItems() {}
     // Body transitions are reliable. While held, updated positions go on the avatar cadence.
     virtual void CollectBodyChanges(std::vector<BodyChange>& /*p_Changes*/, std::vector<BodyChange>& /*p_Held*/) {}
@@ -455,6 +464,7 @@ private:
     void SendSceneReady(uint32_t p_Epoch);
     void SendClientScene();
     void OnSyncChanged(bool p_Synced);
+    void SendWorldSnapshot();
 
     void DropPeer(const std::string& p_Reason);
     void Fail(const std::string& p_Reason);
@@ -511,12 +521,11 @@ private:
     bool m_RemoteAvatarShown = false;
     bool m_HasLocalOutfitSent = false;
     OutfitDesc m_LastSentOutfit;
-    bool m_HasRemoteOutfit = false;
     std::vector<int16_t> m_LastSentSkeleton;
     bool m_HasLocalSkeletonSent = false;
     double m_NextSkeletonCheck = 0.0;
     std::vector<int16_t> m_SkeletonScratch;
-    OutfitDesc m_RemoteOutfit;
+    size_t m_WorldStateEvents = 0;
 
     // NPCs
     uint32_t m_NpcTick = 0;

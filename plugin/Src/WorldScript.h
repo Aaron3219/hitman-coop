@@ -22,7 +22,7 @@ enum class Source {
     Conversation, ProgressFlag, StoryState, LocalPeeking
 };
 
-enum class StoryTrack { None, StaffEscort, Butler, Count };
+enum class StoryTrack { None, StaffEscort, Butler, Ingram, Count };
 
 constexpr uint32_t PinId(const char* p_Name) {
     uint32_t s_Hash = 0xFFFFFFFF;
@@ -82,6 +82,7 @@ std::string Encode(const Fired& p_Fired);
 bool Decode(const std::string& p_Text, Fired& p_Out);
 // What our player set off since the last call (the game's main thread).
 bool Take(std::vector<Fired>& p_Out);
+bool Restorable(const Fired& p_Fired);
 
 enum class Replay { Missing, Skip, Input, Output };
 Replay PrepareReplay(const Fired& p_Fired, std::string& p_Name, uint32_t& p_TargetPin);

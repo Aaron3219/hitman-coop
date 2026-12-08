@@ -10,7 +10,20 @@ class BodyHandling {
 public:
     const BodyChange& Latest() const { return m_Latest; }
 
+    bool ConfirmHidden(BodyChange p_Body) {
+        if (m_ConfirmedHidden)
+            return false;
+
+        m_ConfirmedHidden = true;
+        p_Body.phase = BodyPhase::Hidden;
+        m_Latest = p_Body;
+        return true;
+    }
+
     bool Observe(const BodyChange& p_Body, double p_Now) {
+        if (m_ConfirmedHidden)
+            return false;
+
         if (p_Body.Held()) {
             const bool s_Started = m_Latest.phase != p_Body.phase;
             m_Latest = p_Body;
@@ -47,7 +60,8 @@ public:
         if (p_Now - m_LastMovementAt < 0.6 && p_Now - m_ReleasedAt < 8.0)
             return false;
 
-        m_Latest = { p_Body.id, BodyPhase::Settled, p_Body.xf };
+        m_Latest = p_Body;
+        m_Latest.phase = BodyPhase::Settled;
         return true;
     }
 
@@ -60,7 +74,9 @@ public:
         if (!s_Stored && !s_Held)
             return false;
 
-        return Observe({ m_Latest.id, s_Stored ? BodyPhase::Hidden : BodyPhase::Released, m_Latest.xf }, p_Now);
+        auto s_Change = m_Latest;
+        s_Change.phase = s_Stored ? BodyPhase::Hidden : BodyPhase::Released;
+        return Observe(s_Change, p_Now);
     }
 
 private:
@@ -73,6 +89,7 @@ private:
     double m_ReleasedAt = 0.0;
     double m_LastMovementAt = 0.0;
     bool m_WasDumped = false;
+    bool m_ConfirmedHidden = false;
 };
 
 }

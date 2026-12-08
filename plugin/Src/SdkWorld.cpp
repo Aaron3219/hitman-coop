@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <malloc.h>
+#include <random>
 #include <sstream>
 #include <utility>
 
@@ -151,7 +152,6 @@ void SdkWorld::OnSceneCleared() {
     m_SceneItemKeys.clear();
     m_ItemKeysReady = false;
     m_PendingBodyOutfits.clear();
-    m_PendingSpawns.clear();
     m_PendingSharedKills.clear();
     {
         // What the partner carries stays wanted (it is told only when it changes).
@@ -226,9 +226,23 @@ void SdkWorld::OnSceneCleared() {
     m_PinnedItems.clear();
     m_PeerHeldItems.clear();
     m_Bodies.clear();
+    m_WorldBodies.clear();
+    m_BodyDisposals.clear();
     m_DisabledBodies.clear();
     m_PendingBodies.clear();
-    m_ResendBodyChanges = false;
+    m_ItemSpawners.clear();
+    m_SpawnerPickups.clear();
+    m_PendingItems.clear();
+    m_HiddenItemObjects.clear();
+    m_WorldItems.clear();
+    m_WorldBodyOutfits.clear();
+    m_ScriptState.clear();
+    m_MissionStories.clear();
+    m_SelectedStory = 0;
+    m_PeerStory.reset();
+    m_NextStoryApply = 0.0;
+    m_IngramPhotoOfferKey = m_IngramPhotoTakenKey = m_IngramPhotoSpawnerKey = 0;
+    m_NextOfflineNpcScan = 0.0;
     m_MovedBodies.clear();
     m_DownForPartner.clear();
     m_BodyDragTestId = 0;
@@ -244,6 +258,7 @@ void SdkWorld::OnSceneCleared() {
     m_SpawnFailure.clear();
     m_SpawnWait = nullptr;
     m_StandInWears.clear();
+    ClearRemoteOutfit();
     m_ToldCivilianStandIn = false;
     m_OutfitIdCache.clear(); // kits are the scene's, and their memory is reused
     m_OutgoingEvents.clear();
@@ -795,12 +810,16 @@ bool SdkWorld::GetLocalOutfit(coop::OutfitDesc& p_Out) const {
     ZHitman5* s_Hitman = s_Player.m_pInterfaceRef;
     ZGlobalOutfitKit* s_Kit = s_Hitman->m_rOutfitKit.m_pInterfaceRef;
 
-    if (!s_Kit)
-        return false;
+    if (s_Kit) {
+        p_Out.repositoryId = OutfitKitToRepositoryId(s_Kit);
+        p_Out.charset = s_Hitman->m_nOutfitCharset;
+        p_Out.variation = s_Hitman->m_nOutfitVariation;
 
-    p_Out.repositoryId = OutfitKitToRepositoryId(s_Kit);
-    p_Out.charset = s_Hitman->m_nOutfitCharset;
-    p_Out.variation = s_Hitman->m_nOutfitVariation;
+        if (!p_Out.repositoryId.empty() && p_Out.charset >= 0 && p_Out.variation >= 0)
+            return true;
+    }
+
+    p_Out = { RepositoryIdText(s_Hitman->m_InitialOutfitId), 0, 0 };
     return !p_Out.repositoryId.empty();
 }
 
@@ -1233,6 +1252,10 @@ void SdkWorld::UpdatePoses() {
     }
 
     PoseHook::SetTarget(s_Target);
+
+    if (m_PartnerActor && m_HasPartnerOutfit && m_NextPartnerOutfitTry >= 0.0 && m_Now >= m_NextPartnerOutfitTry)
+        ApplyPartnerOutfit();
+
     PickLocalVictim();
     ApplyPendingPuppets();
     UpdateBodyDragTest();
@@ -1622,15 +1645,18 @@ void SdkWorld::PutDown(ZActor* p_Actor, uint64_t p_Id, uint8_t p_Flags) {
     const bool s_Alive = (p_Flags & coop::NpcFlag_Alive) != 0;
     m_DownForPartner.insert(p_Id);
 
-    if (s_Alive)
-        m_HeldDown.insert(p_Id);
-
     if (!ActorDown(p_Actor)) {
         if (s_Alive)
             PacifyForPartner(p_Actor);
         else
             KillForPartner(p_Actor, EDamageEvent::eDE_UNDEFINED, EDeathBehavior::eDB_IMPACT_ANIM);
     }
+
+    if (!ActorDown(p_Actor))
+        return;
+
+    if (s_Alive)
+        m_HeldDown.insert(p_Id);
 
     if (m_Trace)
         m_Trace(std::string("victim: ") + p_Actor->m_sActorName.c_str() + (s_Alive ? " knocked out" : " killed") + ", as on the partner's screen");
@@ -2072,7 +2098,6 @@ bool SdkWorld::PacifyForPartner(ZActor* p_Actor) {
     // A real knock-out: a hit with eDT_PACIFY, as from a thrown object, so the game has it
     // unconscious (not dead, no "non-target killed"). Its events are dropped like a kill's.
     NotePartnerVictim(p_Actor);
-    g_Pacified.insert(p_Actor);
     CrashGuards::SetPuppet(p_Actor, false); // its AI back first, for the game's own knock-out handling
 
     ReflectedValue s_Hit("SHitInfo");
@@ -2088,7 +2113,12 @@ bool SdkWorld::PacifyForPartner(ZActor* p_Actor) {
         !s_Hit.Set("m_nDeathContext", static_cast<uint32_t>(EDeathContext::eDC_NOT_HERO)))
         return false;
 
-    return Hooks::ZActor_YouGotHit->Call(static_cast<IBaseCharacter*>(p_Actor), *static_cast<const SHitInfo*>(s_Hit.Data()));
+    const bool s_Done = Hooks::ZActor_YouGotHit->Call(static_cast<IBaseCharacter*>(p_Actor), *static_cast<const SHitInfo*>(s_Hit.Data()));
+
+    if (s_Done || p_Actor->IsPacified())
+        g_Pacified.insert(p_Actor);
+
+    return s_Done;
 }
 
 bool SdkWorld::KilledHere(uint64_t p_Id) const {
@@ -2541,6 +2571,13 @@ void SdkWorld::SetRemoteOutfit(const coop::OutfitDesc& p_Outfit) {
         ApplyPartnerOutfit();
 }
 
+void SdkWorld::ClearRemoteOutfit() {
+    m_PartnerOutfit = {};
+    m_HasPartnerOutfit = false;
+    m_PartnerOutfitWaitStart = -1.0;
+    m_NextPartnerOutfitTry = -1.0;
+}
+
 // Mirrors Assets::EquipOutfit from the SDK: temporarily point the kit's "Actor" variations at
 // the "HeroA" ones so the stand-in wears the outfit with 47's head, then restore them.
 const TEntityRef<ZGlobalOutfitKit>* SdkWorld::FindOutfitKit(const std::string& p_RepositoryId) {
@@ -2551,11 +2588,8 @@ const TEntityRef<ZGlobalOutfitKit>* SdkWorld::FindOutfitKit(const std::string& p
     return s_It == Globals::ContentKitManager->m_repositoryGlobalOutfitKits.end() ? nullptr : &s_It->second;
 }
 
-// What the stand-in actually wears. 47's own suits are player outfits: an NPC wearing one crashes
-// the game as soon as it reacts to something (it looks for NPC data those suits don't have; seen
-// in Paris, 3.280.0, within seconds of a kill near the stand-in). So for those, the stand-in wears
-// the mission's most common civilian outfit instead, still with 47's head. Disguises taken from
-// NPCs are NPC outfits and are worn as they are.
+// Pick an outfit kit with valid NPC behaviour. The stand-in can render the actual suit using
+// this kit's actor variation without giving its AI the player-only outfit kit.
 coop::OutfitDesc SdkWorld::StandInOutfit(const coop::OutfitDesc& p_Wanted) {
     const auto* s_Wanted = FindOutfitKit(p_Wanted.repositoryId);
 
@@ -2594,7 +2628,7 @@ coop::OutfitDesc SdkWorld::StandInOutfit(const coop::OutfitDesc& p_Wanted) {
 
         for (const auto& [s_Kit, s_Count] : s_Counts) {
             // Prefer outfits 47 can wear: they have the HeroA variations that carry his head.
-            const int s_Score = s_Count.first + (s_Kit->m_bHeroDisguiseAvailable ? 100000 : 0);
+            const int s_Score = s_Count.first + (s_Kit->m_bHeroDisguiseAvailable ? 100000 : 0) + (s_Kit->m_bIsFemale ? 0 : 200000);
 
             if (s_Score > s_BestScore) {
                 s_BestScore = s_Score;
@@ -2616,85 +2650,68 @@ coop::OutfitDesc SdkWorld::StandInOutfit(const coop::OutfitDesc& p_Wanted) {
 }
 
 void SdkWorld::ApplyPartnerOutfit() {
+    m_NextPartnerOutfitTry = -1.0;
     const coop::OutfitDesc s_Use = StandInOutfit(m_PartnerOutfit);
     const auto* s_KitPtr = FindOutfitKit(s_Use.repositoryId);
+    const auto* s_Wanted = FindOutfitKit(m_PartnerOutfit.repositoryId);
 
-    if (!s_KitPtr) {
-        Logger::Warn("[HitmanCoop] Partner outfit {} is not known here.", s_Use.repositoryId);
-        m_StandInWears += " (partner's " + s_Use.repositoryId + " not known here)";
+    if (!s_KitPtr || !s_KitPtr->m_pInterfaceRef || !s_Wanted || !s_Wanted->m_pInterfaceRef) {
+        m_NextPartnerOutfitTry = m_Now + 1.0;
         return;
     }
 
-    const TEntityRef<ZGlobalOutfitKit>& s_KitRef = *s_KitPtr;
-    ZGlobalOutfitKit* s_Kit = s_KitRef.m_pInterfaceRef;
+    const auto s_Variations = [](ZGlobalOutfitKit& p_Kit, int p_Charset, ECharSetCharacterType p_Type) -> ZCharsetCharacterType* {
+        if (p_Charset < 0 || static_cast<size_t>(p_Charset) >= p_Kit.m_aCharSets.size())
+            return nullptr;
 
-    if (!s_Kit || s_Use.charset < 0 || static_cast<size_t>(s_Use.charset) >= s_Kit->m_aCharSets.size())
-        return;
+        const auto* s_Collection = p_Kit.m_aCharSets[p_Charset].m_pInterfaceRef;
+        const size_t s_Type = static_cast<size_t>(p_Type);
+        return s_Collection && s_Type < s_Collection->m_aCharacters.size() ? s_Collection->m_aCharacters[s_Type].m_pInterfaceRef : nullptr;
+    };
 
-    ZOutfitVariationCollection* s_Collection = s_Kit->m_aCharSets[s_Use.charset].m_pInterfaceRef;
+    auto& s_Kit = *s_KitPtr->m_pInterfaceRef;
+    auto* s_ActorType = s_Variations(s_Kit, s_Use.charset, ECharSetCharacterType::ECSCT_Actor);
+    auto* s_HeroType = s_Variations(*s_Wanted->m_pInterfaceRef, m_PartnerOutfit.charset, ECharSetCharacterType::ECSCT_HeroA);
+    const bool s_UsesCarrier = s_Use.repositoryId != m_PartnerOutfit.repositoryId;
 
-    if (!s_Collection)
-        return;
-
-    auto* s_ActorType = &s_Collection->m_aCharacters[static_cast<size_t>(ECharSetCharacterType::ECSCT_Actor)];
-    auto* s_HeroType = &s_Collection->m_aCharacters[static_cast<size_t>(ECharSetCharacterType::ECSCT_HeroA)];
-
-    // Only the variations that have a 47 version get his head; NPCs often wear later ones.
-    int s_Variation = s_Use.variation;
-
-    if (s_HeroType->m_pInterfaceRef && s_HeroType->m_pInterfaceRef->m_aVariations.size() > 0 &&
-        static_cast<size_t>(s_Variation) >= s_HeroType->m_pInterfaceRef->m_aVariations.size())
-        s_Variation = 0;
-
-    std::vector<ZRuntimeResourceID> s_Original;
-
-    const bool s_UseHero = s_ActorType->m_pInterfaceRef && s_HeroType->m_pInterfaceRef;
-
-    if (s_UseHero) {
-        auto& s_ActorVariations = s_ActorType->m_pInterfaceRef->m_aVariations;
-        const auto& s_HeroVariations = s_HeroType->m_pInterfaceRef->m_aVariations;
-        const size_t s_Count = std::min(s_ActorVariations.size(), s_HeroVariations.size());
-
-        for (const auto& s_Variation : s_ActorVariations)
-            s_Original.push_back(s_Variation.m_pInterfaceRef ? s_Variation.m_pInterfaceRef->m_Outfit : ZRuntimeResourceID {});
-
-        for (size_t i = 0; i < s_Count; ++i) {
-            if (s_ActorVariations[i].m_pInterfaceRef && s_HeroVariations[i].m_pInterfaceRef)
-                s_ActorVariations[i].m_pInterfaceRef->m_Outfit = s_HeroVariations[i].m_pInterfaceRef->m_Outfit;
-        }
-    }
-
-    // Never one of 47's suits (see StandInOutfit): keep what it wears.
-    if (s_Kit->m_bIsHitmanSuit && !m_HeroSuitStandIn) {
-        if (m_Trace)
-            m_Trace("partner: no NPC outfit to stand in for 47's suit here, keeping the current one");
-
+    if ((!m_HeroSuitStandIn && s_Kit.m_bIsHitmanSuit) || !s_ActorType || !s_ActorType->m_aVariations.size()) {
+        m_NextPartnerOutfitTry = m_Now + 1.0;
         return;
     }
 
-    Functions::ZActor_SetOutfit->Call(m_PartnerActor, s_KitRef, s_Use.charset, s_Variation, false);
-    m_StandInWears = s_Use.repositoryId;
+    const int s_ActorIndex = s_Use.variation >= 0 && static_cast<size_t>(s_Use.variation) < s_ActorType->m_aVariations.size() ? s_Use.variation : 0;
+    auto* s_ActorVariant = s_ActorType->m_aVariations[s_ActorIndex].m_pInterfaceRef;
+    ZOutfitVariation* s_HeroVariant = nullptr;
 
-    // A player looked for 47 in his suit and took the stand-in for one of the crowd: told once a
-    // mission.
-    if (m_HasPartnerOutfit && s_Use.repositoryId != m_PartnerOutfit.repositoryId && !m_ToldCivilianStandIn) {
-        m_ToldCivilianStandIn = true;
-        Notify(m_PartnerName + " is in one of 47's suits: here they show in a local outfit with 47's face. Their purple marker "
-            "shows who they are.");
+    if (s_HeroType && s_HeroType->m_aVariations.size()) {
+        const int s_Index = m_PartnerOutfit.variation >= 0 && static_cast<size_t>(m_PartnerOutfit.variation) < s_HeroType->m_aVariations.size() ?
+            m_PartnerOutfit.variation : 0;
+        s_HeroVariant = s_HeroType->m_aVariations[s_Index].m_pInterfaceRef;
     }
+
+    if (s_UsesCarrier && (!s_ActorVariant || !s_HeroVariant)) {
+        m_NextPartnerOutfitTry = m_Now + 1.0;
+        return;
+    }
+
+    // The SDK's outfit application resolves the variation during the call. Only this slot is
+    // borrowed, and the NPC kit's behaviour, profiles and animations stay on the stand-in.
+    struct RestoreVariation {
+        ZOutfitVariation* slot;
+        ZRuntimeResourceID original;
+        ~RestoreVariation() { if (slot) slot->m_Outfit = original; }
+    } s_Restore { s_ActorVariant && s_HeroVariant ? s_ActorVariant : nullptr, {} };
+
+    if (s_Restore.slot)
+        s_Restore.original = std::exchange(s_ActorVariant->m_Outfit, s_HeroVariant->m_Outfit);
+
+    Functions::ZActor_SetOutfit->Call(m_PartnerActor, *s_KitPtr, s_Use.charset, s_ActorIndex, false);
+    m_StandInWears = m_PartnerOutfit.repositoryId;
 
     // Matched again for the new body (see CheckPartnerSkeleton), hidden meanwhile.
     ResetPartnerRig(0.5);
     m_SkeletonRematches = 0;
 
-    if (!s_Original.empty()) {
-        auto& s_ActorVariations = s_ActorType->m_pInterfaceRef->m_aVariations;
-
-        for (size_t i = 0; i < std::min(s_ActorVariations.size(), s_Original.size()); ++i) {
-            if (s_ActorVariations[i].m_pInterfaceRef)
-                s_ActorVariations[i].m_pInterfaceRef->m_Outfit = s_Original[i];
-        }
-    }
 }
 
 void SdkWorld::ResetPartnerRig(double p_CheckIn) {
@@ -3373,12 +3390,27 @@ void SetItemShown(ZHM5Item* p_Item, ZEntityRef p_Ref, bool p_Shown) {
         p_Item->m_rItemPickupEnabled.m_entityRef.SetProperty("m_bValue", p_Shown);
 
     // And the item itself, where it has the switch (a no-op where it hasn't).
-    if (p_Ref)
+    if (p_Ref) {
         p_Ref.SetProperty("m_bVisible", p_Shown);
+        p_Ref.SignalInputPin(ZString(std::string_view(p_Shown ? "MakeVisible" : "MakeInvisible")));
+        p_Ref.SignalInputPin(ZString(std::string_view(p_Shown ? "EnablePickup" : "DisablePickup")));
+    }
 }
 
 uint64_t Mix(uint64_t p_A, uint64_t p_B) {
     return (p_A ^ (p_B + 0x9E3779B97F4A7C15ull + (p_A << 6) + (p_A >> 2))) * 0x100000001B3ull;
+}
+
+uint64_t PlacedItemKey(uint64_t p_Spawner) {
+    return Mix(p_Spawner, 0x17E3) | 1;
+}
+
+uint64_t DynamicItemKey(uint64_t p_EntityId) {
+    static const uint64_t s_Origin = [] {
+        std::random_device s_Random;
+        return (static_cast<uint64_t>(s_Random()) << 32) | s_Random();
+    }();
+    return Mix(p_EntityId, s_Origin) | 1;
 }
 
 bool RequestQuestItem(ZCharacterSubcontrollerInventory* p_Inventory, const ZRepositoryID& p_Id,
@@ -3409,6 +3441,9 @@ bool SdkWorld::LoadItemRepository() {
 }
 
 bool SdkWorld::IsQuestItem(const ZRepositoryID& p_Id) const {
+    if (p_Id == ZRepositoryID(ZString(std::string_view(MissionGraph::c_IngramPhoto))))
+        return true;
+
     using Repository = THashMap<ZRepositoryID, ZDynamicObject, TDefaultHashMapPolicy<ZRepositoryID>>;
     const auto* s_Repository = static_cast<const Repository*>(m_ItemRepository.GetResourceData());
 
@@ -3440,7 +3475,7 @@ bool SdkWorld::IsQuestItem(const ZRepositoryID& p_Id) const {
     return false;
 }
 
-void SdkWorld::NoteQuestPickup(const std::string& p_Json) {
+void SdkWorld::NoteItemPickup(const std::string& p_Json) {
     if (!m_InScene || WorldScript::Replaying())
         return;
 
@@ -3455,10 +3490,30 @@ void SdkWorld::NoteQuestPickup(const std::string& p_Json) {
 
         s_Pickup = coop::GameEvents::NormalizeRepositoryId(s_Pickup);
 
-        if (s_Pickup.empty() || !LoadItemRepository() || !IsQuestItem(ZRepositoryID(ZString(s_Pickup))))
+        if (s_Pickup.empty())
             return;
 
-        s_Id = std::move(s_Pickup);
+        if (LoadItemRepository() && IsQuestItem(ZRepositoryID(ZString(s_Pickup)))) {
+            s_Id = std::move(s_Pickup);
+        }
+        else {
+            uint64_t s_Placed = 0;
+
+            for (const auto& [s_Key, s_Repository] : m_NearItems) {
+                if (s_Repository != s_Pickup)
+                    continue;
+
+                if (s_Placed)
+                    return;
+
+                s_Placed = s_Key;
+            }
+
+            if (s_Placed)
+                m_SpawnerPickups.insert(s_Placed);
+
+            return;
+        }
     }
 
     if (!s_Id.empty() && !m_PeerQuestItems.contains(s_Id))
@@ -3555,6 +3610,9 @@ void SdkWorld::CompletePeerQuestPickup(const PendingMissionAction& p_Action) {
     const ZRepositoryID s_Repo { ZString(p_Action.questItem) };
     const uint64_t s_Spawner = FindQuestSpawner(s_Repo, p_Action.questSpawner);
 
+    if (s_Spawner)
+        m_PeerQuestItems.insert_or_assign(p_Action.questItem, s_Spawner);
+
     if (const auto s_Local = m_LocalQuestItems.find(p_Action.questItem); s_Spawner &&
         s_Local != m_LocalQuestItems.end() && s_Local->second == s_Spawner)
         return;
@@ -3600,7 +3658,7 @@ bool SdkWorld::ApplyPeerQuestItem(PendingMissionAction& p_Action) {
         const auto* s_Item = ItemUsable(*s_Entry) ? s_Entry->m_entityRef.QueryInterface<ZHM5Item>() : nullptr;
 
         if (s_Item && s_Item->m_pItemConfigDescriptor && s_Owner.Has(s_Item->m_pOwner) && s_Item->m_pItemConfigDescriptor->m_ItemID == s_RepositoryId) {
-            m_PeerQuestItems.insert(s_Id);
+            m_PeerQuestItems.insert_or_assign(s_Id, p_Action.questSpawner);
             BlackBox::Note("quest", "partner's pickup %s is in our inventory", s_Id.c_str());
             CompletePeerQuestPickup(p_Action);
             return true;
@@ -3635,19 +3693,24 @@ bool SdkWorld::ApplyPeerQuestItem(PendingMissionAction& p_Action) {
     // The creation request streams the item in. Wait before replaying the script that uses it.
     p_Action.requested = true;
     p_Action.until = m_Now + 3.0;
-    m_PeerQuestItems.insert(s_Id);
+    m_PeerQuestItems.insert_or_assign(s_Id, p_Action.questSpawner);
     BlackBox::Note("quest", "queued the partner's pickup %s in our inventory", s_Id.c_str());
     return false;
 }
 
-// A placed item's key: the place of its spawner in the scene (the same on both machines), with the
-// item's own id to tell a spawner's items apart. Else the item's own place, if it is in the scene's
-// tree itself. 0: not a placed item (ours, the partner's copies, an NPC's).
+// The main item has the spawner's scene identity even when the game creates it after the scan.
 uint64_t SdkWorld::ItemKeyOf(const ZEntityRef& p_Ref) const {
     if (const auto s_It = m_ItemKeys.find(p_Ref.m_pObj); s_It != m_ItemKeys.end())
         return s_It->second;
 
-    return 0;
+    const auto* s_Item = p_Ref.QueryInterface<ZHM5Item>();
+
+    if (!s_Item || !s_Item->m_rSpawner || !s_Item->m_pItemConfigDescriptor)
+        return 0;
+
+    const auto s_Spawner = m_ItemSpawnerKeys.find(s_Item->m_rSpawner.m_pObj);
+    const auto* s_Repo = s_Spawner == m_ItemSpawnerKeys.end() ? nullptr : SpawnerRepository(s_Item->m_rSpawner);
+    return s_Repo && *s_Repo == s_Item->m_pItemConfigDescriptor->m_ItemID ? PlacedItemKey(s_Spawner->second) : 0;
 }
 
 // Every item in the world, with the id both games know it by: a placed item's key, the partner's
@@ -3661,15 +3724,6 @@ void SdkWorld::ForEachItem(F&& p_Do, bool p_All) const {
         return;
 
     std::unordered_map<uint64_t, int> s_Count;
-    // Ids the partner's items' copies go by here: both games make the same entity ids up for a
-    // loadout, so our own item and the copy of the partner's of the same kind had one id between
-    // them, and each scan saw it taken and put back (thousands of times in a Dubai session). Ours
-    // goes by another id while a copy has that one.
-    std::unordered_set<uint64_t> s_CopyIds;
-
-    for (const auto& [s_Obj, s_CopyId] : m_CopyByItem)
-        s_CopyIds.insert(s_CopyId);
-
     for (auto* s_Entry = s_Items.begin; s_Entry != s_Items.end; ++s_Entry)
         if (ItemUsable(*s_Entry) && !m_ItemKeys.contains(s_Entry->m_entityRef.m_pObj))
             ++s_Count[s_Entry->m_entityRef->GetType()->m_nEntityID];
@@ -3692,8 +3746,8 @@ void SdkWorld::ForEachItem(F&& p_Do, bool p_All) const {
             if (s_Count[s_Id] != 1 && !p_All)
                 continue;
 
-            if (s_CopyIds.contains(s_Id))
-                s_Id = Mix(s_Id, 0x0A11) | 1; // never 0
+            // Both players can start with the same loadout and the same generated engine IDs.
+            s_Id = DynamicItemKey(s_Id);
         }
 
         if (auto* s_Item = s_Entry.m_entityRef.QueryInterface<ZHM5Item>())
@@ -3719,6 +3773,13 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
         return;
 
     m_NextItemScan = m_Now + 0.1;
+    for (auto s_It = m_PendingItems.begin(); s_It != m_PendingItems.end();) {
+        if (TryApplyPeerItem(s_It->second))
+            s_It = m_PendingItems.erase(s_It);
+        else
+            ++s_It;
+    }
+
     HoldPinnedItems();
     CollectDoorChanges(p_Out);
     RetryPeerBodyOutfits();
@@ -3746,14 +3807,32 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
     if (s_Owner.refs.empty() || !GetLocalAvatar(s_Local))
         return;
 
+    for (const uint64_t s_Id : m_SpawnerPickups) {
+        if (!m_PeerHeldItems.contains(s_Id) && (!m_Items.contains(s_Id) || !m_Items.at(s_Id).ours)) {
+            m_Items.erase(s_Id);
+            p_Out.push_back({ s_Id, coop::ItemFlag_Taken, {} });
+        }
+    }
+
+    m_SpawnerPickups.clear();
+
     std::unordered_set<uint64_t> s_Present;
-    std::unordered_map<uint64_t, coop::Vec3> s_Near;
+    std::unordered_map<uint64_t, std::string> s_Near;
 
     ForEachItem([&](uint64_t p_Id, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
         s_Present.insert(p_Id);
 
-        if (m_PeerHeldItems.contains(p_Id))
+        if (m_PeerHeldItems.contains(p_Id)) {
+            if (!s_Owner.Has(p_Item->m_pOwner) && m_HiddenItemObjects[p_Id] != p_Ref.m_pObj) {
+                SetItemShown(p_Item, p_Ref, false);
+                m_HiddenItemObjects[p_Id] = p_Ref.m_pObj;
+            }
+
             return;
+        }
+
+        if (m_SceneItemKeys.contains(p_Id))
+            m_ItemKeys.try_emplace(p_Ref.m_pObj, p_Id);
 
         const bool s_Ours = s_Owner.Has(p_Item->m_pOwner);
         auto s_It = m_Items.find(p_Id);
@@ -3775,7 +3854,9 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
 
         if (s_NewlyHeld) {
             m_Items[p_Id] = { true, 0.0, {} };
-            p_Out.push_back({ p_Id, coop::ItemFlag_Taken, {} });
+
+            if (m_SceneItemKeys.contains(p_Id) || m_Copies.contains(p_Id) || m_WorldItems.contains(p_Id))
+                p_Out.push_back({ p_Id, coop::ItemFlag_Taken, {} });
 
             if (m_Trace && m_SceneItemKeys.contains(p_Id))
                 m_Trace("item: " + ItemRepository(p_Item) + " taken by us, told to the partner");
@@ -3795,7 +3876,7 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
         const bool s_Loose = !p_Item->m_pOwner || p_Item->m_pOwner.m_pObj == p_Item->m_rSpawner.m_pObj;
 
         if (!s_Ours && s_Loose && m_SceneItemKeys.contains(p_Id) && coop::Distance(s_Xf.pos, s_Local.pos) < 2.5f)
-            s_Near[p_Id] = s_Xf.pos;
+            s_Near[p_Id] = coop::GameEvents::NormalizeRepositoryId(ItemRepository(p_Item));
 
         if (s_Ours || s_It == m_Items.end())
             return;
@@ -3809,20 +3890,16 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
             s_Tracked = { false, m_Now + 4.0, s_Xf };
             s_Tracked.from = s_Tracked.last = s_Xf.pos;
 
-            if (!m_SceneItemKeys.contains(p_Id) && !m_CopyByItem.contains(p_Ref.m_pObj)) {
-                if (const std::string s_Repo = ItemRepository(p_Item); !s_Repo.empty()) {
-                    char s_Text[256];
-                    std::snprintf(s_Text, sizeof(s_Text), "%llu %s %.4f %.4f %.4f %.5f %.5f %.5f %.5f", static_cast<unsigned long long>(p_Id),
-                        s_Repo.c_str(), s_Xf.pos.x, s_Xf.pos.y, s_Xf.pos.z, s_Xf.rot.x, s_Xf.rot.y, s_Xf.rot.z, s_Xf.rot.w);
-                    Tell("Coop_ItemSpawn", s_Text);
-                    m_DynamicTold[p_Id] = s_Repo;
+            coop::ItemChange s_Drop { p_Id, 0, s_Xf };
 
-                    if (m_Trace)
-                        m_Trace("item: " + s_Repo + " (ours) let go of, a copy told to the partner");
-                }
+            if (!m_SceneItemKeys.contains(p_Id)) {
+                s_Drop.repositoryId = ItemRepository(p_Item);
+
+                if (!s_Drop.repositoryId.empty())
+                    m_DynamicTold.insert(p_Id);
             }
 
-            p_Out.push_back({ p_Id, 0, s_Xf });
+            p_Out.push_back(std::move(s_Drop));
             return;
         }
 
@@ -3863,7 +3940,7 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
 
     // Placed items that were within reach and are gone from the world now: our 47 took them in a
     // way that leaves no item (coins into a stack, say), or used them up. Taken for the partner too.
-    for (const auto& [s_Id, s_Pos] : m_NearItems) {
+    for (const auto& [s_Id, s_Repo] : m_NearItems) {
         if (s_Present.contains(s_Id) || m_PeerHeldItems.contains(s_Id))
             continue;
 
@@ -3879,47 +3956,23 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
     // Our items told to the partner as copies, gone from the world since (used up, blown up, or
     // picked up by us again): their copy goes too.
     for (auto s_It = m_DynamicTold.begin(); s_It != m_DynamicTold.end();) {
-        if (s_Present.contains(s_It->first) && !(m_Items.contains(s_It->first) && m_Items[s_It->first].ours)) {
+        if (s_Present.contains(*s_It) && !(m_Items.contains(*s_It) && m_Items[*s_It].ours)) {
             ++s_It;
             continue;
         }
 
-        if (!s_Present.contains(s_It->first))
-            p_Out.push_back({ s_It->first, coop::ItemFlag_Taken, {} });
+        if (!s_Present.contains(*s_It))
+            p_Out.push_back({ *s_It, coop::ItemFlag_Taken, {} });
 
         s_It = m_DynamicTold.erase(s_It);
     }
+
+    for (const auto& s_Change : p_Out)
+        RememberItemChange(s_Change);
 }
 
 void SdkWorld::ResetItems() {
-    if (m_InScene) {
-        const bool s_CheckQuestItems = !m_PeerQuestItems.empty();
-
-        for (const uint64_t s_Id : m_PeerHeldItems) {
-            ZEntityRef s_Ref;
-
-            if (ZHM5Item* s_Item = FindItem(s_Id, s_Ref); s_Item &&
-                (!s_CheckQuestItems || !m_PeerQuestItems.contains(coop::GameEvents::NormalizeRepositoryId(ItemRepository(s_Item)))))
-                SetItemShown(s_Item, s_Ref, true);
-        }
-
-        // The partner's copies go with the partner.
-        std::vector<uint64_t> s_Copies;
-
-        for (const auto& [s_Id, s_Copy] : m_Copies)
-            s_Copies.push_back(s_Id);
-
-        for (const uint64_t s_Id : s_Copies)
-            RemoveCopy(s_Id);
-    }
-
-    m_Copies.clear();
-    m_CopyByItem.clear();
-    m_DynamicTold.clear();
-    m_PeerHeldItems.clear();
     m_ToldQuestItems.clear();
-    m_PendingMissionActions.clear();
-    m_Items.clear();
     m_NearItems.clear();
     m_PinnedItems.clear();
 }
@@ -3928,14 +3981,40 @@ void SdkWorld::ApplyPeerItem(const coop::ItemChange& p_Change) {
     if (!m_InScene)
         return;
 
-    if (p_Change.flags & coop::ItemFlag_Door) {
-        ApplyPeerDoor(p_Change);
-        return;
-    }
-
-    // Keys first (see FindDoors): an item is named by them.
     if (!m_DoorsFound)
         FindDoors();
+
+    RememberItemChange(p_Change);
+
+    if (TryApplyPeerItem(p_Change))
+        m_PendingItems.erase(p_Change.id);
+    else if (m_PendingItems.size() < 2048 || m_PendingItems.contains(p_Change.id))
+        m_PendingItems.insert_or_assign(p_Change.id, p_Change);
+}
+
+void SdkWorld::RememberItemChange(const coop::ItemChange& p_Change) {
+    if (m_SceneItemKeys.contains(p_Change.id) || (p_Change.flags & coop::ItemFlag_Door)) {
+        m_WorldItems.insert_or_assign(p_Change.id, p_Change);
+    }
+    else if (p_Change.Taken()) {
+        m_WorldItems.erase(p_Change.id);
+    }
+    else if (!p_Change.repositoryId.empty()) {
+        m_WorldItems.insert_or_assign(p_Change.id, p_Change);
+    }
+    else if (const auto s_It = m_WorldItems.find(p_Change.id); s_It != m_WorldItems.end()) {
+        s_It->second.xf = p_Change.xf;
+        s_It->second.flags = p_Change.flags;
+    }
+}
+
+bool SdkWorld::TryApplyPeerItem(const coop::ItemChange& p_Change) {
+    const WorldScript::ReplayScope s_Replay;
+
+    if (p_Change.flags & coop::ItemFlag_Door) {
+        ApplyPeerDoor(p_Change);
+        return true;
+    }
 
     // A copy of the partner's own item that hasn't appeared yet: where it is going to be.
     if (const auto s_Copy = m_Copies.find(p_Change.id); s_Copy != m_Copies.end() && !s_Copy->second.item) {
@@ -3944,37 +4023,56 @@ void SdkWorld::ApplyPeerItem(const coop::ItemChange& p_Change) {
         else
             s_Copy->second.xf = p_Change.xf;
 
-        return;
+        return true;
     }
 
     ZEntityRef s_Ref;
     ZHM5Item* s_Item = FindItem(p_Change.id, s_Ref);
 
-    if (!s_Item)
-        return;
+    const auto s_Spawner = m_ItemSpawners.find(p_Change.id);
 
-    // Both took it at once: ours stays ours.
-    if (Owner47().Has(s_Item->m_pOwner))
-        return;
+    if (s_Item && Owner47().Has(s_Item->m_pOwner))
+        return true;
+
+    if (s_Spawner != m_ItemSpawners.end() && (p_Change.Taken() || m_PeerHeldItems.contains(p_Change.id))) {
+        SignalMissionPin(s_Spawner->second, Hash::Crc32(p_Change.Taken() ? "MakeInvisible" : "MakeVisible"), {}, true);
+    }
+
+    if (!s_Item && p_Change.Taken() && s_Spawner != m_ItemSpawners.end()) {
+        m_PeerHeldItems.insert(p_Change.id);
+        return true;
+    }
+
+    if (!s_Item && !p_Change.Taken()) {
+        const auto s_State = m_WorldItems.find(p_Change.id);
+
+        if (s_State != m_WorldItems.end() && !s_State->second.repositoryId.empty())
+            return SpawnPeerItem(s_State->second);
+    }
+
+    if (!s_Item)
+        return false;
 
     if (p_Change.Taken()) {
         // Their item, gone from their world: its copy here goes for good.
         if (m_Copies.contains(p_Change.id)) {
             RemoveCopy(p_Change.id);
-            return;
+            return true;
         }
 
         m_PeerHeldItems.insert(p_Change.id);
         m_NearItems.erase(p_Change.id);
         SetItemShown(s_Item, s_Ref, false);
+        m_HiddenItemObjects[p_Change.id] = s_Ref.m_pObj;
 
         if (m_Trace)
             m_Trace("item: " + ItemRepository(s_Item) + " (" + std::to_string(p_Change.id) + ") taken by the partner");
 
-        return;
+        return true;
     }
 
     if (m_PeerHeldItems.erase(p_Change.id)) {
+        m_HiddenItemObjects.erase(p_Change.id);
         SetItemShown(s_Item, s_Ref, true);
 
         if (m_Trace)
@@ -3988,6 +4086,7 @@ void SdkWorld::ApplyPeerItem(const coop::ItemChange& p_Change) {
     // slid its own way here, and players found items lying in different places. At rest there, a
     // couple of seconds more.
     m_PinnedItems[p_Change.id] = { p_Change.xf, m_Now + ((p_Change.flags & coop::ItemFlag_Rest) ? 2.5 : 0.5) };
+    return true;
 }
 
 void SdkWorld::HoldPinnedItems() {
@@ -4017,57 +4116,22 @@ void SdkWorld::HoldPinnedItems() {
     }
 }
 
-void SdkWorld::ApplyPeerItemSpawn(const std::string& p_Text) {
-    if (!m_InScene)
-        return;
+bool SdkWorld::SpawnPeerItem(const coop::ItemChange& p_Change) {
+    const std::string s_Repo = coop::GameEvents::NormalizeRepositoryId(p_Change.repositoryId);
 
-    std::istringstream s_In(p_Text);
-    unsigned long long s_Id = 0;
-    std::string s_Repo;
-    coop::Transform s_Xf;
+    if (s_Repo.empty())
+        return true;
 
-    if (!(s_In >> s_Id >> s_Repo >> s_Xf.pos.x >> s_Xf.pos.y >> s_Xf.pos.z >> s_Xf.rot.x >> s_Xf.rot.y >> s_Xf.rot.z >> s_Xf.rot.w))
-        return;
-
-    if (!std::isfinite(s_Xf.pos.x) || !std::isfinite(s_Xf.pos.y) || !std::isfinite(s_Xf.pos.z))
-        return;
-
-    s_Xf.rot = coop::Normalize(s_Xf.rot);
-
-    // Dropped again where a copy already is: it moves there (shown again, if it was picked up).
-    if (const auto s_It = m_Copies.find(s_Id); s_It != m_Copies.end()) {
-        auto& s_Copy = s_It->second;
-        s_Copy.xf = s_Xf;
-
-        if (s_Copy.item) {
-            if (auto* s_Item = s_Copy.item.QueryInterface<ZHM5Item>(); s_Item && !Owner47().Has(s_Item->m_pOwner)) {
-                SetItemShown(s_Item, s_Copy.item, true);
-                m_PeerHeldItems.erase(s_Id);
-
-                if (auto* s_Spatial = s_Copy.item.QueryInterface<ZSpatialEntity>())
-                    s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Xf));
-            }
-        }
-
-        return;
-    }
-
-    // A few dozen at most (a player throwing every coin they have).
     if (m_Copies.size() >= 48)
-        return;
+        return false;
 
     // Made the way the stand-in's own items are (the game's world inventory, for an actor), then
     // let go of where the partner's lies. The item spawner the SDK's Assets mod uses isn't loaded
     // in every mission (Freeform Training), and nothing came of it there.
     ZEntityRef s_ActorRef = m_PartnerActor && m_PartnerActor->m_pInventoryHandler ? m_PartnerActor->m_pInventoryHandler->m_rActor.m_entityRef : ZEntityRef();
 
-    if (!s_ActorRef || !Globals::WorldInventory) {
-        if (m_PendingSpawns.size() < 48 &&
-            std::none_of(m_PendingSpawns.begin(), m_PendingSpawns.end(), [&](const auto& p_Pending) { return p_Pending.second == p_Text; }))
-            m_PendingSpawns.emplace_back(m_Now + 10.0, p_Text);
-
-        return;
-    }
+    if (!s_ActorRef || !Globals::WorldInventory)
+        return false;
 
     const uint64_t s_NewId = Functions::ZEntityManager_GenerateDynamicObjectID->Call(Globals::EntityManager, s_ActorRef,
         EDynamicEntityType::eDET_CharacterInventoryItem, 0);
@@ -4079,17 +4143,19 @@ void SdkWorld::ApplyPeerItemSpawn(const std::string& p_Text) {
         if (m_Trace)
             m_Trace("item: the partner's " + s_Repo + " can't be made here");
 
-        return;
+        return true;
     }
 
-    auto& s_Copy = m_Copies[s_Id];
+    auto& s_Copy = m_Copies[p_Change.id];
     s_Copy.ticket = s_Ticket;
-    s_Copy.xf = s_Xf;
+    s_Copy.xf = p_Change.xf;
     s_Copy.repo = s_Repo;
     s_Copy.askedAt = m_Now;
 
     if (m_Trace)
         m_Trace("item: the partner let go of their " + s_Repo + ", a copy asked for here");
+
+    return true;
 }
 
 void SdkWorld::OnCopyCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item) {
@@ -4122,22 +4188,8 @@ void SdkWorld::OnCopyCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item) {
         m_Trace("item: copy of the partner's " + s_Copy.repo + " in place");
 }
 
-// Copies waiting for the stand-in, tried again; copies that never came, given up.
+// Copies requested from the game can time out independently of the connection.
 void SdkWorld::UpdateCopies() {
-    if (!m_PendingSpawns.empty()) {
-        const auto s_Pending = std::exchange(m_PendingSpawns, {});
-
-        for (const auto& [s_Until, s_Text] : s_Pending)
-            if (m_Now < s_Until)
-                ApplyPeerItemSpawn(s_Text);
-
-        // Put back ones keep their first deadline.
-        for (auto& s_Requeued : m_PendingSpawns)
-            for (const auto& [s_Until, s_Text] : s_Pending)
-                if (s_Text == s_Requeued.second)
-                    s_Requeued.first = s_Until;
-    }
-
     for (auto s_It = m_Copies.begin(); s_It != m_Copies.end();) {
         if (!s_It->second.item && m_Now - s_It->second.askedAt > 10.0) {
             if (m_Trace)
@@ -4669,8 +4721,11 @@ void SdkWorld::HideBodyForPartner(uint64_t p_Id, ZActor* p_Actor) {
     if (m_Trace)
         m_Trace(std::string("body: ") + p_Actor->m_sActorName.c_str() + " put away by the partner, hidden here");
 
-    if (p_Actor->m_bEnabled)
+    if (p_Actor->m_bEnabled) {
+        m_ApplyingPeerBodyHide = true;
         p_Actor->RequestDisable();
+        m_ApplyingPeerBodyHide = false;
+    }
 }
 
 std::string SdkWorld::DescribeMovedBodies() const {
@@ -4935,11 +4990,60 @@ void SdkWorld::UpdateBodyDragTest() {
     HoldBody(m_BodyDragTestId, s_Actor, s_Xf);
 }
 
+void SdkWorld::NoteBodyHidden(const std::string& p_Json) {
+    if (!m_InScene || m_ApplyingPeerBodyHide)
+        return;
+
+    std::string s_Repo, s_Name;
+    uint64_t s_Id = 0;
+
+    if (coop::GameEvents::String(p_Json, "RepositoryId", s_Repo)) {
+        RefreshNpcRepoIds();
+
+        if (const auto s_It = m_NpcByRepo.find(coop::GameEvents::NormalizeRepositoryId(s_Repo)); s_It != m_NpcByRepo.end())
+            s_Id = s_It->second;
+    }
+
+    if (!s_Id && coop::GameEvents::String(p_Json, "ActorName", s_Name)) {
+        for (const auto& [s_Key, s_Actor] : m_NpcsById) {
+            if (!s_Actor || !ActorDown(s_Actor) || s_Name != s_Actor->m_sActorName.c_str())
+                continue;
+
+            if (s_Id)
+                return; // the event cannot identify either of two bodies with this name
+
+            s_Id = s_Key;
+        }
+    }
+
+    if (!s_Id)
+        return;
+
+    if (const auto s_Known = m_WorldBodies.find(s_Id); s_Known != m_WorldBodies.end() && s_Known->second.phase == coop::BodyPhase::Hidden)
+        return;
+
+    auto& s_Body = m_Bodies[s_Id];
+    coop::BodyChange s_Change = s_Body.handling.Latest();
+    s_Change.id = s_Id;
+
+    if (auto* s_Actor = FindNpc(s_Id)) {
+        s_Body.actor = s_Actor;
+        ActorTransform(s_Actor, s_Change.xf);
+        s_Change.dead = Dead(s_Actor);
+    }
+
+    if (!s_Body.peerHidden && s_Body.handling.ConfirmHidden(s_Change))
+        m_BodyDisposals.insert_or_assign(s_Id, s_Body.handling.Latest());
+}
+
 void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held) {
     if (!m_InScene)
         return;
 
-    const bool s_Resend = std::exchange(m_ResendBodyChanges, false);
+    for (const auto& [s_Id, s_Hidden] : m_BodyDisposals)
+        p_Changes.push_back(s_Hidden);
+
+    m_BodyDisposals.clear();
     coop::Transform s_Local;
     const bool s_HaveLocal = GetLocalAvatar(s_Local);
 
@@ -4952,6 +5056,8 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
                 ForgetMovedBody(s_Id);
                 ClearBodyUnseen(s_Id);
                 m_DownForPartner.erase(s_Id);
+                m_WorldBodies.erase(s_Id);
+                m_WorldBodyOutfits.erase(s_Id);
             }
 
             continue;
@@ -5034,9 +5140,9 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
             s_Phase = coop::BodyPhase::Hidden;
 
         if (s_HaveTransform || s_Last.Held() || s_Phase == coop::BodyPhase::Hidden) {
-            const bool s_Changed = s_Body.handling.Observe({ s_Id, s_Phase, s_Xf }, m_Now);
+            const bool s_Changed = s_Body.handling.Observe({ s_Id, s_Phase, s_Xf, Dead(s_Actor) }, m_Now);
 
-            if (s_Changed || (s_Resend && s_Last.id))
+            if (s_Changed)
                 p_Changes.push_back(s_Last);
 
             if (s_Last.Held())
@@ -5045,6 +5151,13 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
 
         if (!s_HaveTransform)
             continue;
+
+        if (!s_Last.id && !s_Hidden) {
+            auto [s_State, s_New] = m_WorldBodies.try_emplace(s_Id, coop::BodyChange { s_Id, coop::BodyPhase::NaturalRest, s_Xf, Dead(s_Actor) });
+
+            if (!s_New && s_State->second.phase == coop::BodyPhase::NaturalRest)
+                s_State->second = { s_Id, coop::BodyPhase::NaturalRest, s_Xf, Dead(s_Actor) };
+        }
 
         if (s_Body.downAt < 0.0) {
             s_Body.downAt = m_Now;
@@ -5058,11 +5171,11 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
         }
 
         // After the fall, align the partner's copy if the two ragdolls came to rest far apart.
-        if ((s_Resend || !s_Body.restTold) && !s_Last.id && !s_Hidden &&
+        if (!s_Body.restTold && !s_Last.id && !s_Hidden &&
             !m_DownForPartner.contains(s_Id) && !m_MovedBodies.contains(s_Id) &&
             m_Now - s_Body.downAt >= 4.0 && m_Now - s_Body.stillSince > 1.0) {
             s_Body.restTold = true;
-            p_Changes.push_back({ s_Id, coop::BodyPhase::NaturalRest, s_Xf });
+            p_Changes.push_back({ s_Id, coop::BodyPhase::NaturalRest, s_Xf, Dead(s_Actor) });
         }
     }
 
@@ -5076,9 +5189,15 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
             continue;
 
         const bool s_Disabled = m_DisabledBodies.contains(s_Id) || (s_Actor && !s_Actor->m_bEnabled);
-        if (s_Body.handling.ObserveMissing(s_Disabled, m_Now) || s_Resend)
+        if (s_Body.handling.ObserveMissing(s_Disabled, m_Now))
             p_Changes.push_back(s_Last);
     }
+
+    for (const auto& s_Change : p_Changes)
+        m_WorldBodies.insert_or_assign(s_Change.id, s_Change);
+
+    for (const auto& s_Held : p_Held)
+        m_WorldBodies.insert_or_assign(s_Held.id, s_Held);
 
     if (m_Trace) {
         for (const auto& s_Change : p_Changes) {
@@ -5114,8 +5233,7 @@ void SdkWorld::RetryPeerBodies() {
 }
 
 void SdkWorld::ResetBodySync() {
-    m_PendingBodies.clear();
-    m_ResendBodyChanges = true;
+    std::erase_if(m_PendingBodies, [](const auto& p_Entry) { return p_Entry.second.change.Held(); });
 
     for (const auto& [s_Id, s_Body] : m_MovedBodies)
         if (s_Body.stage == MovedBody::Held)
@@ -5130,30 +5248,44 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change) {
         auto& s_Body = m_Bodies[p_Change.id];
         s_Body.peerHidden = true;
         s_Body.handling = {};
+        m_WorldBodies.insert_or_assign(p_Change.id, p_Change);
         return true;
     }
 
-    if (!s_Actor || !ActorDown(s_Actor) || s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped)
+    if (!s_Actor || s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped)
         return false;
 
     auto& s_Body = m_Bodies[p_Change.id];
+    const bool s_Hiding = p_Change.phase == coop::BodyPhase::Hidden;
 
-    if (s_Body.peerHidden || s_Actor->m_bBodyHidden)
+    if (s_Body.peerHidden || (!s_Hiding && s_Actor->m_bBodyHidden))
         return true;
 
-    if (p_Change.phase == coop::BodyPhase::NaturalRest && (!m_DownForPartner.contains(p_Change.id) ||
-        s_Body.handling.Latest().id || s_Body.restTold || m_MovedBodies.contains(p_Change.id)))
+    if (p_Change.phase == coop::BodyPhase::NaturalRest && (s_Body.handling.Latest().id || m_MovedBodies.contains(p_Change.id)))
         return true;
+
+    if (!ActorDown(s_Actor)) {
+        if (!s_Actor->m_bEnabled || s_Actor == m_LocalVictim || (!p_Change.dead && !m_Partner))
+            return false;
+
+        PutDown(s_Actor, p_Change.id, p_Change.dead ? 0 : coop::NpcFlag_Alive);
+
+        if (!ActorDown(s_Actor))
+            return false;
+    }
+    else if (p_Change.dead && !Dead(s_Actor))
+        KillNpc(p_Change.id);
 
     if (s_Actor == m_RemoteVictim)
         ReleaseRemoteVictim();
 
     m_NpcPins.erase(p_Change.id);
 
-    if (p_Change.phase == coop::BodyPhase::Hidden) {
+    if (s_Hiding) {
         s_Body.actor = s_Actor;
         s_Body.handling = {};
         HideBodyForPartner(p_Change.id, s_Actor);
+        m_WorldBodies.insert_or_assign(p_Change.id, p_Change);
         return true;
     }
 
@@ -5168,6 +5300,7 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change) {
     s_Body.actor = s_Actor;
     s_Body.handling = {};
     s_Body.restTold = true;
+    m_WorldBodies.insert_or_assign(p_Change.id, p_Change);
 
     if (p_Change.Held()) {
         HoldBody(p_Change.id, s_Actor, p_Change.xf);
@@ -5266,6 +5399,8 @@ bool SdkWorld::ApplyPeerBodyOutfitNow(const std::string& p_Text) {
 
     if (!s_Actor || !ActorDown(s_Actor))
         return false;
+
+    m_WorldBodyOutfits.insert_or_assign(s_Id, p_Text);
 
     // In that outfit already, as the partner has it: nothing to do.
     if (s_Actor->m_rOutfit.m_pInterfaceRef == s_Kit->m_pInterfaceRef && s_Actor->m_nOutfitCharset == s_Charset &&
@@ -5923,10 +6058,13 @@ void SdkWorld::FindDoors() {
         { (*Globals::TypeRegistry)->GetTypeID(ZString("ZObjectiveEntity")), WorldScript::Source::Objective, "objective" },
         { (*Globals::TypeRegistry)->GetTypeID(ZString("ZContractBreadcrumb")), WorldScript::Source::Breadcrumb, "mission story step" },
         { (*Globals::TypeRegistry)->GetTypeID(ZString("ZPeekingEntity")), WorldScript::Source::LocalPeeking, "local peeking" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5DisguiseSafeZoneEntity")), WorldScript::Source::LocalPeeking, "local focused interaction" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5ForceIntoSafeZone")), WorldScript::Source::LocalPeeking, "local safe zone" },
+        { (*Globals::TypeRegistry)->GetTypeID(ZString("ZActiveCameraController")), WorldScript::Source::LocalPeeking, "local camera" },
     };
 
     // The level's items, and the spawners that made them: their places in the scene key the items.
-    std::unordered_map<const void*, std::vector<std::pair<const void*, uint64_t>>> s_BySpawner; // spawner -> (item, own id)
+    std::unordered_map<const void*, std::vector<std::pair<ZEntityRef, uint64_t>>> s_BySpawner; // spawner -> (item, own id)
     std::unordered_set<const void*> s_ItemObjects;
     const ItemList s_Items = WorldItems();
 
@@ -5937,7 +6075,7 @@ void SdkWorld::FindDoors() {
         s_ItemObjects.insert(s_Entry->m_entityRef.m_pObj);
 
         if (const auto* s_Item = s_Entry->m_entityRef.QueryInterface<ZHM5Item>(); s_Item && s_Item->m_rSpawner.m_pObj)
-            s_BySpawner[s_Item->m_rSpawner.m_pObj].emplace_back(s_Entry->m_entityRef.m_pObj, s_Entry->m_entityRef->GetType()->m_nEntityID);
+            s_BySpawner[s_Item->m_rSpawner.m_pObj].emplace_back(s_Entry->m_entityRef, s_Entry->m_entityRef->GetType()->m_nEntityID);
     }
 
     // The level's interactions (and their steps), for the script sync (WorldScript.h): keyed by
@@ -5955,6 +6093,7 @@ void SdkWorld::FindDoors() {
     std::unordered_map<const void*, WorldScript::Watched> s_Actions;
     m_ScriptRefs.clear();
     m_ItemSpawnerKeys.clear();
+    m_ItemSpawners.clear();
     m_MissionFlags.clear();
 
     if (Globals::HM5ActionManager) {
@@ -6028,10 +6167,16 @@ void SdkWorld::FindDoors() {
         strncpy_s(s_Watched.name, p_Name, _TRUNCATE);
         s_WatchEntity(s_Watched, p_Key, p_Ref);
 
-        if (p_Source == WorldScript::Source::Pickup)
+        if (p_Source == WorldScript::Source::Pickup) {
             m_ItemSpawnerKeys.try_emplace(p_Ref.m_pObj, s_Watched.key);
+            const uint64_t s_ItemKey = PlacedItemKey(s_Watched.key);
+            m_ItemSpawners.try_emplace(s_ItemKey, p_Ref);
+            m_SceneItemKeys.insert(s_ItemKey);
+        }
         else if (p_Source == WorldScript::Source::ProgressFlag)
             m_MissionFlags.push_back({ p_Ref, p_Ref, Hash::Crc32("OnTrue") });
+
+        return s_Watched.key;
     };
 
     LARGE_INTEGER s_Start, s_End, s_Freq;
@@ -6053,7 +6198,11 @@ void SdkWorld::FindDoors() {
                 if (!s_Kind.type || !p_Ref.QueryInterface(s_Kind.type))
                     continue;
 
-                s_WatchSignal(p_Key, p_Ref, s_Kind.source, s_Kind.name);
+                const uint64_t s_Key = s_WatchSignal(p_Key, p_Ref, s_Kind.source, s_Kind.name);
+
+                if (p_Placement.parentBlueprint == MissionGraph::c_IngramPhotoSetpiece && p_Placement.member == MissionGraph::c_IngramPhotoSpawner)
+                    m_IngramPhotoSpawnerKey = s_Key;
+
                 break;
             }
         }
@@ -6062,7 +6211,14 @@ void SdkWorld::FindDoors() {
             if (s_Signal.blueprint != p_Placement.parentBlueprint || s_Signal.member != p_Placement.member)
                 continue;
 
-            s_WatchSignal(p_Key, p_Ref, s_Signal.source, s_Signal.name);
+            const uint64_t s_Key = s_WatchSignal(p_Key, p_Ref, s_Signal.source, s_Signal.name);
+
+            if (s_Signal.blueprint == MissionGraph::c_IngramPhotoSetpiece) {
+                if (s_Signal.member == MissionGraph::c_IngramPhotoReady)
+                    m_IngramPhotoOfferKey = s_Key;
+                else if (s_Signal.member == MissionGraph::c_IngramPhotoTaken)
+                    m_IngramPhotoTakenKey = s_Key;
+            }
 
             // Some connections arrive through the blueprint's dispatch rather than the pin hook.
             if (s_Signal.completionFlag) {
@@ -6073,8 +6229,8 @@ void SdkWorld::FindDoors() {
             }
         }
 
-        if (p_Placement.parentBlueprint == MissionGraph::c_DartmoorScenario) {
-            for (const auto& s_State : MissionGraph::c_DartmoorStates) {
+        const auto s_WatchStates = [&](const auto& p_States) {
+            for (const auto& s_State : p_States) {
                 if (s_State.member != p_Placement.member)
                     continue;
 
@@ -6082,7 +6238,31 @@ void SdkWorld::FindDoors() {
                     s_WatchSignal(p_Key, s_Ref, WorldScript::Source::StoryState, s_State.name, s_State.track, s_State.stage);
                 break;
             }
+        };
+
+        if (p_Placement.parentBlueprint == MissionGraph::c_DartmoorScenario)
+            s_WatchStates(MissionGraph::c_DartmoorStates);
+        else if (p_Placement.parentBlueprint == MissionGraph::c_DubaiScenario) {
+            s_WatchStates(MissionGraph::c_DubaiStates);
+
+            if (std::ranges::find(MissionGraph::c_IngramLines, p_Placement.member) != MissionGraph::c_IngramLines.end()) {
+                if (const auto s_Speaker = TemplateMember(p_Ref, p_Placement.blueprint, MissionGraph::c_ActorOneLiner, MissionGraph::c_OneLinerSpeaker))
+                    s_WatchSignal(p_Key, s_Speaker, WorldScript::Source::Conversation, "Ingram's briefing");
+            }
         }
+
+        const uint64_t s_Blueprint = p_Placement.blueprint ? p_Placement.blueprint->m_ridResource.GetID() : 0;
+
+        if (s_Blueprint == MissionGraph::c_Opportunity) {
+            const auto s_Tracked = TemplateMember(p_Ref, p_Placement.blueprint, s_Blueprint, MissionGraph::c_OpportunityTracked);
+            const auto s_Hint = TemplateMember(p_Ref, p_Placement.blueprint, s_Blueprint, MissionGraph::c_OpportunityHintTracked);
+
+            if (s_Tracked)
+                m_MissionStories.push_back({ p_Key, p_Ref, s_Tracked, s_Hint });
+        }
+
+        if (s_Blueprint == MissionGraph::c_FocusedInteraction)
+            s_WatchSignal(p_Key, p_Ref, WorldScript::Source::LocalPeeking, "local focused interaction");
 
         if (!p_Placement.localPlayerOnly) {
             if (const auto s_Speaker = ConversationSpeaker(p_Ref, p_Placement.blueprint))
@@ -6090,12 +6270,15 @@ void SdkWorld::FindDoors() {
         }
 
         if (const auto s_It = s_BySpawner.find(p_Ref.m_pObj); s_It != s_BySpawner.end()) {
-            for (const auto& [s_Object, s_OwnId] : s_It->second) {
-                if (!m_ItemKeys.contains(s_Object)) {
-                    const uint64_t s_Key = Mix(p_Key, s_OwnId) | 1; // never 0
-                    m_ItemKeys[s_Object] = s_Key;
-                    m_SceneItemKeys.insert(s_Key);
-                }
+            for (const auto& [s_ItemRef, s_OwnId] : s_It->second) {
+                const auto* s_Item = s_ItemRef.QueryInterface<ZHM5Item>();
+                const auto* s_Primary = SpawnerRepository(p_Ref);
+                const auto s_Spawner = m_ItemSpawnerKeys.find(p_Ref.m_pObj);
+                const bool s_Main = s_Primary && s_Spawner != m_ItemSpawnerKeys.end() && s_Item && s_Item->m_pItemConfigDescriptor &&
+                    *s_Primary == s_Item->m_pItemConfigDescriptor->m_ItemID;
+                const uint64_t s_Key = s_Main ? PlacedItemKey(s_Spawner->second) : Mix(p_Key, s_OwnId) | 1;
+                m_ItemKeys.insert_or_assign(s_ItemRef.m_pObj, s_Key);
+                m_SceneItemKeys.insert(s_Key);
             }
         }
         else if (s_ItemObjects.contains(p_Ref.m_pObj) && !m_ItemKeys.contains(p_Ref.m_pObj)) {
@@ -6486,8 +6669,6 @@ void SdkWorld::OnPeerMissionEvent(const std::string& p_Name, const std::string& 
         ApplyPeerBodyOutfit(p_Json);
     else if (p_Name == "Coop_BackItem")
         SetPartnerBackItem(p_Json == "-" ? std::string() : p_Json.substr(0, 64));
-    else if (p_Name == "Coop_ItemSpawn")
-        ApplyPeerItemSpawn(p_Json);
     else if (p_Name == "Coop_Ping") {
         Pulse();
         NotifyAs(ToastKind::Partner, m_PartnerName + " is looking for you: follow the arrow.");
@@ -6503,16 +6684,40 @@ void SdkWorld::OnPeerMissionEvent(const std::string& p_Name, const std::string& 
 }
 
 void SdkWorld::OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) {
+    if (p_Name == "Coop_Story") {
+        uint64_t s_Key = 0;
+        std::istringstream s_In(p_Data);
+
+        if (s_In >> s_Key) {
+            m_PeerStory = s_Key;
+            m_PeerStoryUntil = m_Now + 10.0;
+        }
+
+        return;
+    }
+
     if (p_Name != "Coop_QuestItem" && p_Name != "Coop_Pin") {
         OnPeerMissionEvent(p_Name, p_Data);
         return;
     }
 
-    if (!m_InScene || m_PendingMissionActions.size() >= 256)
+    QueuePeerMissionAction(p_Name, p_Data, false);
+}
+
+void SdkWorld::OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) {
+    if (p_Name == "Coop_QuestItem" || p_Name == "Coop_Pin")
+        QueuePeerMissionAction(p_Name, p_Data, true);
+    else if (p_Name == "Coop_Story" || p_Name == "Coop_BodyOutfit")
+        OnPeerWorldEvent(p_Name, p_Data);
+}
+
+void SdkWorld::QueuePeerMissionAction(const std::string& p_Name, const std::string& p_Data, bool p_Restoring) {
+    if (!m_InScene || m_PendingMissionActions.size() >= 2048)
         return;
 
     PendingMissionAction s_Action;
-    s_Action.until = m_Now + 10.0;
+    s_Action.until = m_Now + (p_Restoring ? 30.0 : 10.0);
+    s_Action.restoring = p_Restoring;
 
     if (p_Name == "Coop_QuestItem") {
         coop::GameEvents::QuestPickupEvent s_Pickup;
@@ -6540,6 +6745,46 @@ void SdkWorld::OnPeerWorldEvent(const std::string& p_Name, const std::string& p_
     m_PendingMissionActions.push_back(std::move(s_Action));
 }
 
+void SdkWorld::BeginWorldSync(bool p_Host) {
+    m_WorldHost = p_Host;
+    m_OutgoingEvents.clear();
+    m_BackItemSentAt = -100.0;
+}
+
+void SdkWorld::CollectWorldSnapshot(coop::WorldSnapshot& p_Out) const {
+    for (const auto& [s_Id, s_State] : m_WorldBodies) {
+        auto s_Body = s_State;
+
+        if (s_Body.Held())
+            s_Body.phase = coop::BodyPhase::Released;
+
+        p_Out.bodies.push_back(s_Body);
+    }
+
+    for (const auto& [s_Id, s_Item] : m_WorldItems)
+        p_Out.items.push_back(s_Item);
+
+    for (const auto& [s_Id, s_Outfit] : m_WorldBodyOutfits)
+        p_Out.events.push_back({ "Coop_BodyOutfit", s_Outfit });
+
+    auto s_QuestItems = m_PeerQuestItems;
+
+    for (const auto& [s_Id, s_Spawner] : m_LocalQuestItems) {
+        const auto [s_Entry, s_New] = s_QuestItems.try_emplace(s_Id, s_Spawner);
+
+        if (s_Spawner)
+            s_Entry->second = s_Spawner;
+    }
+
+    for (const auto& [s_Id, s_Spawner] : s_QuestItems)
+        p_Out.events.push_back({ "Coop_QuestItem", coop::GameEvents::EncodeQuestPickup({ s_Id, s_Spawner }) });
+
+    for (const auto& s_Pin : m_ScriptState)
+        p_Out.events.push_back({ "Coop_Pin", WorldScript::Encode(s_Pin) });
+
+    p_Out.events.push_back({ "Coop_Story", std::to_string(m_SelectedStory) });
+}
+
 std::vector<std::pair<std::string, std::string>> SdkWorld::TakeOutgoingEvents() {
     std::vector<std::pair<std::string, std::string>> s_Events;
 
@@ -6559,6 +6804,14 @@ std::vector<std::pair<std::string, std::string>> SdkWorld::TakeOutgoingEvents() 
 }
 
 void SdkWorld::Tell(const char* p_Name, std::string p_Text) {
+    if (std::strcmp(p_Name, "Coop_BodyOutfit") == 0) {
+        std::istringstream s_In(p_Text);
+        uint64_t s_Id = 0;
+
+        if (s_In >> s_Id)
+            m_WorldBodyOutfits.insert_or_assign(s_Id, p_Text);
+    }
+
     if (m_OutgoingEvents.size() >= 256)
         m_OutgoingEvents.erase(m_OutgoingEvents.begin());
 
@@ -7291,9 +7544,95 @@ std::vector<uint64_t> SdkWorld::TakeNoiseClaims() {
     return s_Out;
 }
 
-void SdkWorld::UpdateMissionSync() {
+void SdkWorld::UpdateMissionSync(bool p_Synced) {
+    if (!m_InScene)
+        return;
+
     UpdateScriptSync();
     UpdatePeerMissionActions();
+    UpdateStorySelection();
+
+    if (!p_Synced) {
+        if (m_Now >= m_NextOfflineNpcScan) {
+            std::vector<coop::NpcState> s_Npcs;
+            ListNpcs(s_Npcs);
+            m_NextOfflineNpcScan = m_Now + 0.1;
+        }
+
+        std::vector<coop::ItemChange> s_Items;
+        std::vector<coop::BodyChange> s_Bodies, s_Held;
+        CollectItemChanges(s_Items);
+        CollectBodyChanges(s_Bodies, s_Held);
+    }
+}
+
+void SdkWorld::UpdateStorySelection() {
+    if (m_MissionStories.empty())
+        return;
+
+    const auto s_IsTracked = [](const MissionStory& p_Story) {
+        const auto* s_Tracked = PropertyAddress(p_Story.tracked, "m_bValue");
+        const auto* s_Hint = p_Story.hintTracked ? PropertyAddress(p_Story.hintTracked, "m_bValue") : nullptr;
+        return (s_Tracked && *s_Tracked) || (s_Hint && *s_Hint);
+    };
+
+    uint64_t s_Actual = 0;
+
+    for (const auto& s_Story : m_MissionStories) {
+        if (s_IsTracked(s_Story) && (!s_Actual || s_Actual == m_SelectedStory))
+            s_Actual = s_Story.key;
+    }
+
+    if (m_PeerStory) {
+        const uint64_t s_Wanted = *m_PeerStory;
+
+        if (s_Actual == s_Wanted) {
+            m_SelectedStory = s_Wanted;
+            m_PeerStory.reset();
+
+            if (m_WorldHost)
+                Tell("Coop_Story", std::to_string(s_Wanted));
+
+            return;
+        }
+
+        if (m_Now >= m_PeerStoryUntil) {
+            m_PeerStory.reset();
+            return;
+        }
+
+        if (m_Now < m_NextStoryApply)
+            return;
+
+        m_NextStoryApply = m_Now + 0.25;
+        const auto s_Target = std::find_if(m_MissionStories.begin(), m_MissionStories.end(), [&](const auto& p_Story) { return p_Story.key == s_Wanted; });
+
+        if (s_Wanted && s_Target == m_MissionStories.end()) {
+            m_PeerStory.reset();
+            return;
+        }
+
+        const WorldScript::ReplayScope s_Replay;
+        ZObjectRef s_Tracked;
+        s_Tracked.Replace(false);
+
+        for (const auto& s_Story : m_MissionStories)
+            if (s_Story.key != s_Wanted && s_IsTracked(s_Story))
+                SignalMissionPin(s_Story.root, Hash::Crc32("SetTracked"), s_Tracked, true);
+
+        if (s_Target != m_MissionStories.end() && !s_IsTracked(*s_Target)) {
+            SignalMissionPin(s_Target->root, Hash::Crc32("Unlock"), {}, true);
+            s_Tracked.Replace(true);
+            SignalMissionPin(s_Target->root, Hash::Crc32("SetTracked"), s_Tracked, true);
+        }
+
+        return;
+    }
+
+    if (s_Actual != m_SelectedStory) {
+        m_SelectedStory = s_Actual;
+        Tell("Coop_Story", std::to_string(s_Actual));
+    }
 }
 
 void SdkWorld::UpdateScriptSync() {
@@ -7333,6 +7672,9 @@ void SdkWorld::UpdateScriptSync() {
                 RecordQuestPickup(coop::GameEvents::NormalizeRepositoryId(s_Repo->ToString().c_str()), s_Fired.key);
                 continue;
             }
+
+            if (s_Repo)
+                m_SpawnerPickups.insert(PlacedItemKey(s_Fired.key));
         }
 
         // A pickup can identify a quest spawner even when its native item reference cannot
@@ -7340,10 +7682,33 @@ void SdkWorld::UpdateScriptSync() {
         if (s_Fired.kind == WorldScript::Value_Other)
             continue;
 
+        if (s_Fired.key == m_IngramPhotoTakenKey)
+            RecordQuestPickup(MissionGraph::c_IngramPhoto, m_IngramPhotoSpawnerKey);
+
+        RememberScriptPin(s_Fired);
         Tell("Coop_Pin", WorldScript::Encode(s_Fired));
         BlackBox::Note("script", "sent %s of %016llx to partner", WorldScript::PinName(s_Fired.pin).c_str(),
             static_cast<unsigned long long>(s_Fired.key));
     }
+}
+
+void SdkWorld::RememberScriptPin(const WorldScript::Fired& p_Pin) {
+    if (!WorldScript::Restorable(p_Pin))
+        return;
+
+    const auto s_Previous = std::find_if(m_ScriptState.begin(), m_ScriptState.end(), [&](const auto& p_Entry) {
+        return p_Entry.key == p_Pin.key && p_Entry.pin == p_Pin.pin;
+    });
+
+    if (s_Previous != m_ScriptState.end()) {
+        if (s_Previous->kind == p_Pin.kind && s_Previous->bits == p_Pin.bits)
+            return;
+
+        m_ScriptState.erase(s_Previous);
+    }
+
+    if (m_ScriptState.size() < 1536)
+        m_ScriptState.push_back(p_Pin);
 }
 
 namespace {
@@ -7362,12 +7727,15 @@ bool SignalMissionPin(const ZEntityRef& p_Ref, uint32_t p_Pin, const ZObjectRef&
 }
 }
 
-bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin) {
+bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring) {
     if (!WorldScript::Shared())
         return true;
 
     if (!m_DoorsFound)
         return false;
+
+    if (p_Restoring && !WorldScript::Restorable(p_Pin))
+        return true;
 
     ZObjectRef s_Data;
 
@@ -7377,12 +7745,10 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin) {
         case WorldScript::Value_Float: s_Data.Replace(std::bit_cast<float32>(p_Pin.bits)); break;
         case WorldScript::Value_UInt32: s_Data.Replace(p_Pin.bits); break;
         case WorldScript::Value_Hero: {
-            const auto s_Local = SDK()->GetLocalPlayer();
-
-            if (!s_Local)
+            if (!m_Partner)
                 return false;
 
-            s_Data.Replace(s_Local.m_entityRef);
+            s_Data.Replace(m_Partner);
             break;
         }
         case WorldScript::Value_NullEntity: s_Data.Replace(ZEntityRef()); break;
@@ -7392,8 +7758,10 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin) {
     uint32_t s_TargetPin = 0;
     const auto s_Replay = WorldScript::PrepareReplay(p_Pin, s_Name, s_TargetPin);
 
-    if (s_Replay == WorldScript::Replay::Skip)
+    if (s_Replay == WorldScript::Replay::Skip) {
+        RememberScriptPin(p_Pin);
         return true;
+    }
 
     if (s_Replay == WorldScript::Replay::Missing) {
         BlackBox::Note("script", "partner's %s has no local entity %016llx", WorldScript::PinName(p_Pin.pin).c_str(),
@@ -7404,7 +7772,20 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin) {
     const ZEntityRef s_Ref = m_ScriptRefs.at(p_Pin.key);
     const BlackBox::Guarded s_Guarded("replaying a partner's mission interaction");
     const WorldScript::ReplayScope s_Scope;
-    const bool s_Applied = SignalMissionPin(s_Ref, s_TargetPin, s_Data, s_Replay == WorldScript::Replay::Input);
+    bool s_Applied;
+
+    if (p_Pin.key == m_IngramPhotoOfferKey) {
+        const auto s_Spawner = m_ScriptRefs.find(m_IngramPhotoSpawnerKey);
+        s_Applied = s_Spawner != m_ScriptRefs.end() && !m_LocalQuestItems.contains(MissionGraph::c_IngramPhoto) &&
+            !m_PeerQuestItems.contains(MissionGraph::c_IngramPhoto) &&
+            SignalMissionPin(s_Spawner->second, Hash::Crc32("SpawnItem"), {}, true);
+    }
+    else {
+        s_Applied = SignalMissionPin(s_Ref, s_TargetPin, s_Data, s_Replay == WorldScript::Replay::Input);
+    }
+
+    if (s_Applied)
+        RememberScriptPin(p_Pin);
     BlackBox::Note("script", "%s partner's %s of '%s'", s_Applied ? "replayed" : "could not replay",
         WorldScript::PinName(p_Pin.pin).c_str(), s_Name.c_str());
     return true;
@@ -7430,7 +7811,7 @@ void SdkWorld::UpdatePeerMissionActions() {
             continue;
         }
 
-        const bool s_Done = s_Action.questItem.empty() ? ApplyPeerScriptPin(s_Action.pin) : ApplyPeerQuestItem(s_Action);
+        const bool s_Done = s_Action.questItem.empty() ? ApplyPeerScriptPin(s_Action.pin, s_Action.restoring) : ApplyPeerQuestItem(s_Action);
 
         if (!s_Done && m_InScene) {
             m_PendingMissionActions.push_front(std::move(s_Action));

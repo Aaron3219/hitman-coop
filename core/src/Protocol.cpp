@@ -38,6 +38,7 @@ const char* MsgTypeName(MsgType p_Type) {
         case MsgType::NpcCheck: return "NpcCheck";
         case MsgType::NpcClaim: return "NpcClaim";
         case MsgType::Body: return "Body";
+        case MsgType::WorldStateEvent: return "WorldStateEvent";
         case MsgType::Pose: return "Pose";
         case MsgType::VictimPose: return "VictimPose";
         default: return "Unknown";
@@ -490,13 +491,14 @@ bool MsgPose::Read(ByteReader& r) {
 }
 
 void MsgOutfit::Write(ByteWriter& w) const {
+    w.U32(epoch);
     w.Str(outfit.repositoryId);
     w.I32(outfit.charset);
     w.I32(outfit.variation);
 }
 
 bool MsgOutfit::Read(ByteReader& r) {
-    if (!r.Str(outfit.repositoryId, 64) || !r.I32(outfit.charset) || !r.I32(outfit.variation))
+    if (!r.U32(epoch) || !r.Str(outfit.repositoryId, 64) || !r.I32(outfit.charset) || !r.I32(outfit.variation))
         return false;
 
     if (outfit.charset < 0 || outfit.charset > 255 || outfit.variation < 0 || outfit.variation > 255)
@@ -628,10 +630,11 @@ void MsgItem::Write(ByteWriter& w) const {
     w.U64(change.id);
     w.U8(change.flags);
     WriteTransform(w, change.xf);
+    w.Str(change.repositoryId);
 }
 
 bool MsgItem::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U64(change.id) && r.U8(change.flags) && ReadTransform(r, change.xf);
+    return r.U32(epoch) && r.U64(change.id) && change.id && r.U8(change.flags) && ReadTransform(r, change.xf) && r.Str(change.repositoryId, 64);
 }
 
 void MsgBody::Write(ByteWriter& w) const {
@@ -640,13 +643,14 @@ void MsgBody::Write(ByteWriter& w) const {
     w.U64(change.id);
     w.U8(static_cast<uint8_t>(change.phase));
     WriteTransform(w, change.xf);
+    w.Bool(change.dead);
 }
 
 bool MsgBody::Read(ByteReader& r) {
     uint8_t s_Phase;
 
     if (!r.U32(epoch) || !r.U32(sequence) || !r.U64(change.id) || !change.id ||
-        !r.U8(s_Phase) || s_Phase >= static_cast<uint8_t>(BodyPhase::Count) || !ReadTransform(r, change.xf))
+        !r.U8(s_Phase) || s_Phase >= static_cast<uint8_t>(BodyPhase::Count) || !ReadTransform(r, change.xf) || !r.Bool(change.dead))
         return false;
 
     change.phase = static_cast<BodyPhase>(s_Phase);

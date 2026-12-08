@@ -3,6 +3,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -85,6 +86,10 @@ public:
     void KillNpc(uint64_t p_Id) override;
     void OnPeerMissionEvent(const std::string& p_Name, const std::string& p_Json) override;
     void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) override;
+    void OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) override;
+    void BeginWorldSync(bool p_Host) override;
+    void CollectWorldSnapshot(coop::WorldSnapshot& p_Out) const override;
+    void ClearRemoteOutfit() override;
     void CollectItemChanges(std::vector<coop::ItemChange>& p_Out) override;
     void ApplyPeerItem(const coop::ItemChange& p_Change) override;
     void ResetItems() override;
@@ -337,13 +342,15 @@ public:
         bool restTold = false; // where it came to lie, told once (it fell in our game: ours is the one that counts)
     };
     std::unordered_map<uint64_t, Body> m_Bodies;
+    std::unordered_map<uint64_t, coop::BodyChange> m_WorldBodies;
+    std::unordered_map<uint64_t, coop::BodyChange> m_BodyDisposals;
+    bool m_ApplyingPeerBodyHide = false;
     mutable std::unordered_set<uint64_t> m_DisabledBodies;
     struct PendingBody {
         coop::BodyChange change;
         double until;
     };
     std::unordered_map<uint64_t, PendingBody> m_PendingBodies;
-    bool m_ResendBodyChanges = false;
     // Bodies we put down for the partner (their kill or knock-out, shown here): where theirs
     // lies is where ours should.
     std::unordered_set<uint64_t> m_DownForPartner;
@@ -430,8 +437,9 @@ public:
     std::string BodyTest(const std::string& p_Arg);
     // Team events the world wants sent to the partner (name, text), taken each frame while synced.
     std::vector<std::pair<std::string, std::string>> TakeOutgoingEvents();
-    void NoteQuestPickup(const std::string& p_Json);
-    void UpdateMissionSync();
+    void NoteItemPickup(const std::string& p_Json);
+    void NoteBodyHidden(const std::string& p_Json);
+    void UpdateMissionSync(bool p_Synced);
     // A body's outfit changed in the partner's game (47 took its clothes): "id repositoryId charset
     // variation nude". Kept and tried again for a while when that body isn't down here yet.
     void ApplyPeerBodyOutfit(const std::string& p_Text);
@@ -442,7 +450,7 @@ public:
     void SetPartnerBackItem(const std::string& p_RepositoryId) { m_BackSlot.wanted = p_RepositoryId; }
     // An item the partner dropped that our game doesn't have (from their loadout, or one they
     // threw): a copy of it put where theirs lies. "id repositoryId x y z qx qy qz qw".
-    void ApplyPeerItemSpawn(const std::string& p_Text);
+    bool SpawnPeerItem(const coop::ItemChange& p_Change);
     std::string ItemSyncTest() const;
     // The game set an actor's outfit (ZActor_SetOutfit, hooked): a body's, told to the partner.
     void OnActorOutfitSet(ZActor* p_Actor, ZGlobalOutfitKit* p_Kit, int32_t p_Charset, int32_t p_Variation, bool p_Nude);
@@ -480,6 +488,31 @@ public:
     // The script sync (WorldScript.h): the level's interactions by their place in the scene.
     std::unordered_map<uint64_t, ZEntityRef> m_ScriptRefs;
     std::unordered_map<const void*, uint64_t> m_ItemSpawnerKeys;
+    std::unordered_map<uint64_t, ZEntityRef> m_ItemSpawners;
+    std::unordered_set<uint64_t> m_SpawnerPickups;
+    std::unordered_map<uint64_t, coop::ItemChange> m_WorldItems;
+    std::unordered_map<uint64_t, std::string> m_WorldBodyOutfits;
+    std::unordered_map<uint64_t, coop::ItemChange> m_PendingItems;
+    std::unordered_map<uint64_t, const void*> m_HiddenItemObjects;
+    void RememberItemChange(const coop::ItemChange& p_Change);
+    bool TryApplyPeerItem(const coop::ItemChange& p_Change);
+    double m_NextOfflineNpcScan = 0.0;
+    std::vector<WorldScript::Fired> m_ScriptState;
+    void RememberScriptPin(const WorldScript::Fired& p_Pin);
+    struct MissionStory {
+        uint64_t key;
+        ZEntityRef root, tracked, hintTracked;
+    };
+    std::vector<MissionStory> m_MissionStories;
+    uint64_t m_SelectedStory = 0;
+    std::optional<uint64_t> m_PeerStory;
+    double m_PeerStoryUntil = 0.0;
+    double m_NextStoryApply = 0.0;
+    bool m_WorldHost = true;
+    void UpdateStorySelection();
+    uint64_t m_IngramPhotoOfferKey = 0;
+    uint64_t m_IngramPhotoTakenKey = 0;
+    uint64_t m_IngramPhotoSpawnerKey = 0;
     std::unordered_set<uint64_t> m_HiddenQuestSpawners;
     std::vector<WorldScript::Fired> m_ScriptFired;
     struct MissionFlag {
@@ -496,12 +529,13 @@ public:
         std::string questItem;
         uint64_t questSpawner = 0;
         bool requested = false;
+        bool restoring = false;
     };
     std::deque<PendingMissionAction> m_PendingMissionActions;
     TResourcePtr<ZTemplateEntityFactory> m_ItemRepository;
     std::unordered_map<std::string, uint64_t> m_LocalQuestItems;
     std::unordered_map<std::string, uint64_t> m_ToldQuestItems;
-    std::unordered_set<std::string> m_PeerQuestItems;
+    std::unordered_map<std::string, uint64_t> m_PeerQuestItems;
     bool m_QuestInventoryScanned = false;
     bool LoadItemRepository();
     bool IsQuestItem(const ZRepositoryID& p_Id) const;
@@ -511,7 +545,8 @@ public:
     void CompletePeerQuestPickup(const PendingMissionAction& p_Action);
     bool ApplyPeerQuestItem(PendingMissionAction& p_Action);
     void UpdateScriptSync();
-    bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin);
+    bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring = false);
+    void QueuePeerMissionAction(const std::string& p_Name, const std::string& p_Data, bool p_Restoring);
     void UpdatePeerMissionActions();
     double m_NextNpcTable = 0.0;
     void NoteNpcTable();
@@ -700,10 +735,10 @@ private:
     void ForEachItem(F&& p_Do, bool p_All = false) const;
     // Placed items within reach of our 47 at the last scan: one gone from the world since (picked
     // up into a stack, used up) was taken by us.
-    std::unordered_map<uint64_t, coop::Vec3> m_NearItems;
+    std::unordered_map<uint64_t, std::string> m_NearItems;
     // Our own items that the partner's game doesn't have (our loadout's, thrown ones): told with
     // their repository id when we let go of them, so a copy appears there.
-    std::unordered_map<uint64_t, std::string> m_DynamicTold;
+    std::unordered_set<uint64_t> m_DynamicTold;
     // Copies of the partner's such items, by the partner's id for them.
     struct ItemCopy {
         uint32_t ticket = 0; // the game making it (as the stand-in's own items are made)
@@ -714,8 +749,6 @@ private:
         bool hidden = false;
     };
     std::unordered_map<uint64_t, ItemCopy> m_Copies;
-    // Spawns waiting for the stand-in (copies are made through it), with until when.
-    std::vector<std::pair<double, std::string>> m_PendingSpawns;
     void OnCopyCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item);
     std::unordered_map<const void*, uint64_t> m_CopyByItem;
     void UpdateCopies();
@@ -794,6 +827,7 @@ private:
     double m_PartnerTemplateRequestTime = 0.0;
     bool m_HasPartnerOutfit = false;
     double m_PartnerOutfitWaitStart = -1.0;
+    double m_NextPartnerOutfitTry = -1.0;
     // What the stand-in waits for before it can be spawned (logged and told if it takes long), or
     // why it couldn't be; and the outfit it wears.
     Spawn WaitFor(const char* p_What);

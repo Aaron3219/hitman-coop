@@ -152,6 +152,8 @@ public:
 
     void ApplyPeerItem(const coop::ItemChange& p_Change) override { peerItems.push_back(p_Change); }
     void ResetItems() override { ++itemResets; }
+    void CollectWorldSnapshot(coop::WorldSnapshot& p_Out) const override { p_Out = worldSnapshot; }
+    void OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) override { restoredEvents.push_back(p_Name + ":" + p_Data); }
     void CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held) override {
         p_Changes.swap(bodyChanges);
         p_Held = heldBodies;
@@ -273,6 +275,8 @@ public:
     std::vector<coop::BodyChange> bodyChanges;
     std::vector<coop::BodyChange> heldBodies;
     std::vector<coop::BodyChange> peerBodies;
+    coop::WorldSnapshot worldSnapshot;
+    std::vector<std::string> restoredEvents;
     int itemResets = 0;
     std::vector<coop::NpcAlert> alerts;     // ours
     std::set<uint64_t> puppets;             // NPCs the partner runs (AI off here)

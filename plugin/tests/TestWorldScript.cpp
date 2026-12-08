@@ -48,6 +48,26 @@ TEST(Script_PeekingInputStaysLocal) {
     Clear();
 }
 
+TEST(Script_FocusedInteractionsKeepTheLocalHeroAndCamera) {
+    int s_Camera, s_Terminal, s_Progress;
+    CHECK(MissionGraph::LocalPlayerOnly(MissionGraph::c_FocusedInteraction));
+    CHECK(MissionGraph::LocalPlayerOnly(MissionGraph::c_DubaiMapTerminal));
+    CHECK(MissionGraph::LocalPlayerOnly(MissionGraph::c_DubaiServerTerminal));
+    CHECK(MissionGraph::LocalPlayerOnly(MissionGraph::c_IngramPhotoSetpiece));
+    SetWatched({
+        { .object = &s_Camera, .key = 1, .source = Source::LocalPeeking },
+        { .object = &s_Terminal, .key = 2, .source = Source::LocalPeeking },
+        { .object = &s_Progress, .key = 3, .shared = true, .source = Source::ProgressFlag }
+    });
+    const ReplayScope s_Replay;
+    CHECK(BlocksReplay(&s_Terminal, PinId("EnterSafeZone")));
+    CHECK(BlocksReplay(&s_Camera, PinId("OverrideCamera")));
+    CHECK(!BlocksReplay(&s_Progress, PinId("SetTrue")));
+    CHECK(Restorable({ 3, PinId("OnTrue") }));
+    CHECK(!Restorable({ 2, PinId("Activated") }));
+    Clear();
+}
+
 TEST(Script_ConversationStartsWithoutWaitingForNearbyPromptState) {
     int s_Prompt, s_Speaker;
     SetHero(0, 0, 0, &s_Prompt);
@@ -60,6 +80,7 @@ TEST(Script_ConversationStartsWithoutWaitingForNearbyPromptState) {
     std::vector<Fired> s_Sent;
     REQUIRE(Take(s_Sent) && !s_Sent.empty());
     CHECK(s_Sent.front().key == 2);
+    CHECK(!Restorable(s_Sent.front()));
 
     SetWatched({ { .object = &s_Speaker, .key = 2, .shared = true, .source = Source::Conversation } });
     std::string s_Name;

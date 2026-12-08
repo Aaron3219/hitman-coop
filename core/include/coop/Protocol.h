@@ -18,7 +18,8 @@ namespace coop {
 // 19: 0.15.0 (Steam addresses, NPC ownership ranges, deaths told by the game that killed): 0.14.0 can't
 //     join it (it would share NPCs by other rules), and updates itself.
 // 22: body handling has its own ordered state and position stream.
-constexpr uint32_t kProtocolVersion = 22;
+// 23: the host restores mission state when the peer becomes ready.
+constexpr uint32_t kProtocolVersion = 23;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;
@@ -61,6 +62,7 @@ enum class MsgType : uint8_t {
     NpcCheck,
     NpcClaim,
     Body,
+    WorldStateEvent,
     Count,
 };
 
@@ -233,6 +235,7 @@ struct MsgNpcPose {
 
 struct MsgOutfit {
     OutfitDesc outfit;
+    uint32_t epoch = 0;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -272,6 +275,7 @@ struct ItemChange {
     uint64_t id = 0;
     uint8_t flags = 0;
     Transform xf;
+    std::string repositoryId; // an item from a loadout or NPC inventory, recreated on demand
 
     bool Taken() const { return (flags & ItemFlag_Taken) != 0; }
 };
@@ -298,6 +302,7 @@ struct BodyChange {
     uint64_t id = 0;
     BodyPhase phase = BodyPhase::NaturalRest;
     Transform xf;
+    bool dead = false;
 
     bool Held() const { return phase == BodyPhase::Dragging || phase == BodyPhase::Dumping; }
 };

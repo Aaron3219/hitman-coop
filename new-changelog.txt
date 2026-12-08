@@ -1,3 +1,4 @@
+v3:
 - Quest item pickups sync between players, and picked-up props disappear for both.
 - Mission progression and story dialogue sync when one player completes a shared step.
 - Camera scans sync for scannable objects and story objectives.

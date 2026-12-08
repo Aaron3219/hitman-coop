@@ -1808,7 +1808,7 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     m_World.UpdatePauseCap();
     UpdateWaitForPartner(s_Now, m_FrameStatus);
     m_World.UpdateRestart(m_LevelState == static_cast<int>(ZLevelManager::EGameState::EGS_Playing));
-    m_World.UpdateMissionSync();
+    m_World.UpdateMissionSync(m_FrameStatus.synced);
 
     // What the world tells the partner itself (a body's clothes taken, an item dropped). Kept while
     // not synced (the partner loading in): taken then, a stripped body stayed dressed for them.
@@ -2639,8 +2639,7 @@ DEFINE_PLUGIN_DETOUR(
     std::lock_guard s_Lock(m_SessionMutex);
 
     // Read in any session (our mission's stats count from the start, even before the partner is in).
-    if (m_Session && m_Session->Active()) {
-        const bool s_Connected = m_Session->Status().state == coop::SessionState::Connected;
+    if (m_World.IsInScene() || (m_Session && m_Session->Active())) {
         ZString s_Data;
         Functions::ZDynamicObject_ToString->Call(const_cast<ZDynamicObject*>(&p_Event), s_Data);
 
@@ -2648,7 +2647,18 @@ DEFINE_PLUGIN_DETOUR(
         const std::string s_Name = EventName(s_Json);
 
         if (s_Name == "ItemPickedUp")
-            m_World.NoteQuestPickup(s_Json);
+            m_World.NoteItemPickup(s_Json);
+        else if (s_Name == "BodyHidden")
+            m_World.NoteBodyHidden(s_Json);
+
+        if (!m_Session || !m_Session->Active()) {
+            if (s_Name == "Pacify" || s_Name == "Kill")
+                m_World.NotePacified(s_Json, s_Name == "Pacify");
+
+            return HookResult<void>(HookAction::Continue());
+        }
+
+        const bool s_Connected = m_Session->Status().state == coop::SessionState::Connected;
 
         // An NPC we killed only to match the partner's game: theirs scores it, ours must not.
         // Its kill, and witnesses or finds of its body: those were the partner's, in their game.

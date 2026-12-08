@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "WorldScript.h"
 
 // Blueprint resource IDs and the members that implement the stock game's script effects.
@@ -8,6 +10,24 @@ namespace MissionGraph {
 
 inline constexpr uint64_t c_PeepingHelper = 0x00B1A420D1C26192;
 inline constexpr uint64_t c_Peephole = 0x00D99F82CAD76FB0;
+inline constexpr uint64_t c_FocusedInteraction = 0x0037F9D1F087FDA0;
+inline constexpr uint64_t c_DubaiMapTerminal = 0x00F808C19A4C34F6;
+inline constexpr uint64_t c_DubaiServerTerminal = 0x001C6B2362B2064A;
+inline constexpr uint64_t c_IngramPhotoSetpiece = 0x00E2F94A06763E36;
+inline constexpr uint64_t c_DubaiScenario = 0x006DE61CDCE4C98D;
+inline constexpr uint64_t c_ActorOneLiner = 0x0059C4DA2C277B37;
+inline constexpr uint64_t c_OneLinerSpeaker = 0x77F07362B4C322CB;
+inline constexpr uint64_t c_Opportunity = 0x00F0DE6F7BD2126A;
+inline constexpr uint64_t c_OpportunityTracked = 0xEFF872E2C5A6F284;
+inline constexpr uint64_t c_OpportunityHintTracked = 0xDD12BBBB71E6B79F;
+inline constexpr uint64_t c_IngramPhotoReady = 0x3265B3D6B7AB1DE3;
+inline constexpr uint64_t c_IngramPhotoTaken = 0x9E7F710685015252;
+inline constexpr uint64_t c_IngramPhotoSpawner = 0xE9DD9ED2F547079F;
+inline constexpr const char* c_IngramPhoto = "da0891c0-f599-4581-808f-7f1527c8f97f";
+inline constexpr std::array<uint64_t, 6> c_IngramLines {
+    0xBEF49A40ACC6AB0D, 0x8E77BDC27EE15F06, 0x9789D4832B8BB44D,
+    0xCE35AC499AA5F3CA, 0x8CA030FB77427F8D, 0x536E9D4C67723D5C
+};
 inline constexpr uint64_t c_DialogLine = 0x00DE2ABB239AEA06;
 inline constexpr uint64_t c_DialogSpeaker = 0x342D3F1994B78C4E;
 inline constexpr uint64_t c_StateTemplate = 0x00C361CD02B71F1E;
@@ -15,7 +35,8 @@ inline constexpr uint64_t c_StateEntity = 0x101C483D6AC6D733;
 inline constexpr uint64_t c_DartmoorScenario = 0x0061ABD80908FB2A;
 
 constexpr bool LocalPlayerOnly(uint64_t p_Blueprint) {
-    return p_Blueprint == c_PeepingHelper || p_Blueprint == c_Peephole;
+    return p_Blueprint == c_PeepingHelper || p_Blueprint == c_Peephole || p_Blueprint == c_FocusedInteraction ||
+        p_Blueprint == c_DubaiMapTerminal || p_Blueprint == c_DubaiServerTerminal || p_Blueprint == c_IngramPhotoSetpiece;
 }
 
 struct MemberSignal {
@@ -34,6 +55,16 @@ inline constexpr MemberSignal c_Signals[] = {
     { 0x0089C5F3ABF1E5F2, 0x2C761CCE6714B2ED, WorldScript::Source::CameraHack, "camera hack" },
     { 0x00A101BA0A3A4296, 0x6C0BF832238BA9BD, WorldScript::Source::ProgressFlag, "mission story completion" },
     { c_DartmoorScenario, 0x2A9BBAD124E5B27B, WorldScript::Source::ProgressFlag, "butler consulted" },
+    { c_DubaiScenario, 0xBEC40A195162DDFA, WorldScript::Source::ProgressFlag, "map terminal used" },
+    { c_DubaiScenario, 0xC26A7E57F244EA3B, WorldScript::Source::ProgressFlag, "default map terminal used" },
+    { c_DubaiScenario, 0x88C69CBEA014E159, WorldScript::Source::ProgressFlag, "Dubai map revealed" },
+    { c_DubaiScenario, 0x50E6126B21A4DAFE, WorldScript::Source::ProgressFlag, "server terminal used" },
+    { c_DubaiScenario, 0xD12878ABF16D85E0, WorldScript::Source::ProgressFlag, "Ingram's assignment accepted" },
+    { c_DubaiScenario, 0x76974FEB54CCCF70, WorldScript::Source::ProgressFlag, "Hans Lucht approached" },
+    { c_DubaiScenario, 0xBE5363E48297078D, WorldScript::Source::ProgressFlag, "Hans Lucht photographed" },
+    { c_DubaiScenario, 0xA36694104925C125, WorldScript::Source::ProgressFlag, "Hans Lucht photographed early" },
+    { c_IngramPhotoSetpiece, c_IngramPhotoReady, WorldScript::Source::ProgressFlag, "Ingram's photo presented" },
+    { c_IngramPhotoSetpiece, c_IngramPhotoTaken, WorldScript::Source::ProgressFlag, "Ingram's photo taken" },
 };
 
 struct StoryState {
@@ -50,6 +81,10 @@ inline constexpr StoryState c_DartmoorStates[] = {
     { 0xA1B8F7C78003A6C0, WorldScript::StoryTrack::Butler, 2, "butler escorting 47 to the room" },
     { 0x98973C545F8F1D3E, WorldScript::StoryTrack::Butler, 3, "butler started the investigation" },
     { 0x34B00C99B0BD10C3, WorldScript::StoryTrack::Butler, 4, "butler escorting 47 to the office" },
+};
+
+inline constexpr StoryState c_DubaiStates[] = {
+    { 0xC36141095417FE45, WorldScript::StoryTrack::Ingram, 1, "Ingram's photo assignment" },
 };
 
 } // namespace MissionGraph

@@ -132,7 +132,6 @@ void Session::Leave(const std::string& p_Reason, double p_Now) {
     m_HostScene = {};
     m_PeerReadyEpoch = 0;
     m_LocalReadyEpoch = 0;
-    m_HasRemoteOutfit = false;
 }
 
 void Session::KickPeer(const std::string& p_Reason, double p_Now) {
@@ -155,7 +154,6 @@ void Session::Fail(const std::string& p_Reason) {
     m_Message = p_Reason;
     m_PeerStateAt = -1.0;
     m_PeerHandshaken = false;
-    m_HasRemoteOutfit = false;
     m_World.Notify(p_Reason);
 }
 
@@ -172,7 +170,6 @@ void Session::DropPeer(const std::string& p_Reason) {
     m_PeerGameVersion.clear();
     m_PeerHandshaken = false;
     m_PeerReadyEpoch = 0;
-    m_HasRemoteOutfit = false;
     m_World.Notify(p_Reason);
 }
 
@@ -622,7 +619,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
     // sender's timeline, older ones than held are dropped there) take it. A player's state or the
     // alerts would go back to what they were.
     if (p_Msg.late && p_Msg.type != MsgType::NpcSnapshot && p_Msg.type != MsgType::NpcPose && p_Msg.type != MsgType::Pose &&
-        p_Msg.type != MsgType::AvatarState && p_Msg.type != MsgType::VictimPose && p_Msg.type != MsgType::NpcCheck)
+        p_Msg.type != MsgType::AvatarState && p_Msg.type != MsgType::VictimPose && p_Msg.type != MsgType::NpcCheck && p_Msg.type != MsgType::Body)
         return;
 
     switch (p_Msg.type) {
@@ -815,14 +812,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::Outfit: {
             MsgOutfit s_Outfit;
 
-            if (!Decode(p_Msg.payload, s_Outfit))
-                break;
-
-            m_RemoteOutfit = s_Outfit.outfit;
-            m_HasRemoteOutfit = true;
-
-            if (IsSynced())
-                m_World.SetRemoteOutfit(m_RemoteOutfit);
+            if (Decode(p_Msg.payload, s_Outfit) && s_Outfit.epoch == m_Epoch && IsSynced() && !s_Outfit.outfit.repositoryId.empty())
+                m_World.SetRemoteOutfit(s_Outfit.outfit);
 
             break;
         }
@@ -1097,6 +1088,18 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             break;
         }
 
+        case MsgType::WorldStateEvent: {
+            MsgMissionEvent s_Event;
+
+            if (m_Role == SessionRole::Client && IsSynced() && m_WorldStateEvents < 2048 &&
+                Decode(p_Msg.payload, s_Event) && s_Event.epoch == m_Epoch) {
+                ++m_WorldStateEvents;
+                m_World.OnPeerWorldState(s_Event.name, s_Event.json);
+            }
+
+            break;
+        }
+
         default:
             break;
     }
@@ -1233,9 +1236,12 @@ void Session::OnSyncChanged(bool p_Synced) {
         m_NextAvatarSend = 0.0;
         m_NextBodySend = 0.0;
         m_NextNpcSend = 0.0;
+        m_WorldStateEvents = 0;
+        m_World.BeginWorldSync(m_Role == SessionRole::Host);
+        UpdateOutfit();
 
-        if (m_HasRemoteOutfit)
-            m_World.SetRemoteOutfit(m_RemoteOutfit);
+        if (m_Role == SessionRole::Host)
+            SendWorldSnapshot();
 
         Log(LogLevel::Info, "sync", "together in the mission (epoch %u, %s)", m_Epoch, m_World.CurrentScene().scene.c_str());
         m_World.Notify("Co-op active: " + m_PeerName + " is in the mission with you.");
@@ -1251,6 +1257,7 @@ void Session::OnSyncChanged(bool p_Synced) {
 
     m_World.ResetItems();
     m_World.ResetBodySync();
+    m_World.ClearRemoteOutfit();
     m_PeerBodySequence.clear();
     m_World.ApplyPeerAlerts({});
     ReleasePuppets();
@@ -1271,6 +1278,24 @@ void Session::OnSyncChanged(bool p_Synced) {
     m_LastCheck = {};
 }
 
+void Session::SendWorldSnapshot() {
+    WorldSnapshot s_World;
+    m_World.CollectWorldSnapshot(s_World);
+
+    // Queue the complete state before later live changes. The connection's reliable window
+    // paces its delivery and gives subsequent changes precedence over restored values.
+    for (const auto& s_Body : s_World.bodies)
+        m_Conn->SendReliable(MsgType::Body, Encode(MsgBody { m_Epoch, ++m_NextBodySequence, s_Body }));
+
+    for (const auto& s_Item : s_World.items)
+        m_Conn->SendReliable(MsgType::Item, Encode(MsgItem { m_Epoch, s_Item }));
+
+    for (auto& s_Event : s_World.events) {
+        s_Event.epoch = m_Epoch;
+        m_Conn->SendReliable(MsgType::WorldStateEvent, Encode(s_Event));
+    }
+}
+
 void Session::UpdateOutfit() {
     if (!IsSynced())
         return;
@@ -1281,7 +1306,7 @@ void Session::UpdateOutfit() {
         return;
 
     if (!m_HasLocalOutfitSent || s_Outfit != m_LastSentOutfit) {
-        m_Conn->SendReliable(MsgType::Outfit, Encode(MsgOutfit { s_Outfit }));
+        m_Conn->SendReliable(MsgType::Outfit, Encode(MsgOutfit { s_Outfit, m_Epoch }));
         m_LastSentOutfit = s_Outfit;
         m_HasLocalOutfitSent = true;
     }

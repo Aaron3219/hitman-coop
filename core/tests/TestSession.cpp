@@ -1686,6 +1686,55 @@ TEST(Session_BodyDumpAndHideAreReliable) {
     CHECK(d.hostWorld.peerBodies[1].phase == BodyPhase::Hidden && d.hostWorld.peerBodies[1].id == body.id);
 }
 
+TEST(Session_LateJoinAndReconnectRestoreTheHostsCurrentMissionState) {
+    Duo d(107);
+    d.HostLoads(c_Miami, 0);
+    auto& snapshot = d.hostWorld.worldSnapshot;
+    snapshot.items = {
+        { 100, ItemFlag_Taken, {} },
+        { 101, ItemFlag_Rest, { { -2.f, 1.f, 0.f } }, "fd56a934-f402-4b02-bdf7-9bf3d6ed9a2b" }
+    };
+    snapshot.bodies = { { 37, BodyPhase::Hidden, {}, true }, { 38, BodyPhase::Settled, { { 1.f, 2.f, 3.f } } } };
+    snapshot.events = { { "Coop_QuestItem", "photo" }, { "Coop_Pin", "briefing complete" }, { "Coop_Story", "7" } };
+    d.hostWorld.outfit = { "host-starting-suit", 0, 0 };
+    d.clientWorld.worldSnapshot.events = { { "Coop_Story", "independent guest state" } };
+    d.Start();
+    d.Step(0.5);
+    CHECK(d.clientWorld.restoredEvents.empty());
+
+    d.net->config.loss = 0.15;
+    d.net->config.duplicate = 0.25;
+    d.ClientLoads(c_Miami, 0, 0.f);
+    REQUIRE(d.StepUntilSynced(5.0));
+    d.Step(1.0);
+    REQUIRE(d.clientWorld.peerItems.size() == 2);
+    CHECK(d.clientWorld.peerItems[0].Taken() && d.clientWorld.peerItems[0].id == 100);
+    CHECK(d.clientWorld.peerItems[1].repositoryId == snapshot.items[1].repositoryId);
+    CHECK(d.clientWorld.peerItems[1].xf.pos.x == -2.f);
+    REQUIRE(d.clientWorld.peerBodies.size() == 2);
+    CHECK(d.clientWorld.peerBodies[0].phase == BodyPhase::Hidden && d.clientWorld.peerBodies[0].dead);
+    CHECK(d.clientWorld.peerBodies[1].xf.pos.z == 3.f);
+    CHECK(d.clientWorld.remoteOutfit == d.hostWorld.outfit);
+    CHECK((d.clientWorld.restoredEvents == std::vector<std::string> {
+        "Coop_QuestItem:photo", "Coop_Pin:briefing complete", "Coop_Story:7"
+    }));
+    CHECK(d.hostWorld.restoredEvents.empty());
+
+    d.net->config.loss = 0.0;
+    d.client.Leave("test reconnect", d.t);
+    d.Step(0.5);
+    REQUIRE(d.host.Status().state == SessionState::Listening);
+    snapshot.items = { { 100, ItemFlag_Rest, { { 4.f, 0.f, 0.f } } } };
+    snapshot.events.back().json = "8";
+    d.client.Join(d.net->Open(c_ClientEp), c_HostEp, d.t);
+    REQUIRE(d.StepUntilSynced(5.0));
+    d.Step(1.0);
+    REQUIRE(d.clientWorld.peerItems.size() == 3);
+    CHECK(d.clientWorld.peerItems.back().flags == ItemFlag_Rest && d.clientWorld.peerItems.back().xf.pos.x == 4.f);
+    REQUIRE(d.clientWorld.restoredEvents.size() == 6);
+    CHECK(d.clientWorld.restoredEvents.back() == "Coop_Story:8");
+}
+
 TEST(Session_SkeletonSentOnceAndOnChange) {
     Duo d(32);
     d.HostLoads(c_Miami, 0);

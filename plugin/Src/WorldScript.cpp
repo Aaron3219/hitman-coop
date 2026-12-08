@@ -262,12 +262,30 @@ bool WorldScript::MightWatch(void* p_Object) {
 }
 
 bool WorldScript::BlocksReplay(void* p_Object, uint32_t p_Pin) {
-    if (!Replaying() || (p_Pin != PinId("Enter") && p_Pin != PinId("Leave")) || !MightWatch(p_Object))
+    if (!Replaying() || !MightWatch(p_Object))
         return false;
 
     std::shared_lock s_Lock(g_Mutex);
     const auto s_It = g_ByObject.find(p_Object);
-    return s_It != g_ByObject.end() && s_It->second.source == Source::LocalPeeking;
+
+    if (s_It == g_ByObject.end() || s_It->second.source != Source::LocalPeeking)
+        return false;
+
+    switch (p_Pin) {
+        case PinId("Enter"):
+        case PinId("Leave"):
+        case PinId("EnterSafeZone"):
+        case PinId("ExitSafeZone"):
+        case PinId("EnterSafeZoneNoAnim"):
+        case PinId("ExitSafeZoneNoAnim"):
+        case PinId("DEBUG_EnterSafeZone"):
+        case PinId("DEBUG_ExitSafeZone"):
+        case PinId("Activate"):
+        case PinId("OverrideCamera"):
+        case PinId("OriginalCamera"):
+        case PinId("DefaultCamera"): return true;
+        default: return false;
+    }
 }
 
 void WorldScript::OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName, bool p_Input) {
@@ -431,6 +449,18 @@ bool WorldScript::Take(std::vector<Fired>& p_Out) {
         return true;
     });
     return !p_Out.empty();
+}
+
+bool WorldScript::Restorable(const Fired& p_Fired) {
+    std::shared_lock s_Lock(g_Mutex);
+    const auto s_Key = g_ByKey.find(p_Fired.key);
+
+    if (s_Key == g_ByKey.end())
+        return false;
+
+    const auto& s_Watch = g_ByObject.at(s_Key->second);
+    return s_Watch.shared && s_Watch.source != Source::Conversation && s_Watch.source != Source::LocalPeeking &&
+        p_Fired.kind != Value_Other && p_Fired.kind != Value_Hero && IsMilestone(s_Watch.source, p_Fired.pin);
 }
 
 WorldScript::Replay WorldScript::PrepareReplay(const Fired& p_Fired, std::string& p_Name, uint32_t& p_TargetPin) {

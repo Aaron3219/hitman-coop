@@ -360,10 +360,12 @@ TEST(Protocol_RejectsTrailingBytes) {
 TEST(Protocol_BodyRoundTripAndValidation) {
     MsgBody m { 8, 41, { 15, BodyPhase::Dumping, {} } };
     m.change.xf.pos = { 12.f, -5.f, 3.f };
+    m.change.dead = true;
     MsgBody decoded;
     REQUIRE(Decode(Encode(m), decoded));
     CHECK(decoded.epoch == m.epoch && decoded.sequence == m.sequence);
     CHECK(decoded.change.id == m.change.id && decoded.change.phase == BodyPhase::Dumping);
+    CHECK(decoded.change.dead);
     CHECK(Distance(decoded.change.xf.pos, m.change.xf.pos) < 0.001f);
 
     m.change.phase = BodyPhase::Count;
@@ -424,6 +426,22 @@ TEST(BodyHandling_TracksADumpThatRemovesTheActor) {
     REQUIRE(handling.ObserveMissing(false, 1.25));
     CHECK(handling.Latest().phase == BodyPhase::Hidden);
     CHECK(!handling.ObserveMissing(false, 1.4));
+}
+
+TEST(BodyHandling_GameConfirmsAHideAfterTheBodyIsAlreadySettled) {
+    BodyHandling handling;
+    BodyChange sample { 77, BodyPhase::Dragging, {}, true };
+    REQUIRE(handling.Observe(sample, 0.1));
+    sample.phase = BodyPhase::Released;
+    REQUIRE(handling.Observe(sample, 0.5));
+    REQUIRE(handling.Observe(sample, 1.2));
+    CHECK(handling.Latest().phase == BodyPhase::Settled);
+
+    REQUIRE(handling.ConfirmHidden(sample));
+    CHECK(!handling.ConfirmHidden(sample));
+    sample.phase = BodyPhase::Dumping;
+    CHECK(!handling.Observe(sample, 2.0));
+    CHECK(handling.Latest().phase == BodyPhase::Hidden && handling.Latest().dead);
 }
 
 TEST(Protocol_RejectsAbsurdPositions) {
