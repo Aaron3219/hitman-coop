@@ -248,7 +248,7 @@ public:
     // The "allies" glow type (no mission uses it) recoloured in the game's render settings, so the
     // partner glows in the game's own Instinct, in the partner colour. Number of settings changed.
     // UpdatePartnerGlow keeps it up (see GlowSettings.h); this one (test channel) searches the
-    // whole scene again first.
+    // whole scene again first, through the same check.
     int ApplyPartnerGlowColour();
     void SetPartnerGlowColour(float p_R, float p_G, float p_B) { m_GlowColour[0] = p_R; m_GlowColour[1] = p_G; m_GlowColour[2] = p_B; m_GlowColoured = 0; m_GlowSettings.ApplyNow(); }
     int GlowColoured() const { return m_GlowColoured; }
@@ -895,6 +895,7 @@ private:
     int m_GlowColoured = 0;          // render settings recoloured in this scene
     GlowSettings::Cache m_GlowSettings; // the render settings found in this scene
     void UpdateGlowSettings();
+    void CheckGlowSettings();
     void SearchGlowSettings(const GlowSettings::Plan& p_Plan);
     int RecolourGlowSettings();
     mutable std::vector<int32_t> m_SilhouetteParents;

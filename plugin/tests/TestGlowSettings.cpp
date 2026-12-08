@@ -154,6 +154,33 @@ TEST(GlowSettings_ANewColourIsAppliedOnTheNextFrameWithoutASearch) {
     CHECK(!s_Cache.Update(12.1, { c_A, c_B }).apply);
 }
 
+TEST(GlowSettings_AWholeSceneSearchOnRequestFirstForgetsWhatUnloaded) {
+    // The test channel's search goes through Update like any check: nothing from a part unloaded
+    // since the last check is left to be recoloured (its entities are freed).
+    GlowSettings::Cache s_Cache = Settled(10.0);
+    s_Cache.Add({ Entity(11), 0x11, c_B, false });
+    s_Cache.Add({ Entity(12), 0x1234, {}, true });
+    s_Cache.SearchAll();
+    CHECK(s_Cache.Due(10.5));
+    const GlowSettings::Plan s_Plan = s_Cache.Update(10.5, { c_A });
+    CHECK(s_Plan.removed == 1);
+    CHECK(s_Plan.search.size() == 1 && Searches(s_Plan, c_A));
+    CHECK(s_Plan.searchManager);
+    CHECK(s_Plan.apply);
+    REQUIRE(s_Cache.Entries().size() == 1);
+    CHECK(s_Cache.Entries()[0].entity == Entity(10));
+    CHECK(!s_Cache.Update(11.5, { c_A }).Searches()); // asked for once
+}
+
+TEST(GlowSettings_ASearchOnRequestLeavesTheRetriesAlone) {
+    GlowSettings::Cache s_Cache;
+    s_Cache.Update(0.0, { c_A });
+    s_Cache.SearchAll();
+    CHECK(s_Cache.Update(1.0, { c_A }).search.size() == 1);
+    CHECK(!s_Cache.Update(2.0, { c_A }).Searches());
+    CHECK(s_Cache.Update(GlowSettings::Cache::c_FirstRetry, { c_A }).search.size() == 1);
+}
+
 TEST(GlowSettings_ANewSceneStartsOver) {
     GlowSettings::Cache s_Cache = Settled(10.0);
     s_Cache.Clear();

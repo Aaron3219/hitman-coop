@@ -85,11 +85,15 @@ public:
         const bool s_Retry = m_Started && !m_EverFound && m_Retries < c_Retries && p_Now >= m_NextRetry;
 
         if (s_First || s_Retry) {
-            s_Plan.search = p_Loaded;
-            s_Plan.searchManager = true;
             m_Retries += s_Retry;
             m_NextRetry = p_Now + c_FirstRetry * static_cast<double>(1 << m_Retries);
+        }
+
+        if (s_First || s_Retry || m_SearchAll) {
+            s_Plan.search = p_Loaded;
+            s_Plan.searchManager = true;
             m_Started = true;
+            m_SearchAll = false;
         }
 
         s_Plan.apply = s_Plan.Searches() || s_Plan.removed || m_ApplyNow || p_Now - m_AppliedAt >= c_ApplyEvery;
@@ -127,6 +131,13 @@ public:
         m_NextCheck = 0.0;
     }
 
+    // The whole scene searched on the next check (the test channel), after what unloaded is
+    // forgotten like on any check. The retries keep their own schedule.
+    void SearchAll() {
+        m_SearchAll = true;
+        m_NextCheck = 0.0;
+    }
+
     // The entity manager's list couldn't find one of its own entries by id (its hashing may not be
     // the SDK's): the ones found in it can't be checked before use, so they are found again then.
     void ManagerUncheckable() { m_ManagerCheckable = false; }
@@ -145,6 +156,7 @@ private:
     bool m_Started = false;   // the whole scene searched once
     bool m_EverFound = false; // any found in this scene
     bool m_ApplyNow = false;
+    bool m_SearchAll = false;
     bool m_ManagerCheckable = true;
 };
 

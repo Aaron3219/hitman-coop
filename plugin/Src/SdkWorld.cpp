@@ -706,19 +706,21 @@ int SdkWorld::RecolourGlowSettings() {
 }
 
 int SdkWorld::ApplyPartnerGlowColour() {
-    // Test channel: the whole scene searched again, then recoloured.
-    GlowSettings::Plan s_Plan;
-    ForEachScenePart([&](const ZEntityRef& p_Part, uint64_t p_Key) { s_Plan.search.push_back({ p_Part.m_pObj, p_Key }); });
-    s_Plan.searchManager = true;
-    SearchGlowSettings(s_Plan);
-    return RecolourGlowSettings();
+    // Test channel: the whole scene searched again, then recoloured. Through the same check as
+    // every frame's, so what went with a part unloaded since the last one is forgotten first.
+    m_GlowSettings.SearchAll();
+    CheckGlowSettings();
+    return m_GlowColoured;
 }
 
 void SdkWorld::UpdateGlowSettings() {
-    if (!m_InScene || !m_GlowSettings.Due(m_Now))
-        return;
+    if (m_InScene && m_GlowSettings.Due(m_Now))
+        CheckGlowSettings();
+}
 
+void SdkWorld::CheckGlowSettings() {
     // A few pointers compared once a second; searches only when the scene starts or a part loads.
+    // The only way to the entries: Update forgets the unloaded parts' before they are used.
     std::vector<GlowSettings::Part> s_Loaded;
     ForEachScenePart([&](const ZEntityRef& p_Part, uint64_t p_Key) { s_Loaded.push_back({ p_Part.m_pObj, p_Key }); });
     const GlowSettings::Plan s_Plan = m_GlowSettings.Update(m_Now, s_Loaded);
