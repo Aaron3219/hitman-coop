@@ -6,9 +6,8 @@
 #include <vector>
 
 // Patches to HITMAN3.exe's code, made in memory while the game runs and put back on unload. Each
-// place is found by its code pattern, in whatever build is running (taken from 3.280.0 with every
-// offset and address left open), and a build that doesn't have one leaves only that one out. Each
-// acts only on the partner's stand-in:
+// patch only applies when its code pattern matches the running build. The stand-in-specific patches
+// cover these paths:
 // - three places that read through an actor's m_pAnimatedActor without checking it. On Restart
 //   Mission the stand-in's animated actor is freed before the actor itself, and the game crashed.
 // - its speech: every line an NPC says goes through ZActor's ICharacterSpeakController::Speak,
@@ -17,6 +16,7 @@
 // - its AI reasoning: the per-actor step that runs reactions, searches and investigations (and
 //   sets the alert level they need) is skipped for it, so it never joins a search or reacts to
 //   anything. Its body, animation and our pose are untouched.
+// The restart guards also cover empty slots in the actor manager and the player's NPC scan.
 namespace CrashGuards {
     // Returns how many patches were applied (of Count()).
     int Install();
@@ -55,6 +55,8 @@ namespace CrashGuards {
     uint32_t SkippedThinks();
     // Restart guard 4: how often the game asked the actor manager for an actor it no longer has.
     uint32_t EmptySlots();
+    // Player NPC scan: how many candidates referred to an empty actor-manager slot.
+    uint32_t EmptyNpcCandidates();
     void NoteCalmed(int32_t p_Wanted);
     // Test: where in HITMAN3.exe the calmed requests came from (return addresses, most frequent first).
     void NoteCalmedFrom(const void* const* p_Frames, int p_Count);

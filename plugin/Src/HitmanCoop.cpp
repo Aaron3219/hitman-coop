@@ -105,6 +105,7 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
         w.since = p_Now;
         w.skippedThinks = CrashGuards::SkippedThinks();
         w.emptySlots = CrashGuards::EmptySlots();
+        w.emptyNpcCandidates = CrashGuards::EmptyNpcCandidates();
         return;
     }
 
@@ -151,10 +152,15 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
         CoopLog::Fmt(coop::LogLevel::Warn, "guard", "restart guard 4 stepped in %u times: the game asked for an actor a restart had taken out (it would have crashed)",
             s_Empty - w.emptySlots);
 
+    const uint32_t s_EmptyCandidates = CrashGuards::EmptyNpcCandidates();
+    if (s_EmptyCandidates != w.emptyNpcCandidates)
+        CoopLog::Fmt(coop::LogLevel::Warn, "guard", "restart NPC scan skipped %u empty actor slots", s_EmptyCandidates - w.emptyNpcCandidates);
+
     w = {};
     w.since = p_Now;
     w.skippedThinks = s_Skipped;
     w.emptySlots = s_Empty;
+    w.emptyNpcCandidates = s_EmptyCandidates;
 }
 
 std::string HitmanCoop::BugReportResult() const {
@@ -2237,6 +2243,7 @@ void HitmanCoop::RunTestChannel(double p_Now) {
            << ",\"state\":\"" << coop::SessionStateName(s_Status.state) << "\""
            << ",\"message\":\"" << TestChannel::Escape(s_Status.message) << "\""
            << ",\"synced\":" << (s_Status.synced ? "true" : "false")
+           << ",\"epoch\":" << s_Status.epoch
            << ",\"peer\":\"" << TestChannel::Escape(s_Status.peerName) << "\""
            << ",\"pingMs\":" << s_Status.stats.pingMs << ",\"rttMs\":" << s_Status.stats.rttMs
            << ",\"npcsTracked\":" << s_Status.npcsTracked
@@ -2265,6 +2272,7 @@ void HitmanCoop::RunTestChannel(double p_Now) {
     // The same as numbers, and the last sync check, for test scripts.
     s_Json << ",\"npc\":{\"puppets\":" << s_Status.npcsPuppeted << ",\"clientOwns\":" << s_Status.npcsOwnedByClient
            << ",\"guardPuppets\":" << CrashGuards::PuppetCount() << ",\"skippedThinks\":" << CrashGuards::SkippedThinks()
+           << ",\"emptyCandidates\":" << CrashGuards::EmptyNpcCandidates()
            << ",\"check\":{\"at\":" << s_Status.npcCheck.at << ",\"compared\":" << s_Status.npcCheck.compared << ",\"same\":" << s_Status.npcCheck.same
            << ",\"fewMetres\":" << s_Status.npcCheck.fewMetres << ",\"outOfPlace\":" << s_Status.npcCheck.outOfPlace << ",\"onlyTheirs\":"
            << s_Status.npcCheck.onlyTheirs << ",\"onlyOurs\":" << s_Status.npcCheck.onlyOurs << ",\"worst\":\""

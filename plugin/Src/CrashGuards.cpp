@@ -1,4 +1,5 @@
 #include "CrashGuards.h"
+#include "CrashGuardCode.h"
 
 #include <Windows.h>
 
@@ -21,12 +22,13 @@ namespace {
         SkipUnit,   // at a function's entry (an actor's AI record in rcx): return at once
         NullGuard,  // a call whose result is read through: return instead when it is null
         NullSlot,   // at a function's entry (the actor manager in rcx, a runtime id in edx): return when that slot has no actor
+        NpcCandidate, // in the player's NPC scan: advance past an empty actor slot
     };
 
-    // Each place is found by its code pattern (IDA style, ?? any byte), wherever a game build has
-    // it, and must match exactly once; struct offsets and call targets in it are read from the
-    // match, never assumed. The patterns were taken from 3.280.0 with every offset, displacement
-    // and call target left open, so builds that moved things around still match.
+    constexpr const char* c_NpcCandidateSite = "4D 8B 34 C1 41 0F B6 86 78 11 00 00 24 03 3C 03 0F 85 ?? ?? ?? ??";
+
+    // Each code pattern (IDA style, ?? any byte) must match exactly once. Wildcards let the
+    // patch read build-specific offsets and branch targets from the matched instructions.
     struct Patch {
         const char* name;
         const char* pattern;
@@ -72,6 +74,10 @@ namespace {
         // out already: a guest's game went down there when the host's mission ended and the
         // guest's restarted for it (3.290.1, +0x16ab68 reading 0x28).
         { "restart guard 4", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00 0F 28 05 ?? ?? ?? ?? 48 8D 35 ?? ?? ?? ?? 4C 63 F2 48 8D BE", 15, Kind::NullSlot },
+        // 3.300.0: while Dartmoor was activating after the partner restarted, the
+        // player update still had an NPC candidate whose actor slot had already been cleared.
+        // Keep the game moving until the native list's reset and publication order can be verified.
+        { "restart NPC scan", c_NpcCandidateSite, CrashGuards::c_NpcCandidatePatchLength, Kind::NpcCandidate },
     };
 
     // Where the reasoning's per-actor AI records are: the actor manager passes their table to the
@@ -119,6 +125,7 @@ namespace {
     std::unordered_map<void*, void*> g_PuppetActors;
     std::atomic<uint32_t> g_SkippedThinks = 0;
     std::atomic<uint32_t> g_EmptySlots = 0;   // restart guard 4: calls for an id with no actor, skipped
+    std::atomic<uint32_t> g_EmptyNpcCandidates = 0;
     std::atomic<uint32_t> g_MutedLines = 0;   // counted by the stub
     std::atomic<uint32_t> g_AllLines = 0;     // every actor's, for comparison
     std::atomic<uint32_t> g_Calmed = 0;
@@ -438,6 +445,7 @@ int32_t CrashGuards::AlertFloor(const void* p_Knowledge) {
 uint32_t CrashGuards::SkippedThinks() { return g_SkippedThinks; }
 
 uint32_t CrashGuards::EmptySlots() { return g_EmptySlots; }
+uint32_t CrashGuards::EmptyNpcCandidates() { return g_EmptyNpcCandidates; }
 
 bool CrashGuards::IsStandInKnowledge(const void* p_Knowledge) {
     return p_Knowledge && p_Knowledge == g_Knowledge.load(std::memory_order_relaxed);
@@ -498,6 +506,54 @@ std::string CrashGuards::CalmedFrom() {
 int32_t CrashGuards::HighestWanted() { return g_HighestWanted; }
 
 int CrashGuards::Count() { return static_cast<int>(std::size(g_Patches)); }
+
+std::vector<uint8_t> CrashGuards::BuildNpcCandidateGuard(std::span<const uint8_t> p_Code, std::atomic<uint32_t>& p_Skipped) {
+    static_assert(std::atomic<uint32_t>::is_always_lock_free && sizeof(p_Skipped) == sizeof(uint32_t));
+    constexpr size_t c_LookupLength = 4;
+    constexpr size_t c_BranchEnd = c_NpcCandidatePatchLength + 6;
+    constexpr uint8_t c_LoopHead[] = {
+        0x48, 0x0F, 0xBF, 0x03, // movsx rax,word ptr [rbx]
+        0x48, 0xFF, 0xC0,       // inc rax
+        0x48, 0x03, 0xC0        // add rax,rax
+    };
+    static_assert(sizeof(c_LoopHead) == c_NpcCandidateLookupOffset);
+    constexpr uint8_t c_Advance[] = {
+        0xF3, 0x44, 0x0F, 0x10, 0x85, 0x18, 0x02, 0, 0, // movss xmm8,[rbp+218h]
+        0x48, 0x83, 0xC3, 0x02,                         // add rbx,2
+        0x49, 0x3B, 0xDC, 0x0F, 0x85                    // cmp rbx,r12; jne loop
+    };
+
+    if (p_Code.size() < c_NpcCandidateLookupOffset + c_BranchEnd ||
+        std::memcmp(p_Code.data(), c_LoopHead, sizeof(c_LoopHead)) != 0)
+        return {};
+
+    const auto s_Loop = reinterpret_cast<uintptr_t>(p_Code.data());
+    const auto s_Lookup = p_Code.subspan(c_NpcCandidateLookupOffset);
+    const auto s_At = reinterpret_cast<uintptr_t>(s_Lookup.data());
+    if (FindFirst(c_NpcCandidateSite, s_At, s_At + c_BranchEnd) != s_At)
+        return {};
+
+    const auto s_Next = RelTarget(s_At + c_NpcCandidatePatchLength + 2);
+    const auto s_End = s_At + s_Lookup.size();
+    if (s_Next <= s_At + c_BranchEnd || s_Next >= s_End || s_End - s_Next < sizeof(c_Advance) + sizeof(int32_t) ||
+        std::memcmp(reinterpret_cast<const void*>(s_Next), c_Advance, sizeof(c_Advance)) != 0 ||
+        RelTarget(s_Next + sizeof(c_Advance)) != s_Loop)
+        return {};
+
+    std::vector<uint8_t> s_Stub(s_Lookup.begin(), s_Lookup.begin() + c_LookupLength);
+    Emit(s_Stub, { 0x4D, 0x85, 0xF6 }); // test r14,r14
+    Emit(s_Stub, { 0x75, 0x1D });       // jnz original (10 + 3 + 2 + 14 bytes on)
+    Emit(s_Stub, { 0x48, 0xB8 });       // mov rax,&p_Skipped
+    Emit64(s_Stub, reinterpret_cast<uintptr_t>(&p_Skipped));
+    Emit(s_Stub, { 0xF0, 0xFF, 0x00 }); // lock inc dword ptr [rax]
+    Emit(s_Stub, { 0x31, 0xC0 });       // the flag value of an inactive actor
+    EmitJump(s_Stub, s_Next);
+
+    // The game's own flag test and branch still decide what to do with a live actor.
+    s_Stub.insert(s_Stub.end(), s_Lookup.begin() + c_LookupLength, s_Lookup.begin() + c_NpcCandidatePatchLength);
+    EmitJump(s_Stub, s_At + c_NpcCandidatePatchLength);
+    return s_Stub;
+}
 
 std::vector<uintptr_t> CrashGuards::FindAll(const char* p_Pattern) {
     std::vector<uintptr_t> s_Found;
@@ -661,6 +717,16 @@ int CrashGuards::Install() {
             EmitJump(s_Stub, s_Next);
             // ret:
             Emit(s_Stub, { 0x48, 0x83, 0xC4, 0x28, 0xC3 });              // add rsp,28h; ret
+        }
+        else if (s_Patch.kind == Kind::NpcCandidate) {
+            if (s_At - s_From < c_NpcCandidateLookupOffset)
+                continue;
+
+            const auto s_Loop = s_At - c_NpcCandidateLookupOffset;
+            s_Stub = BuildNpcCandidateGuard({ reinterpret_cast<const uint8_t*>(s_Loop), s_To - s_Loop }, g_EmptyNpcCandidates);
+
+            if (s_Stub.empty())
+                continue;
         }
         else {
             g_ControllerOffset = U32(s_At + 3);
