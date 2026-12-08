@@ -11,6 +11,7 @@
 #include "coop/BodyHandling.h"
 #include "coop/Session.h"
 
+#include "GlowSettings.h"
 #include "Log.h"
 #include "PartnerPuppet.h"
 #include "PoseHook.h"
@@ -246,8 +247,10 @@ public:
     std::string DescribeGlowSettings() const;
     // The "allies" glow type (no mission uses it) recoloured in the game's render settings, so the
     // partner glows in the game's own Instinct, in the partner colour. Number of settings changed.
+    // UpdatePartnerGlow keeps it up (see GlowSettings.h); this one (test channel) searches the
+    // whole scene again first.
     int ApplyPartnerGlowColour();
-    void SetPartnerGlowColour(float p_R, float p_G, float p_B) { m_GlowColour[0] = p_R; m_GlowColour[1] = p_G; m_GlowColour[2] = p_B; m_GlowColouredAt = -100.0; m_GlowColoured = 0; }
+    void SetPartnerGlowColour(float p_R, float p_G, float p_B) { m_GlowColour[0] = p_R; m_GlowColour[1] = p_G; m_GlowColour[2] = p_B; m_GlowColoured = 0; m_GlowSettings.ApplyNow(); }
     int GlowColoured() const { return m_GlowColoured; }
     // Test: the stand-in's raw pose (each bone's rotation, position and parent) and world matrix.
     std::string DumpStandInPose() const;
@@ -323,6 +326,11 @@ public:
         bool localPlayerOnly = false;
     };
     void ForEachSceneEntity(const std::function<void(uint64_t, const ZEntityRef&, const ScenePlacement&)>& p_Do) const;
+    // The same in parts: the scene's loaded parts (its bricks, and its root when that isn't one)
+    // with their keys, and the entities of one part.
+    void ForEachScenePart(const std::function<void(const ZEntityRef&, uint64_t)>& p_Do) const;
+    void ForEachEntityInPart(const ZEntityRef& p_Part, uint64_t p_Key,
+        const std::function<void(uint64_t, const ZEntityRef&, const ScenePlacement&)>& p_Do) const;
 
     // Motion authored by our player and the state of our copy of the partner's body.
     struct Body {
@@ -885,7 +893,10 @@ private:
     int m_PartnerGlowSet = -1;
     float m_GlowColour[3] { 0.71f, 0.40f, 1.0f };
     int m_GlowColoured = 0;          // render settings recoloured in this scene
-    double m_GlowColouredAt = -100.0;
+    GlowSettings::Cache m_GlowSettings; // the render settings found in this scene
+    void UpdateGlowSettings();
+    void SearchGlowSettings(const GlowSettings::Plan& p_Plan);
+    int RecolourGlowSettings();
     mutable std::vector<int32_t> m_SilhouetteParents;
     mutable const void* m_SilhouetteParentsOf = nullptr;
     mutable std::string m_SilhouetteWhy, m_SilhouetteTold; // why the partner's silhouette is or isn't drawn (the log)
