@@ -39,10 +39,13 @@ jobs:
                 run: ./tools/fetch-sdk.ps1
 
             -   name: Configure
-                run: cmake -S . -B _build -G "Visual Studio 17 2022" -A x64 -DZHMMODSDK_DEVPKG_DIR="${{ github.workspace }}/_deps/devpkg"
+                run: cmake -S . -B _build -G "Visual Studio 17 2022" -A x64 -DZHMMODSDK_DEVPKG_DIR="${{ github.workspace }}/_deps/devpkg" -DCOOP_BUILD_TESTS=ON
 
             -   name: Build
                 run: cmake --build _build --config RelWithDebInfo
+
+            -   name: Run plugin tests
+                run: _build/plugin/RelWithDebInfo/coop_script_tests.exe
 
             -   name: Install
                 run: cmake --install _build --config RelWithDebInfo --prefix _build/install

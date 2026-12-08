@@ -70,11 +70,11 @@ target_link_libraries(HitmanCoop PRIVATE
 if (COOP_BUILD_TESTS)
     add_executable(coop_script_tests
             ../core/tests/Main.cpp
-            tests/TestCrashGuards.cpp
             tests/TestWorldScript.cpp
-            Src/CrashGuards.cpp
+            tests/TestCrashGuards.cpp
             Src/WorldScript.cpp
             Src/BlackBox.cpp
+            Src/CrashGuards.cpp
     )
     target_include_directories(coop_script_tests PRIVATE Src ../core/tests)
 endif ()

@@ -74,7 +74,7 @@ namespace {
         // out already: a guest's game went down there when the host's mission ended and the
         // guest's restarted for it (3.290.1, +0x16ab68 reading 0x28).
         { "restart guard 4", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00 0F 28 05 ?? ?? ?? ?? 48 8D 35 ?? ?? ?? ?? 4C 63 F2 48 8D BE", 15, Kind::NullSlot },
-        // 3.300.0 (+0x306e4e): while Dartmoor was activating after the partner restarted, the
+        // 3.300.0: while Dartmoor was activating after the partner restarted, the
         // player update still had an NPC candidate whose actor slot had already been cleared.
         // Keep the game moving until the native list's reset and publication order can be verified.
         { "restart NPC scan", c_NpcCandidateSite, CrashGuards::c_NpcCandidatePatchLength, Kind::NpcCandidate },
@@ -509,40 +509,48 @@ int CrashGuards::Count() { return static_cast<int>(std::size(g_Patches)); }
 
 std::vector<uint8_t> CrashGuards::BuildNpcCandidateGuard(std::span<const uint8_t> p_Code, std::atomic<uint32_t>& p_Skipped) {
     static_assert(std::atomic<uint32_t>::is_always_lock_free && sizeof(p_Skipped) == sizeof(uint32_t));
-    constexpr size_t c_LoopHeadLength = 10; // sign-extend the ID, increment it, then double it
     constexpr size_t c_LookupLength = 4;
     constexpr size_t c_BranchEnd = c_NpcCandidatePatchLength + 6;
+    constexpr uint8_t c_LoopHead[] = {
+        0x48, 0x0F, 0xBF, 0x03, // movsx rax,word ptr [rbx]
+        0x48, 0xFF, 0xC0,       // inc rax
+        0x48, 0x03, 0xC0        // add rax,rax
+    };
+    static_assert(sizeof(c_LoopHead) == c_NpcCandidateLookupOffset);
     constexpr uint8_t c_Advance[] = {
         0xF3, 0x44, 0x0F, 0x10, 0x85, 0x18, 0x02, 0, 0, // movss xmm8,[rbp+218h]
         0x48, 0x83, 0xC3, 0x02,                         // add rbx,2
         0x49, 0x3B, 0xDC, 0x0F, 0x85                    // cmp rbx,r12; jne loop
     };
 
-    if (p_Code.size() < c_BranchEnd)
+    if (p_Code.size() < c_NpcCandidateLookupOffset + c_BranchEnd ||
+        std::memcmp(p_Code.data(), c_LoopHead, sizeof(c_LoopHead)) != 0)
         return {};
 
-    const auto s_At = reinterpret_cast<uintptr_t>(p_Code.data());
+    const auto s_Loop = reinterpret_cast<uintptr_t>(p_Code.data());
+    const auto s_Lookup = p_Code.subspan(c_NpcCandidateLookupOffset);
+    const auto s_At = reinterpret_cast<uintptr_t>(s_Lookup.data());
     if (FindFirst(c_NpcCandidateSite, s_At, s_At + c_BranchEnd) != s_At)
         return {};
 
     const auto s_Next = RelTarget(s_At + c_NpcCandidatePatchLength + 2);
-    const auto s_End = s_At + p_Code.size();
+    const auto s_End = s_At + s_Lookup.size();
     if (s_Next <= s_At + c_BranchEnd || s_Next >= s_End || s_End - s_Next < sizeof(c_Advance) + sizeof(int32_t) ||
         std::memcmp(reinterpret_cast<const void*>(s_Next), c_Advance, sizeof(c_Advance)) != 0 ||
-        RelTarget(s_Next + sizeof(c_Advance)) != s_At - c_LoopHeadLength)
+        RelTarget(s_Next + sizeof(c_Advance)) != s_Loop)
         return {};
 
-    std::vector<uint8_t> s_Stub(p_Code.begin(), p_Code.begin() + c_LookupLength);
+    std::vector<uint8_t> s_Stub(s_Lookup.begin(), s_Lookup.begin() + c_LookupLength);
     Emit(s_Stub, { 0x4D, 0x85, 0xF6 }); // test r14,r14
-    Emit(s_Stub, { 0x75, 0x1F });       // jnz original (10 + 4 + 3 + 14 bytes on)
-    Emit(s_Stub, { 0x49, 0xBE });       // use the empty r14 for the counter, then restore it
+    Emit(s_Stub, { 0x75, 0x1D });       // jnz original (10 + 3 + 2 + 14 bytes on)
+    Emit(s_Stub, { 0x48, 0xB8 });       // mov rax,&p_Skipped
     Emit64(s_Stub, reinterpret_cast<uintptr_t>(&p_Skipped));
-    Emit(s_Stub, { 0xF0, 0x41, 0xFF, 0x06 }); // lock inc dword ptr [r14]
-    Emit(s_Stub, { 0x45, 0x33, 0xF6 });       // xor r14d,r14d
+    Emit(s_Stub, { 0xF0, 0xFF, 0x00 }); // lock inc dword ptr [rax]
+    Emit(s_Stub, { 0x31, 0xC0 });       // the flag value of an inactive actor
     EmitJump(s_Stub, s_Next);
 
     // The game's own flag test and branch still decide what to do with a live actor.
-    s_Stub.insert(s_Stub.end(), p_Code.begin() + c_LookupLength, p_Code.begin() + c_NpcCandidatePatchLength);
+    s_Stub.insert(s_Stub.end(), s_Lookup.begin() + c_LookupLength, s_Lookup.begin() + c_NpcCandidatePatchLength);
     EmitJump(s_Stub, s_At + c_NpcCandidatePatchLength);
     return s_Stub;
 }
@@ -711,7 +719,11 @@ int CrashGuards::Install() {
             Emit(s_Stub, { 0x48, 0x83, 0xC4, 0x28, 0xC3 });              // add rsp,28h; ret
         }
         else if (s_Patch.kind == Kind::NpcCandidate) {
-            s_Stub = BuildNpcCandidateGuard({ reinterpret_cast<const uint8_t*>(s_At), s_To - s_At }, g_EmptyNpcCandidates);
+            if (s_At - s_From < c_NpcCandidateLookupOffset)
+                continue;
+
+            const auto s_Loop = s_At - c_NpcCandidateLookupOffset;
+            s_Stub = BuildNpcCandidateGuard({ reinterpret_cast<const uint8_t*>(s_Loop), s_To - s_Loop }, g_EmptyNpcCandidates);
 
             if (s_Stub.empty())
                 continue;
