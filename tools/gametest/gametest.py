@@ -700,16 +700,22 @@ def scenario_bodyprobe(g, r, ctx):
 
 
 def scenario_restart(g, r, ctx):
-    if not g.status() or not g.status().get("synced"):
+    s = g.status()
+    if not s or not s.get("synced"):
         r.check("restart needs the npc scenario first", False)
         return
-    start = len(g.log())
-    g.command("restart")
-    s = g.wait("the mission back after the restart", lambda s: s.get("inScene") and s.get("synced"), 150)
-    r.check("restart: back in the mission and in sync", s.get("synced"), s.get("state"))
-    r.check("no crash on restart", g.running() and not os.path.exists(g.cmd + ".crash"))
-    r.check("the log has the restart", g.wait_log(r"together in the mission", 10, start) is not None)
-    g.shot("after-restart")
+
+    for who, restart in (("local", g.command), ("partner", ctx["partner"].send)):
+        epoch, scene = s["epoch"], s["scene"]
+        start = len(g.log())
+        restart("restart")
+        r.check(f"{who} restart clears the old scene", g.wait_log(r"scene\s+\| clearing \(", 30, start) is not None)
+        s = g.wait(f"a new synced mission after the {who} restart",
+                   lambda s: s.get("inScene") and s.get("synced") and s.get("scene") == scene and s["epoch"] != epoch,
+                   150)
+        r.check(f"{who} restart returns to co-op without a crash", g.running() and not os.path.exists(g.cmd + ".crash"),
+                f"epoch {epoch} to {s['epoch']}")
+        g.shot(f"after-{who}-restart")
 
 
 def scenario_pickup(g, r, ctx):
