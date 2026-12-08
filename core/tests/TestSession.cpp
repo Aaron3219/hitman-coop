@@ -125,6 +125,28 @@ TEST(Session_HandshakeAndFollowHostMission) {
     CHECK(HasNote(d.clientWorld, "Co-op active"));
 }
 
+// The host's answer to the Hello is lost on the way. The joining game, still waiting, keeps
+// sending; that once read as an ack of the answer, which was never sent again, and the join ended
+// in "No answer from the host".
+TEST(Session_JoinSurvivesALostWelcome) {
+    Duo d(115);
+    d.HostLoads(c_Miami, 10);
+    d.Start(); // the Hello is on its way
+    d.net->config.cut = true; // and the host's answer is lost
+
+    while (d.host.Status().peerName.empty() && d.t < 1.0)
+        d.Step(d.dt);
+
+    d.net->config.cut = false; // the joining game's next packets get there, before the answer is due again
+    CHECK(d.host.Status().peerName == "Client");
+    CHECK(d.client.Status().state == SessionState::Connecting);
+
+    d.Step(2.0);
+    CHECK(d.client.Status().state == SessionState::Connected);
+    SceneDesc s_HostScene;
+    CHECK(d.client.GetHostScene(s_HostScene) && s_HostScene.SameAs(c_Miami));
+}
+
 TEST(Session_WrongMissionIsNotSynced) {
     Duo d(11);
     d.HostLoads(c_Paris, 4);

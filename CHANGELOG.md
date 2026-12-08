@@ -15,6 +15,9 @@ Both players always need the same version.
   takes the place; anyone else is still turned away while the partner loads. Over Steam the
   restarted game comes back at the same address, and the crashed game's connection and the new
   one no longer get mixed up.
+- Joining no longer fails now and then with "No answer from the host" on a link that loses
+  packets. When the host's first answer to a joining game was lost on the way, the host read the
+  joining game's next packet as confirming the answer had arrived, and never sent it again.
 
 ## 0.15.0 (2026-12-01): made for game 3.300, with Steam invites
 

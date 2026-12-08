@@ -895,11 +895,10 @@ TEST(Connection_TakesAnEarlyPacketThatCameLate) {
     REQUIRE(!s_Early.empty());
 
     CHECK(Deliver(s_Host, s_Partner, 0.0) == 1);
-    CHECK(Deliver(s_Host, s_Partner, 0.2) == 1);
     s_Partner.SendUnreliable(MsgType::AvatarState, Encode(MsgAvatarState {}));
-    CHECK(Deliver(s_Partner, s_Host, 0.25) > 0); // acks the host's second packet
+    CHECK(Deliver(s_Partner, s_Host, 0.1) > 0); // acks the host's packet (before the Hello is due again)
 
-    CHECK(s_Host.Receive(s_Early[0].data(), s_Early[0].size(), 0.26));
+    CHECK(s_Host.Receive(s_Early[0].data(), s_Early[0].size(), 0.11));
     Message m;
     CHECK(s_Host.PopMessage(m) && m.type == MsgType::AvatarState);
     CHECK(s_Host.PopMessage(m) && m.type == MsgType::Hello);
@@ -938,6 +937,49 @@ TEST(Connection_IgnoresPacketsMeantForAnEarlierGame) {
     s_Answer.SendReliable(MsgType::MissionEvent, std::vector<uint8_t>(4, 8));
     CHECK(Deliver(s_Answer, s_Game, 60.3) > 0);
     CHECK(s_Game.PopMessage(m) && m.type == MsgType::MissionEvent && m.payload[0] == 8);
+}
+
+// A partner that has acked only our first packet has heard us. When packet numbers began at 0,
+// that ack read the same as "none yet", and a restarted game at that address passed for the
+// partner.
+TEST(Connection_AnAckOfTheFirstPacketIsHeard) {
+    Connection s_Host({ 1, 1 });
+    Connection s_Partner({ 2, 2 });
+
+    // The partner sends a while before it hears the host (further back than a late packet).
+    for (int i = 0; i < 40; ++i)
+        CHECK(Deliver(s_Partner, s_Host, i * 0.2) == 1);
+
+    CHECK(Deliver(s_Host, s_Partner, 8.0) == 1);
+    CHECK(Deliver(s_Partner, s_Host, 8.1) == 1); // acks the host's first packet
+
+    Connection s_Restarted({ 1, 1 });
+    s_Restarted.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+    CHECK(Deliver(s_Restarted, s_Host, 8.2) == 0);
+    CHECK(s_Host.Stats().packetsForeign == 1);
+}
+
+// Nor is "none yet" an ack of our first packet. Read as one, it counted the reliable messages in
+// that packet as delivered: a host whose Welcome was lost never sent it again, because the client,
+// still waiting, had sent a packet meanwhile.
+TEST(Connection_NoAckYetLeavesTheFirstPacketUnacked) {
+    Connection s_Host({ 1, 1 });
+    Connection s_Client({ 2, 2 });
+    s_Client.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+    CHECK(Deliver(s_Client, s_Host, 0.0) == 1);
+
+    Message m;
+    CHECK(s_Host.PopMessage(m) && m.type == MsgType::Hello);
+    s_Host.SendReliable(MsgType::Welcome, Encode(MsgWelcome {}));
+    std::vector<std::vector<uint8_t>> s_Lost;
+    s_Host.Flush(0.0, s_Lost);
+    REQUIRE(s_Lost.size() == 1);
+
+    CHECK(Deliver(s_Client, s_Host, 0.1) == 1); // has heard nothing yet
+    CHECK(s_Host.Stats().reliablePending == 1);
+
+    CHECK(Deliver(s_Host, s_Client, 0.5) == 1);
+    CHECK(s_Client.PopMessage(m) && m.type == MsgType::Welcome);
 }
 
 TEST(Fuzz_ConnectionReceive) {

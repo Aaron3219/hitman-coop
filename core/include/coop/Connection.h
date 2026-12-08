@@ -57,7 +57,8 @@ public:
     static constexpr size_t kMaxPacketsPerFlush = 16;
     static constexpr double kUnreliableHold = 0.25;
 
-    explicit Connection(Endpoint p_Remote, uint16_t p_InitialSeq = 0, uint16_t p_InitialReliableId = 0);
+    // Packet numbers skip 0 (an initial 0 starts at 1): an ack of 0 is "none of yours yet".
+    explicit Connection(Endpoint p_Remote, uint16_t p_InitialSeq = 1, uint16_t p_InitialReliableId = 0);
 
     // Returns false if the payload is too large to ever send.
     bool SendReliable(MsgType p_Type, std::vector<uint8_t> p_Payload);
@@ -115,6 +116,7 @@ private:
 
     Endpoint m_Remote;
 
+    uint16_t m_FirstSeq; // of our first packet
     uint16_t m_LocalSeq;
     std::array<SentPacket, 1024> m_SentPackets {};
 

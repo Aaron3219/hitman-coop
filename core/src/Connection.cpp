@@ -11,7 +11,8 @@ static constexpr uint8_t c_FlagReliable = 1;
 
 Connection::Connection(Endpoint p_Remote, uint16_t p_InitialSeq, uint16_t p_InitialReliableId) :
     m_Remote(p_Remote),
-    m_LocalSeq(p_InitialSeq),
+    m_FirstSeq(p_InitialSeq == 0 ? 1 : p_InitialSeq),
+    m_LocalSeq(m_FirstSeq),
     m_NextReliableId(p_InitialReliableId),
     m_NextExpectedReliable(p_InitialReliableId) {}
 
@@ -144,6 +145,13 @@ void Connection::WritePacket(
     const std::vector<OutMessage>& p_Messages, double p_Now, std::vector<std::vector<uint8_t>>& p_Out
 ) {
     ByteWriter s_Writer;
+
+    // 0 is never a packet's number: an ack of 0 is what a connection that has heard nothing sends.
+    // When packet 0 existed, its ack read the same: a partner that had acked only it seemed to have
+    // heard nothing, and "nothing yet" acked it (a lost Welcome counted as delivered).
+    if (m_LocalSeq == 0)
+        m_LocalSeq = 1;
+
     const uint16_t s_Seq = m_LocalSeq++;
 
     s_Writer.U16(kPacketMagic);
@@ -257,7 +265,7 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
         return false;
     }
 
-    if (s_Ack != 0 || s_AckBits != 0)
+    if (s_Ack != 0)
         m_RemoteHeardUs = true;
 
     m_Stats.bytesReceived += p_Size;
@@ -277,7 +285,7 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     }
     else if (SeqGreater(s_Seq, m_RemoteSeq)) {
         const uint16_t s_Shift = static_cast<uint16_t>(s_Seq - m_RemoteSeq);
-        CountArrival(s_Shift);
+        CountArrival(s_Seq < m_RemoteSeq && s_Shift > 1 ? s_Shift - 1u : s_Shift); // past 0, which is never sent
 
         if (s_Shift > 32)
             m_RecvBits = 0;
@@ -331,16 +339,20 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     return true;
 }
 
-// A packet's ack is the newest of our packets the sender got (0 with no bits: none yet). A sender
-// that has heard us never goes back to "none" in a newer packet; and none can ack a packet we
-// never sent, which is checkable exactly until our sequence numbers have all been used once. A
-// packet just behind the newest of theirs (p_JustBehind) may be from before they heard us,
-// overtaken on the way.
+// A packet's ack is the newest of our packets the sender got (0, with no bits: none yet; no packet
+// of ours is numbered 0). A sender that has heard us never goes back to "none" in a newer packet;
+// and none can ack a packet we never sent, which is checkable exactly until our numbers have all
+// been used once. A packet just behind the newest of theirs (p_JustBehind) may be from before they
+// heard us, overtaken on the way.
 bool Connection::IsOurs(uint16_t p_Ack, uint32_t p_AckBits, bool p_JustBehind) const {
-    if (p_Ack == 0 && p_AckBits == 0)
-        return !m_RemoteHeardUs || p_JustBehind;
+    if (p_Ack == 0)
+        return p_AckBits == 0 && (!m_RemoteHeardUs || p_JustBehind);
 
-    return m_Stats.packetsSent >= 65536 || static_cast<uint16_t>(m_LocalSeq - 1 - p_Ack) < m_Stats.packetsSent;
+    if (m_Stats.packetsSent >= 65535)
+        return true;
+
+    // From our first packet's number to our newest's (0 among them only if passed, and not sent).
+    return static_cast<uint16_t>(p_Ack - m_FirstSeq) < static_cast<uint16_t>(m_LocalSeq - m_FirstSeq);
 }
 
 void Connection::ProcessAcks(uint16_t p_Ack, uint32_t p_AckBits, double p_Now) {
