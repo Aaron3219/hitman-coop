@@ -13,6 +13,7 @@
 #include "BodyStorage.h"
 #include "ActorRegistry.h"
 #include "FactoryLifetime.h"
+#include "InteractionWatch.h"
 
 #include "coop/GameEvents.h"
 #include "coop/Math.h"
@@ -115,6 +116,11 @@ bool SdkWorld::IsMissionScene(const std::string& p_Scene) {
 }
 
 void SdkWorld::OnSceneLoading(const coop::SceneDesc& p_Scene) {
+    // Left-over stand-ins were seen activated again within their mission (on its restarts). Another
+    // mission's actors may be built where they were, so they are no longer stopped then.
+    if (p_Scene.scene != m_Scene.scene)
+        CrashGuards::ForgetRetiredActors();
+
     m_Scene = p_Scene;
     m_SceneLoading = IsMissionScene(p_Scene.scene);
     m_InScene = false;
@@ -135,19 +141,54 @@ void SdkWorld::TraceSceneLifetime(const char* p_Phase) const {
             p_Phase, m_LastStandInRuntimeId, static_cast<const void*>(s_StandInSlot),
             std::ranges::find(s_Ids, m_LastStandInRuntimeId) != s_Ids.end(),
             s_Ids.size(), s_Missing.empty, s_Missing.firstEmpty, s_Missing.invalid);
+
+        // Stand-ins left behind by earlier clears keep the runtime id they had (Deactivate releases
+        // it without clearing it), and the game hands that id out again. Only the ids recorded at
+        // retirement are compared: a retired actor may be freed by now, so it is never read.
+        const auto s_Retired = CrashGuards::RetiredActors();
+        const int32_t s_LiveId = m_PartnerActor ? CrashGuards::RuntimeIdOf(m_PartnerActor) : -1;
+        unsigned s_Shared = 0;
+
+        for (const auto& [s_Actor, s_Id] : s_Retired) {
+            const bool s_SameAsLive = s_LiveId >= 0 && s_Id == s_LiveId;
+            const bool s_IsEnabled = std::ranges::find(s_Ids, s_Id) != s_Ids.end();
+
+            if (!s_SameAsLive && !s_IsEnabled)
+                continue;
+
+            ++s_Shared;
+            const auto* s_Slot = s_Id >= 0 && static_cast<size_t>(s_Id) < std::size(s_Actors) ? s_Actors[s_Id].m_pInterfaceRef : nullptr;
+            CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: retired stand-in %p kept ID %d, %s; that slot holds %p%s",
+                p_Phase, s_Actor, s_Id, s_SameAsLive ? "the live stand-in's ID too" : "an enabled ID now", static_cast<const void*>(s_Slot),
+                s_Slot == s_Actor ? " (the retired actor itself)" : "");
+        }
+
+        if (!s_Retired.empty())
+            CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: %zu retired stand-ins, %u of them share an ID in use", p_Phase, s_Retired.size(), s_Shared);
     }
 
     const auto* s_Resources = Globals::ResourceContainer ? *Globals::ResourceContainer : nullptr;
     if (!s_Resources)
         return;
 
+    // Unmounting a package checks every resource from that package's first index on, whichever
+    // package they belong to, and stops on the first one still referenced (3.300.0, +0x13c5bc0).
+    // So a held resource is in the check of every package that starts at or below its index.
+    const auto& s_Starts = s_Resources->m_firstResourceIndexPerPackage;
     const auto s_TraceResource = [&](const char* p_Name, int p_Index) {
         if (p_Index < 0 || static_cast<size_t>(p_Index) >= s_Resources->m_resources.size())
             return;
 
+        std::string s_Checked;
+
+        for (size_t i = 0; i < s_Starts.size(); ++i)
+            if (s_Starts[i] <= static_cast<uint32_t>(p_Index))
+                s_Checked += (s_Checked.empty() ? "" : " ") + std::to_string(i);
+
         const auto& s_Resource = s_Resources->m_resources[p_Index];
-        CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: %s index %d package %d status %d refs %ld",
-            p_Phase, p_Name, p_Index, static_cast<int>(s_Resource.packageId), static_cast<int>(s_Resource.status), s_Resource.refCount);
+        CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: %s index %d package %d status %d refs %ld (in the unmount check of packages %s)",
+            p_Phase, p_Name, p_Index, static_cast<int>(s_Resource.packageId), static_cast<int>(s_Resource.status), s_Resource.refCount,
+            s_Checked.empty() ? "none" : s_Checked.c_str());
     };
 
     const auto s_TraceClass = [&](const char* p_Name, const ZRuntimeResourceID& p_Id) {
@@ -157,13 +198,44 @@ void SdkWorld::TraceSceneLifetime(const char* p_Phase) const {
     };
     s_TraceClass("perceptibility class blueprint", ResId<"[modules:/zactoraiperceptibilitydisable.class].pc_entityblueprint">);
     s_TraceClass("patrol class factory", ResId<"[modules:/zpatrolbehaviorentity.class].pc_entitytype">);
+    s_TraceClass("AI modifier class blueprint", ResId<"[modules:/zaimodifieractor.class].pc_entityblueprint">);
+
+    // What the stand-in and its helpers hold (the item repository and class probes aren't traced).
     if (m_UnseenFactories) {
         s_TraceResource("unseen blueprint", m_UnseenFactories->blueprint.m_nResourceIndex.val);
         s_TraceResource("unseen factory", m_UnseenFactories->factory.m_nResourceIndex.val);
     }
+
+    if (m_AiFactories) {
+        s_TraceResource("stand-in AI blueprint", m_AiFactories->blueprint.m_nResourceIndex.val);
+        s_TraceResource("stand-in AI factory", m_AiFactories->factory.m_nResourceIndex.val);
+    }
+
+    for (const auto& [s_Name, s_Index] : m_Puppet.FactoryIndices())
+        s_TraceResource(s_Name, s_Index);
+
+    s_TraceResource("stand-in template", m_PartnerTemplate.m_nResourceIndex.val);
+
+    std::string s_StartText;
+
+    for (size_t i = 0; i < s_Starts.size(); ++i)
+        s_StartText += (i ? " " : "") + std::to_string(s_Starts[i]);
+
+    CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: %zu resources; packages start at %s", p_Phase, s_Resources->m_resources.size(), s_StartText.c_str());
 }
 
 void SdkWorld::OnSceneCleared() {
+    // The retire probe, when asked for, deletes before the game's clear what is otherwise left
+    // behind below (only deactivated, or not touched at all).
+    if (m_RetireProbe != RetireProbe::Off) {
+        RetireHelpersForProbe();
+
+        if (m_RetireProbe == RetireProbe::StandIn)
+            RetireStandInForProbe();
+    }
+
+    m_DestroyedItems.clear();
+
     // The scene owns every entity in it, including our stand-in. Deleting it here instead left the
     // game holding a freed actor (crash at +0x60a58c on Restart Mission, 3.280.0); see CrashGuards.
     // The "unseen" modifier is switched off (that ends its frame update, which otherwise ran on
@@ -231,6 +303,9 @@ void SdkWorld::OnSceneCleared() {
     if (m_Trace)
         m_Trace("scene: cleared");
 
+    // MITIGATION (see CrashGuards::RetireActor): the stand-in outlives the clear, and activated
+    // again it would publish the runtime id the clear is about to release.
+    CrashGuards::RetireActor(m_PartnerActor);
     m_Partner = {};
     m_PartnerAi = {};
     m_PartnerUnseen = {};
@@ -780,6 +855,9 @@ bool SdkWorld::UpdateSceneState() {
     m_InScene = true;
     m_SceneReadyAt = m_Now;
     LoadItemRepository();
+
+    // Looked for once, on a thread of its own: the interaction checks on destroyed items.
+    InteractionWatch::Start();
     return true;
 }
 
@@ -2384,6 +2462,177 @@ std::string SdkWorld::StandInTest(const std::string& p_What) {
         m_Partner.SetProperty("m_bVisible", false);
 
     return "standin " + p_What + ": " + DescribePartner();
+}
+
+namespace {
+// Its IActor's enable/disable (see StandInTest), when that still looks like a vtable into the game.
+bool DisableActor(ZActor* p_Actor) {
+    using Fn = void (*)(void*);
+    auto* s_Actor = reinterpret_cast<uint8_t*>(p_Actor) + 0x2E8;
+    void** s_Table = *reinterpret_cast<void***>(s_Actor);
+    const auto s_Base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    const auto* s_Nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(s_Base + reinterpret_cast<const IMAGE_DOS_HEADER*>(s_Base)->e_lfanew);
+    const uintptr_t s_End = s_Base + s_Nt->OptionalHeader.SizeOfImage;
+    const auto s_InImage = [&](const void* p_At) { return reinterpret_cast<uintptr_t>(p_At) >= s_Base && reinterpret_cast<uintptr_t>(p_At) < s_End; };
+
+    if (!s_InImage(s_Table) || !s_InImage(s_Table[2]))
+        return false;
+
+    reinterpret_cast<Fn>(s_Table[2])(s_Actor);
+    return true;
+}
+
+void DeleteEntity(ZEntityRef& p_Entity) {
+    if (p_Entity)
+        Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, p_Entity, {});
+
+    p_Entity = {};
+}
+}
+
+std::string SdkWorld::RetireProbeTest(const std::string& p_Arg) {
+    if (p_Arg == "helpers")
+        m_RetireProbe = RetireProbe::Helpers;
+    else if (p_Arg == "standin")
+        m_RetireProbe = RetireProbe::StandIn;
+    else if (p_Arg == "off")
+        m_RetireProbe = RetireProbe::Off;
+    else if (p_Arg != "status")
+        return "retire: helpers|standin|off|status";
+
+    if (p_Arg != "status")
+        CoopLog::Fmt(coop::LogLevel::Warn, "probe", "retire probe %s", p_Arg == "off" ? "off" : ("armed: " + p_Arg + " at each scene clear").c_str());
+
+    const char* s_Mode = m_RetireProbe == RetireProbe::Off ? "off" : m_RetireProbe == RetireProbe::Helpers ? "helpers" : "standin";
+    char s_Last[160] = "none";
+
+    if (!m_RetireDone.empty())
+        std::snprintf(s_Last, sizeof(s_Last), "%s, %.0f s ago", m_RetireDone.c_str(), m_Now - m_RetireDoneAt);
+
+    char s_Text[320];
+    std::snprintf(s_Text, sizeof(s_Text), "retire: %s; last delete %s; stand-in %s, AI %d, unseen %d, body unseen %zu, steering %d",
+        s_Mode, s_Last, m_PartnerActor ? "here" : "none", m_PartnerAi ? 1 : 0, m_PartnerUnseen ? 1 : 0, m_BodyUnseen.size(),
+        m_Puppet.Attached() ? 1 : 0);
+    return s_Text;
+}
+
+void SdkWorld::OnRestartIntent() {
+    if (m_RetireProbe != RetireProbe::StandIn || !m_PartnerActor)
+        return;
+
+    // Disabled as level scripts do it, so the actor manager has a frame or two to take it out of
+    // its lists before the clear deletes it.
+    const bool s_Was = m_PartnerActor->m_bEnabled;
+    const bool s_Done = s_Was && DisableActor(m_PartnerActor);
+    m_RetireDisabledAt = s_Done ? m_Now : -1.0;
+    CoopLog::Fmt(coop::LogLevel::Warn, "probe", "restart intent: stand-in %p ID %d %s", static_cast<void*>(m_PartnerActor),
+        CrashGuards::RuntimeIdOf(m_PartnerActor), !s_Was ? "already disabled" : s_Done ? "disabled" : "could not be disabled (IActor not found)");
+}
+
+void SdkWorld::RetireHelpersForProbe() {
+    // Each step is logged before it runs: a crash report's black box then names the one it died in.
+    const auto s_Step = [](const char* p_What) { CoopLog::Fmt(coop::LogLevel::Warn, "probe", "%s", p_What); };
+    int s_Deleted = 0;
+
+    if (m_PartnerAi) {
+        s_Step("AI modifier: letting go of the stand-in, switching off, deleting");
+        m_PartnerAi.SetProperty("m_pActor", TEntityRef<IActor>());
+
+        if (auto* s_Entity = m_PartnerAi.GetEntity())
+            s_Entity->Deactivate(0);
+
+        DeleteEntity(m_PartnerAi);
+        ++s_Deleted;
+    }
+
+    const auto s_RetireUnseen = [&](ZEntityRef& p_Unseen) {
+        if (auto* s_Entity = p_Unseen ? p_Unseen.GetEntity() : nullptr) {
+            s_Entity->Deactivate(0);
+            p_Unseen.SetProperty("m_rActor", TEntityRef<ZActor>());
+            ++s_Deleted;
+        }
+
+        DeleteEntity(p_Unseen);
+    };
+
+    if (m_PartnerUnseen) {
+        s_Step("unseen modifier: switching off, letting go of the stand-in, deleting");
+        s_RetireUnseen(m_PartnerUnseen);
+    }
+
+    if (!m_BodyUnseen.empty()) {
+        s_Step("body unseen modifiers: switching off, letting go, deleting");
+
+        for (auto& [s_Id, s_Unseen] : m_BodyUnseen)
+            s_RetireUnseen(s_Unseen);
+
+        m_BodyUnseen.clear();
+    }
+
+    s_Step("steering helpers: letting go of the stand-in, switching off, deleting");
+    s_Deleted += m_Puppet.Retire();
+
+    TraceSceneLifetime("probe: helpers deleted");
+    s_Step("releasing the helper factories");
+    m_AiFactories.reset();
+    m_UnseenFactories.reset();
+    m_Puppet.ReleaseFactories();
+    TraceSceneLifetime("probe: factories released");
+
+    m_RetireDone = std::to_string(s_Deleted) + " helpers and their factories";
+    m_RetireDoneAt = m_Now;
+    m_RetireReported = 0;
+    CoopLog::Fmt(coop::LogLevel::Warn, "probe", "deleted %d helpers and released their factories before the scene clear", s_Deleted);
+}
+
+void SdkWorld::RetireStandInForProbe() {
+    if (!m_Partner || !m_PartnerActor) {
+        CoopLog::Fmt(coop::LogLevel::Warn, "probe", "no stand-in to delete");
+        return;
+    }
+
+    const auto s_Step = [](const char* p_What) { CoopLog::Fmt(coop::LogLevel::Warn, "probe", "%s", p_What); };
+    CoopLog::Fmt(coop::LogLevel::Warn, "probe", "stand-in %p ID %d enabled %d, disabled %s", static_cast<void*>(m_PartnerActor),
+        CrashGuards::RuntimeIdOf(m_PartnerActor), m_PartnerActor->m_bEnabled ? 1 : 0,
+        m_RetireDisabledAt < 0.0 ? "not before the clear" : (std::to_string(m_Now - m_RetireDisabledAt) + " s before the clear").c_str());
+
+    // What it holds goes first, as the SDK's editor destroys a tree's items before deleting it.
+    s_Step("stand-in: destroying its items");
+    for (auto& s_Slot : m_StandInSlots)
+        DropStandInItem(s_Slot);
+
+    // Nothing of the mod's reads it after this.
+    s_Step("stand-in: the mod lets go of it");
+    PoseHook::SetWatched({});
+    PoseHook::SetSource(nullptr);
+    PoseHook::SetTarget(nullptr);
+    PoseHook::ClearTargetPose();
+    PoseHook::SetSource(nullptr, 1);
+    PoseHook::ClearExtraPoses();
+    CrashGuards::SetKnowledge(nullptr);
+    CrashGuards::ForgetActor(m_PartnerActor);
+
+    s_Step("stand-in: deleting");
+    DeleteEntity(m_Partner);
+    m_PartnerActor = nullptr;
+    m_RigBody = m_RigAnimator = m_RigSkeleton = nullptr;
+    m_RetireDisabledAt = -1.0;
+
+    m_RetireDone += ", the stand-in";
+    CoopLog::Fmt(coop::LogLevel::Warn, "probe", "deleted the stand-in before the scene clear");
+}
+
+void SdkWorld::UpdateRetireProbe() {
+    // Survived for a second, ten and a minute, with what the guards saw meanwhile.
+    constexpr double c_Marks[] = { 1.0, 10.0, 60.0 };
+
+    if (m_RetireDoneAt < 0.0 || m_RetireReported >= static_cast<int>(std::size(c_Marks)) || m_Now - m_RetireDoneAt < c_Marks[m_RetireReported])
+        return;
+
+    CoopLog::Fmt(coop::LogLevel::Warn, "probe", "the game ran on %.0f s after deleting %s (in a mission %d; guard 4 %u, NPC scan %u, retired activations stopped %u)",
+        c_Marks[m_RetireReported], m_RetireDone.c_str(), m_InScene ? 1 : 0, CrashGuards::EmptySlots(), CrashGuards::EmptyNpcCandidates(),
+        CrashGuards::BlockedActivates());
+    ++m_RetireReported;
 }
 
 bool SdkWorld::GetLocalSkeleton(std::vector<int16_t>& p_Out) {
@@ -4287,9 +4536,7 @@ void SdkWorld::OnCopyCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item) {
 
     if (s_It == m_Copies.end() || !p_Item.m_entityRef) {
         // Given up on meanwhile: not left lying at the world's origin.
-        if (p_Item.m_entityRef && Globals::WorldInventory)
-            Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
-
+        DestroyItemWatched(p_Item, "a partner item copy given up on");
         return;
     }
 
@@ -4338,9 +4585,7 @@ void SdkWorld::RemoveCopy(uint64_t p_Id) {
         // Not if our 47 has it now: then it is ours.
         if (auto* s_Item = s_It->second.item.QueryInterface<ZHM5Item>(); s_Item && !Owner47().Has(s_Item->m_pOwner)) {
             SetItemShown(s_Item, s_It->second.item, false);
-
-            if (Globals::WorldInventory)
-                Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, TEntityRef<IItemBase>(s_It->second.item));
+            DestroyItemWatched(TEntityRef<IItemBase>(s_It->second.item), "a partner item copy");
         }
     }
 
@@ -5880,11 +6125,112 @@ int SdkWorld::ForgetStandInItem(const ZEntityRef& p_Item) {
     return ForgetItemRaw(s_Handler->m_pAttachmentHandler, reinterpret_cast<void**>(&s_Handler->m_rMainWeapon), 3, RawEntity(p_Item));
 }
 
+namespace {
+// The root and every entity its blueprints made under it (the item's subactions among them), as
+// the SDK's editor collects a tree before deleting it. Sixteen levels and 4096 entities at most.
+std::unordered_set<const void*> EntityTree(const ZEntityRef& p_Root) {
+    std::unordered_set<const void*> s_Tree;
+
+    if (!p_Root)
+        return s_Tree;
+
+    s_Tree.insert(p_Root.m_pObj);
+    struct Level { ZEntityBlueprintFactoryBase* factory; ZEntityRef root; int depth; };
+    std::vector<Level> s_Queue;
+
+    if (auto* s_Factory = p_Root.GetBlueprintFactory())
+        s_Queue.push_back({ s_Factory, p_Root, 0 });
+
+    for (size_t q = 0; q < s_Queue.size() && s_Tree.size() < 4096; ++q) {
+        const auto [s_Factory, s_Root, s_Depth] = s_Queue[q];
+
+        for (int64_t i = 0; i < s_Factory->GetSubEntitiesCount() && s_Tree.size() < 4096; ++i) {
+            const ZEntityRef s_Sub = s_Factory->GetSubEntity(s_Root.m_pObj, static_cast<int>(i));
+            const void* s_Type = nullptr;
+
+            // Not created in the game, or an aspect with no entity at its address.
+            if (!s_Sub.m_pObj || !InteractionWatch::ReadPointer(s_Sub.m_pObj, s_Type) ||
+                reinterpret_cast<uintptr_t>(s_Type) < 0x10000 || reinterpret_cast<uintptr_t>(s_Type) > 0x7FFFFFFFFFFF)
+                continue;
+
+            if (!s_Tree.insert(s_Sub.m_pObj).second)
+                continue;
+
+            if (auto* s_SubFactory = s_Factory->GetSubEntityBlueprint(static_cast<int>(i));
+                s_SubFactory && s_SubFactory != s_Factory && s_Depth < 16)
+                s_Queue.push_back({ s_SubFactory, s_Sub, s_Depth + 1 });
+        }
+    }
+
+    return s_Tree;
+}
+}
+
+void SdkWorld::DestroyItemWatched(const TEntityRef<IItemBase>& p_Item, const char* p_Why) {
+    if (!p_Item.m_entityRef || !Globals::WorldInventory)
+        return;
+
+    if (InteractionWatch::Ready() != InteractionWatch::State::Found) {
+        Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
+        return;
+    }
+
+    auto s_Tree = EntityTree(p_Item.m_entityRef);
+    const auto s_Before = InteractionWatch::Referencing(s_Tree);
+    Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
+
+    if (!s_Before.ok)
+        return;
+
+    const auto s_After = InteractionWatch::Referencing(s_Tree);
+    CoopLog::Fmt(coop::LogLevel::Debug, "interact", "%s destroyed (%zu entities): %zu of %zu interactions named them before, %zu after",
+        p_Why, s_Tree.size(), s_Before.referencing, s_Before.entries, s_After.referencing);
+
+    // The manager drops them on its next rebuild, or reads them freed: looked at again later.
+    if (s_Before.referencing || s_After.referencing)
+        m_DestroyedItems.push_back({ std::move(s_Tree), p_Why, m_Now, 0 });
+}
+
+void SdkWorld::UpdateInteractionWatch() {
+    // Said once, when the search started at the first mission is done.
+    if (!m_InteractionWatchTold && InteractionWatch::Ready() >= InteractionWatch::State::Found) {
+        m_InteractionWatchTold = true;
+
+        if (InteractionWatch::Ready() == InteractionWatch::State::Found)
+            CoopLog::Fmt(coop::LogLevel::Info, "interact", "interaction manager found at HITMAN3+0x%llx: destroyed items are checked",
+                static_cast<unsigned long long>(InteractionWatch::Offset()));
+        else
+            CoopLog::Fmt(coop::LogLevel::Info, "interact", "interaction manager not found (or not readable) in this game build: destroyed items aren't checked");
+    }
+
+    for (auto s_It = m_DestroyedItems.begin(); s_It != m_DestroyedItems.end();) {
+        // On a later frame, then 2 s later.
+        const bool s_Due = (s_It->checks == 0 && m_Now > s_It->at) || m_Now - s_It->at >= 2.0;
+
+        if (!s_Due) {
+            ++s_It;
+            continue;
+        }
+
+        const auto s_Count = InteractionWatch::Referencing(s_It->tree);
+        const bool s_Last = s_It->checks > 0;
+
+        if (s_Count.ok && (s_Count.referencing || s_Last))
+            CoopLog::Fmt(s_Count.referencing && s_Last ? coop::LogLevel::Warn : coop::LogLevel::Debug, "interact",
+                "%s destroyed %.1f s ago: %zu of %zu interactions still name its entities%s", s_It->why.c_str(), m_Now - s_It->at,
+                s_Count.referencing, s_Count.entries,
+                s_Count.referencing && s_Last ? " (the manager may read them freed, unless a new entity took the address)" : "");
+
+        ++s_It->checks;
+        s_It = s_Last || !s_Count.ok ? m_DestroyedItems.erase(s_It) : std::next(s_It);
+    }
+}
+
 void SdkWorld::DropStandInItem(StandInSlot& p_Slot) {
     if (p_Slot.item && m_PartnerActor) {
         m_PartnerActor->ReleaseItem(p_Slot.item, false);
         const int s_Forgotten = ForgetStandInItem(p_Slot.item.m_entityRef);
-        Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, TEntityRef<IItemBase>(p_Slot.item.m_entityRef));
+        DestroyItemWatched(TEntityRef<IItemBase>(p_Slot.item.m_entityRef), "the stand-in's item");
         BlackBox::Note("standin", "item %s taken (%d stale refs cleared%s)", p_Slot.shown.c_str(), s_Forgotten,
             s_Forgotten < 0 ? ": layout not as expected" : "");
         m_StandInChangedAt = m_Now;
@@ -5976,8 +6322,8 @@ void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_I
             }
             s_Slot->shown.clear();
         }
-        if (p_Item.m_entityRef && Globals::WorldInventory)
-            Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
+        // Given up on (or the stand-in gone): not left lying at the world's origin.
+        DestroyItemWatched(p_Item, "a stand-in item given up on");
         return;
     }
 

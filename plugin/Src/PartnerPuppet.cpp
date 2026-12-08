@@ -225,6 +225,37 @@ void PartnerPuppet::Detach() {
     m_Attached = false;
 }
 
+int PartnerPuppet::Retire() {
+    // As a level script would let go of an actor: the promoters and the look-at stop naming it.
+    for (auto& s_Slot : m_Slots)
+        if (s_Slot.promoter)
+            SetTyped(s_Slot.promoter, "m_pActor", "TEntityRef<IActor>", TEntityRef<IActor>());
+
+    if (m_LookAt)
+        SetTyped(m_LookAt, "m_aActors", "TArray<TEntityRef<ZActor>>", TArray<TEntityRef<ZActor>>());
+
+    int s_Count = 0;
+    const auto Deactivate = [&](ZEntityRef& p_Entity) {
+        if (auto* s_Entity = p_Entity ? p_Entity.GetEntity() : nullptr) {
+            s_Entity->Deactivate(0);
+            ++s_Count;
+        }
+    };
+
+    Deactivate(m_LookAt);
+    Deactivate(m_LookTarget);
+
+    for (auto& s_Slot : m_Slots) {
+        Deactivate(s_Slot.promoter);
+        Deactivate(s_Slot.patrol);
+        Deactivate(s_Slot.target);
+    }
+
+    Detach();
+    m_Paused = false;
+    return s_Count;
+}
+
 void PartnerPuppet::Pause() {
     if (!m_Attached || m_Paused)
         return;
@@ -255,6 +286,18 @@ bool PartnerPuppet::RetireFactories(uint64_t p_CurrentScene, bool p_SceneAllocat
     m_Factories.reset();
     m_LastReport.clear();
     return true;
+}
+
+std::vector<std::pair<const char*, int>> PartnerPuppet::FactoryIndices() const {
+    if (!m_Factories)
+        return {};
+
+    return {
+        { "steering spatial factory", m_Factories->spatial.m_nResourceIndex.val },
+        { "steering patrol factory", m_Factories->patrol.m_nResourceIndex.val },
+        { "steering promoter factory", m_Factories->promoter.m_nResourceIndex.val },
+        { "steering look-at factory", m_Factories->lookAt.m_nResourceIndex.val },
+    };
 }
 
 bool PartnerPuppet::Steer(

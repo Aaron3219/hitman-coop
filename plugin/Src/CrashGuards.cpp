@@ -38,6 +38,9 @@ namespace {
         // tried when the first doesn't match, with its own length.
         const char* altPattern = nullptr;
         size_t altLength = 0;
+        // The alternative is ZActor::Activate's entry (3.300.0): retired stand-ins are stopped there.
+        bool altIsActivate = false;
+        bool retiredCheck = false; // installed with the retired stand-in check
         uintptr_t at = 0;
         std::vector<uint8_t> original; // what was there, and what Uninstall puts back
         bool applied = false;
@@ -50,8 +53,12 @@ namespace {
         // 3.300.0 (+0x14c1c0): push rbx; push rsi; push rdi; sub rsp,..; xor esi,esi; mov ebx,edx;
         // cmp dword ptr [rcx+<runtime id>],-1; mov rdi,rcx. Unguarded there, a restart crashed in it
         // reading the torn-down stand-in's animated actor (+0x14c859, [rbx+0xd8], rbx = 0).
+        // MITIGATION there, until the mod retires its stand-in itself: a stand-in retired at a scene
+        // clear is not activated again (see RetireActor). Deactivate releases its runtime id but
+        // leaves it on the actor; activated again, the game reused that id and published it with an
+        // empty manager slot (crashes at +0x43d823 and +0x306e4e on Restart Mission, 3.300.0).
         { "restart guard 2", "40 53 56 57 48 81 EC ?? ?? 00 00 48 8B F9 E8 ?? ?? ?? ?? 8B 87 ?? ?? 00 00 48 8D 1D", 14, Kind::Return,
-          "40 53 56 57 48 81 EC ?? ?? 00 00 33 F6 8B DA 83 B9 ?? ?? 00 00 FF 48 8B F9", 15 },
+          "40 53 56 57 48 81 EC ?? ?? 00 00 33 F6 8B DA 83 B9 ?? ?? 00 00 FF 48 8B F9", 15, true },
         // mov rcx,[rdi+<anim>]; mov dl,1; mov rcx,[rcx+..]; call .. (+0x16acb9)
         { "restart guard 3", "48 8B 8F ?? ?? 00 00 B2 01 48 8B 49 ?? E8 ?? ?? ?? ?? 8B 97 ?? ?? 00 00 48 8D 0D", 18, Kind::SkipCall },
         // In Speak (ZActor's ICharacterSpeakController vtable slot 6, the only caller of the
@@ -110,6 +117,12 @@ namespace {
     constexpr size_t c_MaxGuarded = 16;
     std::atomic<void*> g_Guarded[c_MaxGuarded + 1] {};
     size_t g_GuardedNext = 0;
+    // Stand-ins a scene clear left behind (RetireActor). Null-terminated; written by the game thread only.
+    CrashGuards::RetiredActor g_Retired[c_MaxGuarded + 1] {};
+    size_t g_RetiredNext = 0;
+    uint32_t g_RetiredIdOffset = 0; // ZActor's runtime id, from restart guard 2's 3.300.0 pattern
+    std::atomic<uint32_t> g_BlockedActivates = 0;
+    std::atomic<uint64_t> g_BlockedCallers[CrashGuards::c_BlockedCallers] {};
     std::atomic<void*> g_Knowledge = nullptr;
     // The AI records whose reasoning is skipped: the stand-in's and the partner's NPCs here
     // (puppets). Null-terminated, rebuilt into the spare buffer and swapped in, so the stub (on
@@ -386,6 +399,10 @@ size_t CrashGuards::PuppetCount() {
 }
 
 void CrashGuards::SetActor(void* p_Actor) {
+    // A new stand-in where a retired one was: that one was freed, this one must activate.
+    if (p_Actor)
+        ForgetRetired(g_Retired, c_MaxGuarded, p_Actor);
+
     g_Actor = p_Actor;
 
     if (p_Actor) {
@@ -444,6 +461,75 @@ int32_t CrashGuards::AlertFloor(const void* p_Knowledge) {
 
 uint32_t CrashGuards::SkippedThinks() { return g_SkippedThinks; }
 
+int32_t CrashGuards::RuntimeIdOf(const void* p_Actor) {
+    if (!p_Actor || !g_RetiredIdOffset)
+        return -1;
+
+    int32_t s_Id = -1;
+    std::memcpy(&s_Id, static_cast<const uint8_t*>(p_Actor) + g_RetiredIdOffset, sizeof(s_Id));
+    return s_Id;
+}
+
+void CrashGuards::RetireActor(void* p_Actor) {
+    // Read while the actor is still active: the clear that follows releases this id.
+    AddRetired(g_Retired, c_MaxGuarded, g_RetiredNext, p_Actor, RuntimeIdOf(p_Actor));
+}
+
+void CrashGuards::ForgetActor(void* p_Actor) {
+    if (!p_Actor)
+        return;
+
+    ForgetRetired(g_Retired, c_MaxGuarded, p_Actor);
+    ForgetIn(g_Guarded, c_MaxGuarded, p_Actor);
+
+    void* s_Current = p_Actor;
+
+    if (g_Actor.compare_exchange_strong(s_Current, nullptr))
+        g_Speaker = nullptr;
+}
+
+void CrashGuards::ForgetRetiredActors() {
+    for (size_t i = 0; i < c_MaxGuarded && g_Retired[i].actor; ++i)
+        g_Retired[i].actor = c_Forgotten;
+}
+
+std::vector<std::pair<void*, int32_t>> CrashGuards::RetiredActors() {
+    std::vector<std::pair<void*, int32_t>> s_Out;
+
+    for (size_t i = 0; i < c_MaxGuarded && g_Retired[i].actor; ++i)
+        if (void* s_Actor = g_Retired[i].actor; s_Actor != c_Forgotten)
+            s_Out.emplace_back(s_Actor, static_cast<int32_t>(g_Retired[i].id.load()));
+
+    return s_Out;
+}
+
+uint32_t CrashGuards::BlockedActivates() { return g_BlockedActivates; }
+
+std::vector<uintptr_t> CrashGuards::BlockedCallers(uint32_t p_From, uint32_t p_To) {
+    std::vector<uintptr_t> s_Out;
+    uintptr_t s_From = 0, s_To = 0;
+    TextRange(s_From, s_To);
+    const auto s_Base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+
+    // Only the last c_BlockedCallers are kept. 0: not in the game's code (or not written yet).
+    if (p_To - p_From > c_BlockedCallers)
+        p_From = p_To - static_cast<uint32_t>(c_BlockedCallers);
+
+    for (uint32_t i = p_From; i < p_To; ++i) {
+        const uint64_t s_At = g_BlockedCallers[i % c_BlockedCallers];
+        s_Out.push_back(s_At >= s_From && s_At < s_To ? static_cast<uintptr_t>(s_At - s_Base) : 0);
+    }
+
+    return s_Out;
+}
+
+bool CrashGuards::RetiredCheckOn() {
+    for (const auto& s_Patch : g_Patches)
+        if (s_Patch.retiredCheck && s_Patch.applied)
+            return true;
+
+    return false;
+}
 uint32_t CrashGuards::EmptySlots() { return g_EmptySlots; }
 uint32_t CrashGuards::EmptyNpcCandidates() { return g_EmptyNpcCandidates; }
 
@@ -555,6 +641,77 @@ std::vector<uint8_t> CrashGuards::BuildNpcCandidateGuard(std::span<const uint8_t
     return s_Stub;
 }
 
+std::vector<uint8_t> CrashGuards::BuildRetiredActivateCheck(const RetiredActor* p_Retired, std::atomic<uint32_t>& p_Blocked,
+    std::atomic<uint64_t>* p_Callers, uint32_t p_RuntimeIdOffset) {
+    static_assert(std::atomic<void*>::is_always_lock_free && sizeof(std::atomic<void*>) == sizeof(void*));
+    static_assert(std::atomic<int64_t>::is_always_lock_free && sizeof(std::atomic<int64_t>) == sizeof(int64_t));
+    static_assert(std::atomic<uint32_t>::is_always_lock_free && sizeof(std::atomic<uint32_t>) == sizeof(uint32_t));
+    static_assert(std::atomic<uint64_t>::is_always_lock_free && sizeof(std::atomic<uint64_t>) == sizeof(uint64_t));
+    static_assert(c_BlockedCallers == 8); // the and ecx,7 below
+
+    if (!p_Retired || !p_Callers || p_RuntimeIdOffset == 0 || p_RuntimeIdOffset > 0x4000)
+        return {};
+
+    std::vector<uint8_t> s_Code;
+    Emit(s_Code, { 0x48, 0xB8 });                   // mov rax,p_Retired
+    Emit64(s_Code, reinterpret_cast<uint64_t>(p_Retired));
+    // next:
+    Emit(s_Code, { 0x48, 0x83, 0x38, 0x00 });       // cmp qword ptr [rax],0
+    Emit(s_Code, { 0x74, 0x41 });                   // je none (65 bytes on)
+    Emit(s_Code, { 0x48, 0x39, 0x08 });             // cmp [rax],rcx
+    Emit(s_Code, { 0x74, 0x06 });                   // je found (4+2 bytes on)
+    Emit(s_Code, { 0x48, 0x83, 0xC0, 0x10 });       // add rax,16
+    Emit(s_Code, { 0xEB, 0xEF });                   // jmp next (back 17 bytes)
+    // found: another actor built at the same address later has no id or another one
+    Emit(s_Code, { 0x8B, 0x40, 0x08 });             // mov eax,[rax+8]
+    Emit(s_Code, { 0x39, 0x81 });                   // cmp [rcx+<runtime id>],eax
+    Emit32(s_Code, p_RuntimeIdOffset);
+    Emit(s_Code, { 0x75, 0x2B });                   // jne none (43 bytes on)
+    Emit(s_Code, { 0x48, 0xB8 });                   // mov rax,&p_Blocked
+    Emit64(s_Code, reinterpret_cast<uint64_t>(&p_Blocked));
+    Emit(s_Code, { 0xB9, 0x01, 0x00, 0x00, 0x00 }); // mov ecx,1
+    Emit(s_Code, { 0xF0, 0x0F, 0xC1, 0x08 });       // lock xadd [rax],ecx: ecx = the count before
+    Emit(s_Code, { 0x83, 0xE1, 0x07 });             // and ecx,7
+    Emit(s_Code, { 0x48, 0x8B, 0x14, 0x24 });       // mov rdx,[rsp]: who called Activate
+    Emit(s_Code, { 0x48, 0xB8 });                   // mov rax,p_Callers
+    Emit64(s_Code, reinterpret_cast<uint64_t>(p_Callers));
+    Emit(s_Code, { 0x48, 0x89, 0x14, 0xC8 });       // mov [rax+rcx*8],rdx
+    Emit(s_Code, { 0x31, 0xC0 });                   // xor eax,eax
+    Emit(s_Code, { 0xC3 });                         // ret
+    // none:
+    return s_Code;
+}
+
+void CrashGuards::AddRetired(RetiredActor* p_List, std::size_t p_Capacity, std::size_t& p_Next, void* p_Actor, int64_t p_Id) {
+    if (!p_Actor || p_Id < 0 || p_Capacity == 0)
+        return;
+
+    ForgetRetired(p_List, p_Capacity, p_Actor);
+
+    // Never cleared: a reader on another thread always finds a terminated list. The entry stops
+    // matching before its id changes, and the new actor goes in last.
+    auto& s_Entry = p_List[p_Next % p_Capacity];
+
+    if (s_Entry.actor)
+        s_Entry.actor = c_Forgotten;
+
+    s_Entry.id = p_Id;
+    s_Entry.actor = p_Actor;
+    ++p_Next;
+}
+
+void CrashGuards::ForgetRetired(RetiredActor* p_List, std::size_t p_Capacity, void* p_Actor) {
+    for (std::size_t i = 0; i < p_Capacity && p_List[i].actor; ++i)
+        if (p_List[i].actor == p_Actor)
+            p_List[i].actor = c_Forgotten;
+}
+
+void CrashGuards::ForgetIn(std::atomic<void*>* p_List, std::size_t p_Capacity, void* p_Actor) {
+    for (std::size_t i = 0; i < p_Capacity && p_List[i]; ++i)
+        if (p_List[i] == p_Actor)
+            p_List[i] = c_Forgotten;
+}
+
 std::vector<uintptr_t> CrashGuards::FindAll(const char* p_Pattern) {
     std::vector<uintptr_t> s_Found;
     uintptr_t s_From = 0, s_To = 0;
@@ -581,6 +738,7 @@ std::string CrashGuards::Report() {
     for (const auto& s_Patch : g_Patches)
         s_Out += std::string(s_Out.empty() ? "" : ", ") + s_Patch.name + (s_Patch.applied ? " on" : " not found");
 
+    s_Out += RetiredCheckOn() ? ", retired stand-ins kept off" : ", retired stand-ins not covered";
     s_Out += g_TensionOffset ? ", alert levels on" : ", alert levels not found";
     s_Out += g_Units && g_RuntimeIdOffset ? ", AI records on" : ", AI records not found";
     return s_Out;
@@ -626,9 +784,11 @@ int CrashGuards::Install() {
 
         // Each on its own: a place a build doesn't have (or has twice) leaves only that one out.
         uintptr_t s_At = FindUnique(s_Patch.pattern, s_From, s_To);
+        bool s_Alt = false;
 
         if (!s_At && s_Patch.altPattern) {
             s_At = FindUnique(s_Patch.altPattern, s_From, s_To);
+            s_Alt = s_At != 0;
 
             if (s_At)
                 s_Patch.length = s_Patch.altLength;
@@ -649,6 +809,13 @@ int CrashGuards::Install() {
 
             if (!g_AnimOffset)
                 continue;
+
+            // At Activate's entry the pattern's own cmp [rcx+<runtime id>],-1 gives the id's offset.
+            // Without it the guard is still installed, just without the retired check.
+            if (s_Alt && s_Patch.altIsActivate) {
+                s_Stub = BuildRetiredActivateCheck(g_Retired, g_BlockedActivates, g_BlockedCallers, U32(s_At + 17));
+                s_Patch.retiredCheck = !s_Stub.empty();
+            }
 
             EmitIsGuardedAndDead(s_Stub, false);
             Emit(s_Stub, { 0x75, 0x03 });       // jne: run the original
@@ -759,6 +926,9 @@ int CrashGuards::Install() {
         if (Write(s_At, s_Jump)) {
             s_Patch.applied = true;
             ++g_Applied;
+
+            if (s_Patch.retiredCheck)
+                g_RetiredIdOffset = U32(s_At + 17);
         }
 
         s_Offset += (s_Stub.size() + 15) & ~size_t(15);

@@ -53,6 +53,27 @@ namespace CrashGuards {
     uint32_t MutedLines();
     uint32_t AllLines(); // lines spoken by any actor (test)
     uint32_t SkippedThinks();
+    // The stand-in a scene clear leaves behind (the mod doesn't delete it yet), with the runtime id it
+    // holds then. MITIGATION: on 3.300.0, restart guard 2 then stops ZActor::Activate for it while it
+    // still holds that id (the clear releases it, Activate would publish it again with an empty
+    // manager slot). The actor itself still outlives the clear and a later stand-in can be given
+    // the same id: the cause is that nothing retires it natively, which needs a verified delete
+    // order first. The last 16 are kept, until another mission is loaded (ForgetRetiredActors) or
+    // a new stand-in is set at the same address: a freed actor's address and id are handed out again.
+    void RetireActor(void* p_Actor);
+    void ForgetRetiredActors();
+    // The mod deleted this actor: no guard or check matches it any more.
+    void ForgetActor(void* p_Actor);
+    // The retired stand-ins with the ids they were retired with (diagnostics).
+    std::vector<std::pair<void*, int32_t>> RetiredActors();
+    // An actor's runtime id, -1 if unknown (read at the offset restart guard 2's pattern names).
+    int32_t RuntimeIdOf(const void* p_Actor);
+    // How often a retired stand-in was kept from activating, and whether that check is installed.
+    uint32_t BlockedActivates();
+    // Who called Activate for blocked calls p_From..p_To-1 (counted by BlockedActivates), as offsets
+    // into HITMAN3.exe. Only the last eight are kept.
+    std::vector<uintptr_t> BlockedCallers(uint32_t p_From, uint32_t p_To);
+    bool RetiredCheckOn();
     // Restart guard 4: how often the game asked the actor manager for an actor it no longer has.
     uint32_t EmptySlots();
     // Player NPC scan: how many candidates referred to an empty actor-manager slot.

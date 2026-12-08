@@ -4,6 +4,8 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "coop/Protocol.h"
 
@@ -44,7 +46,16 @@ public:
     }
     // The scene was unloaded and took the helper entities with it.
     void Forget();
+    // The retire probe (SdkWorld): the helpers let go of the actor and are switched off, then
+    // deleted. Returns how many were deleted. ReleaseFactories drops the helper classes.
+    int Retire();
+    void ReleaseFactories() {
+        m_Factories.reset();
+        m_LastReport.clear();
+    }
     bool RetireFactories(uint64_t p_CurrentScene, bool p_SceneAllocated);
+    // The helper classes' resource indices (-1 when not loaded), for the lifetime trace.
+    std::vector<std::pair<const char*, int>> FactoryIndices() const;
     bool Attached() const { return m_Attached; }
 
     void SetRepromoteEvery(double p_Seconds) { m_RepromoteEvery = p_Seconds; }

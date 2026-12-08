@@ -2261,8 +2261,8 @@ std::string HitmanCoop::Diagnostics(const coop::SessionStatus& p_Status) {
         s_Out << "Script sync: " << WorldScript::Describe() << "\n";
         s_Out << "NPC ids: " << m_World.DescribeNpcIds() << "\n";
         s_Out << "Game files: " << GameTweaks::State() << "\n";
-        std::snprintf(s_Line, sizeof(s_Line), "Flight recorder: %zu entries over %.0f s; crash reports name %zu of the mod's functions, %d faults caught, restart guard 4 stepped in %u times\n",
-            BlackBox::Count(), BlackBox::Span(), CrashTrace::SymbolCount(), CrashTrace::CaughtFaults(), CrashGuards::EmptySlots());
+        std::snprintf(s_Line, sizeof(s_Line), "Flight recorder: %zu entries over %.0f s; crash reports name %zu of the mod's functions, %d faults caught, restart guard 4 stepped in %u times, retired stand-ins kept from activating %u times\n",
+            BlackBox::Count(), BlackBox::Span(), CrashTrace::SymbolCount(), CrashTrace::CaughtFaults(), CrashGuards::EmptySlots(), CrashGuards::BlockedActivates());
         s_Out << s_Line;
     }
 

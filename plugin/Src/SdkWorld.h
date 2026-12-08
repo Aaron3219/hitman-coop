@@ -269,6 +269,19 @@ public:
     // Test channel: the stand-in's actor disabled or enabled the way level scripts do it
     // (ZActorPickerEffectState), or its geometry shown.
     std::string StandInTest(const std::string& p_What);
+    // Test channel: the retire probe, which tries the delete the root fix needs and logs each step
+    // (black box too), so a crash report names the step it died in. "helpers": at each scene clear,
+    // before the game's own, the stand-in's helper entities let go of it, are switched off and
+    // deleted, then their factories are released. "standin": that, then the stand-in is deleted
+    // too (disabled first on Restart Mission's ContractFailed, a moment before the clear). "off",
+    // "status". Armed until "off"; never on unless asked for.
+    std::string RetireProbeTest(const std::string& p_Arg);
+    // Restart Mission's ContractFailed: comes a frame or two before the scene is cleared.
+    void OnRestartIntent();
+    // Each frame: how long the game has run on since the probe's last delete.
+    void UpdateRetireProbe();
+    // Each frame: interactions still naming an item the mod destroyed (InteractionWatch.h).
+    void UpdateInteractionWatch();
     // Test channel: the next stand-in spawns without its behaviour tree (1), its HTN domain (2) or both (3).
     void SetBrainless(int p_Mask) { m_Brainless = p_Mask; }
     int m_Brainless = 0;
@@ -801,6 +814,25 @@ private:
     ZEntityRef m_PartnerAi;
     ZEntityRef m_PartnerUnseen;
     int m_LastStandInRuntimeId = -1; // kept through scene clear to identify the outgoing actor in tests
+    enum class RetireProbe { Off, Helpers, StandIn };
+    RetireProbe m_RetireProbe = RetireProbe::Off; // not reset with the scene: armed until "off"
+    double m_RetireDisabledAt = -1.0;             // the stand-in disabled at restart intent
+    double m_RetireDoneAt = -1.0;                 // the last probe delete
+    std::string m_RetireDone;
+    int m_RetireReported = 0;
+    void RetireHelpersForProbe();
+    void RetireStandInForProbe();
+    // Every item copy the mod destroys goes through here, so the interaction manager can be
+    // checked for entries still naming its entities: right after, a frame later and 2 s later.
+    void DestroyItemWatched(const TEntityRef<IItemBase>& p_Item, const char* p_Why);
+    struct DestroyedItem {
+        std::unordered_set<const void*> tree;
+        std::string why;
+        double at = 0.0;
+        int checks = 0;
+    };
+    std::vector<DestroyedItem> m_DestroyedItems;
+    bool m_InteractionWatchTold = false;
     // Keep the installed templates while the engine still owns an instance. A restart can
     // preserve instances through ClearScene, so clearing our own references is too early.
     struct QnFactories {
