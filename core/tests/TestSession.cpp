@@ -1614,6 +1614,36 @@ TEST(Session_LiveDialogueHasItsOwnWorldEventBudget) {
     CHECK(std::ranges::count(d.hostWorld.peerWorldEvents, "Coop_Voice:line") == 1);
 }
 
+TEST(Session_LateEquipmentSnapshotCannotUndoAnAttachmentChange) {
+    Duo d(72);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+
+    MsgPlayerState s_Drawn;
+    s_Drawn.equipment[Equipment_RightHand] = "weapon";
+    s_Drawn.equipment[Equipment_LeftHand] = "item";
+    d.net->config.minLatency = d.net->config.maxLatency = 0.4;
+    d.host.SetLocalPlayerState(s_Drawn);
+    d.Step(0.2);
+
+    auto s_Stowed = s_Drawn;
+    s_Stowed.equipment[Equipment_Back] = std::move(s_Stowed.equipment[Equipment_RightHand]);
+    s_Stowed.equipment[Equipment_RightHand].clear();
+    d.net->config.minLatency = d.net->config.maxLatency = 0.01;
+    d.host.SetLocalPlayerState(s_Stowed);
+    d.Step(0.19);
+    auto s_Peer = d.client.Status();
+    REQUIRE(s_Peer.peerStateKnown && s_Peer.peerState.equipment == s_Stowed.equipment);
+    CHECK(s_Peer.peerState.equipmentEpoch == s_Peer.epoch);
+
+    d.Step(0.2);
+    s_Peer = d.client.Status();
+    CHECK(s_Peer.stats.unreliableLate > 0);
+    CHECK(s_Peer.peerState.equipment == s_Stowed.equipment);
+}
+
 TEST(Session_ItemChangesReachPeer) {
     Duo d(30);
     d.HostLoads(c_Miami, 0);

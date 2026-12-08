@@ -1232,7 +1232,7 @@ void HitmanCoop::UpdatePlayerState() {
         s_State.flags |= coop::PlayerFlag_Away;
 
     s_State.colour = m_ColourSetting;
-    s_State.heldItem = m_World.LocalHeldItem();
+    s_State.equipment = m_World.LocalEquipment();
     m_Session->SetLocalPlayerState(s_State);
 }
 
@@ -1847,14 +1847,13 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     if (m_TailscaleCopied.exchange(false))
         m_World.Notify("Your Tailscale address is copied: send it to your partner, they JOIN with it.");
 
-    // What the partner holds, in the stand-in's hands (told on a change: the test channel's own stays).
-    {
-        const std::string s_Held = m_FrameStatus.synced && m_FrameStatus.peerStateKnown ? m_FrameStatus.peerState.heldItem : std::string();
-
-        if (s_Held != m_PartnerHeldTold) {
-            m_PartnerHeldTold = s_Held;
-            m_World.SetPartnerHeldItem(s_Held);
-        }
+    // Keep a test-channel attachment until a real equipment change arrives.
+    const coop::Equipment s_EmptyEquipment;
+    const auto& s_PeerEquipment = m_FrameStatus.synced && m_FrameStatus.peerStateKnown &&
+        m_FrameStatus.peerState.equipmentEpoch == m_FrameStatus.epoch ? m_FrameStatus.peerState.equipment : s_EmptyEquipment;
+    if (s_PeerEquipment != m_PartnerEquipment) {
+        m_PartnerEquipment = s_PeerEquipment;
+        m_World.SetPartnerEquipment(s_PeerEquipment);
     }
 
     m_World.UpdatePoses();

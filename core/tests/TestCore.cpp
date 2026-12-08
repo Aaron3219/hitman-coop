@@ -187,11 +187,14 @@ TEST(Protocol_RoundTripAll) {
         m.stats.challenges = 65535;
         m.colour = 0x3080FF;
         m.flags |= PlayerFlag_Away;
-        m.heldItem = "73875794-5A86-410E-84A4-1B5B2F7E5A54";
-        CHECK(Decode(Encode(m), o) && o == m && o.heldItem == m.heldItem);
-        m.heldItem = std::string(65, 'x'); // longer than any repository id
+        m.equipmentEpoch = 5;
+        m.equipment[Equipment_RightHand] = "73875794-5A86-410E-84A4-1B5B2F7E5A54";
+        m.equipment[Equipment_LeftHand] = "E2CA3A04-15D2-43CB-8F98-B8757E421D04";
+        m.equipment[Equipment_Back] = "5CC4D1EA-B4FA-4667-BA3A-B6E859F03059";
+        CHECK(Decode(Encode(m), o) && o == m);
+        m.equipment[Equipment_Rifle] = std::string(65, 'x'); // longer than any repository id
         CHECK(!Decode(Encode(m), o));
-        m.heldItem.clear();
+        m.equipment[Equipment_Rifle].clear();
         m.colour = 0x1000000;
         CHECK(!Decode(Encode(m), o));
         m.colour = 0;

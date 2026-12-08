@@ -595,7 +595,9 @@ void MsgPlayerState::Write(ByteWriter& w) const {
              stats.bodiesFound, stats.recorded, stats.challenges })
         w.U16(s_Value);
 
-    w.Str(heldItem);
+    w.U32(equipmentEpoch);
+    for (const auto& s_Item : equipment)
+        w.Str(s_Item);
 }
 
 bool MsgPlayerState::Read(ByteReader& r) {
@@ -607,8 +609,11 @@ bool MsgPlayerState::Read(ByteReader& r) {
         if (!r.U16(*s_Value))
             return false;
 
-    if (!r.Str(heldItem, 64))
+    if (!r.U32(equipmentEpoch))
         return false;
+    for (auto& s_Item : equipment)
+        if (!r.Str(s_Item, 64))
+            return false;
 
     if ((flags & ~(PlayerFlag_Trespassing | PlayerFlag_EvidenceGone | PlayerFlag_Away)) || threat >= Threat_Count || menu > 32 || colour > 0xFFFFFF)
         return r.Fail();

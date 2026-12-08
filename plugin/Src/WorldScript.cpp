@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -288,6 +289,12 @@ void WorldScript::StopPeerVoice(void* p_Object) {
     g_PeerVoices.erase(p_Object);
 }
 
+bool WorldScript::PeerVoiceActive(void* p_Object) {
+    std::lock_guard s_Lock(g_FiredMutex);
+    const auto s_Voice = g_PeerVoices.find(p_Object);
+    return s_Voice != g_PeerVoices.end() && GetTickCount64() < s_Voice->second.until;
+}
+
 bool WorldScript::BlocksPeerVoiceOutput(void* p_Object, uint32_t p_Pin) {
     const bool s_LineEnd = p_Pin == PinId("OnCompleted") || p_Pin == PinId("OnAborted");
     const bool s_LineStart = p_Pin == PinId("OnStart");
@@ -461,6 +468,24 @@ bool WorldScript::Decode(const std::string& p_Text, Fired& p_Out) {
     }
 
     p_Out = s_Fired;
+    return true;
+}
+
+std::string WorldScript::EncodeVoice(const VoiceCue& p_Cue) {
+    return Encode(p_Cue.pin) + " " + std::to_string(p_Cue.speaker);
+}
+
+bool WorldScript::DecodeVoice(const std::string& p_Text, VoiceCue& p_Out) {
+    const size_t s_Last = p_Text.rfind(' ');
+    if (s_Last == std::string::npos)
+        return false;
+    VoiceCue s_Cue;
+    const auto* s_End = p_Text.data() + p_Text.size();
+    const auto s_Speaker = std::from_chars(p_Text.data() + s_Last + 1, s_End, s_Cue.speaker);
+    if (s_Speaker.ec != std::errc() || s_Speaker.ptr != s_End ||
+        !Decode(p_Text.substr(0, s_Last), s_Cue.pin) || s_Cue.pin.kind != Value_None)
+        return false;
+    p_Out = s_Cue;
     return true;
 }
 

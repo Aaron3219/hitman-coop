@@ -659,9 +659,9 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
         else if (p_Command.rfind("hold", 0) == 0) {
             // hold <repository id>: the bot's 47 has that item in hand (the host's stand-in should too).
             MsgPlayerState s_State;
-            s_State.heldItem = p_Command.size() > 5 ? p_Command.substr(5) : std::string();
+            s_State.equipment[Equipment_RightHand] = p_Command.size() > 5 ? p_Command.substr(5) : std::string();
             s_Session.SetLocalPlayerState(s_State);
-            Log("Holding '%s'.", s_State.heldItem.c_str());
+            Log("Holding '%s'.", s_State.equipment[Equipment_RightHand].c_str());
         }
         else if (p_Command == "ping") {
             s_Session.SendMissionEvent("Coop_Ping", "");
@@ -1012,7 +1012,7 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
                 const auto& s_S = s_LastHostState;
                 Log("Host state: threat %u, menu %u, trespassing %d, kills %u (targets %u), knocked out %u, spotted %u, bodies %u, challenges %u, in hand '%s'",
                     s_S.threat, s_S.menu, (s_S.flags & PlayerFlag_Trespassing) ? 1 : 0, s_S.stats.kills, s_S.stats.targets,
-                    s_S.stats.knockouts, s_S.stats.spotted, s_S.stats.bodiesFound, s_S.stats.challenges, s_S.heldItem.c_str());
+                    s_S.stats.knockouts, s_S.stats.spotted, s_S.stats.bodiesFound, s_S.stats.challenges, s_S.equipment[Equipment_RightHand].c_str());
             }
 
             const uint8_t s_Stage = s_Status.peerBusy ? s_Status.peerBusyStage : static_cast<uint8_t>(LoadStage_None);

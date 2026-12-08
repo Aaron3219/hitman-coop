@@ -454,22 +454,17 @@ public:
     bool ApplyPeerBodyOutfitNow(const std::string& p_Text);
     std::vector<std::pair<double, std::string>> m_PendingBodyOutfits; // (until, text)
     void RetryPeerBodyOutfits();
-    // What the partner's 47 carries on its back (a rifle, a shotgun), on the stand-in's back.
-    void SetPartnerBackItem(const std::string& p_RepositoryId) { m_BackSlot.wanted = p_RepositoryId; }
     // An item the partner dropped that our game doesn't have (from their loadout, or one they
     // threw): a copy of it put where theirs lies. "id repositoryId x y z qx qy qz qw".
     bool SpawnPeerItem(const coop::ItemChange& p_Change);
     std::string ItemSyncTest() const;
     // The game set an actor's outfit (ZActor_SetOutfit, hooked): a body's, told to the partner.
     void OnActorOutfitSet(ZActor* p_Actor, ZGlobalOutfitKit* p_Kit, int32_t p_Charset, int32_t p_Variation, bool p_Nude);
-    // What the partner's 47 has in hand, in the stand-in's: a copy of it made here (by repository id)
-    // and given to the stand-in the way the game gives NPCs their items, in its right hand.
-    void SetPartnerHeldItem(const std::string& p_RepositoryId);
-    // What our own 47 has in hand: its repository id, empty if nothing.
-    std::string LocalHeldItem() const;
+    void SetPartnerEquipment(const coop::Equipment& p_Equipment);
+    const coop::Equipment& LocalEquipment() const;
     std::string HeldItemsTest() const;
     std::string StandInItemTest(const std::string& p_Arg);
-    // An item made for the stand-in to carry: in its right hand, or on its back.
+    // One cosmetic copy at each native attachment point.
     struct StandInSlot {
         std::string wanted;
         std::string shown; // what it carries, or was asked for (ticket pending)
@@ -478,11 +473,9 @@ public:
         double askedAt = -1.0;
         double failedAt = -100.0;
         std::string failedFor;
-        int attach = 0; // EAttachLocation
-        bool weapon = false;
+        std::optional<bool> weaponOverride;
     };
-    StandInSlot m_HandSlot;
-    StandInSlot m_BackSlot { .attach = 3 }; // eALBack
+    std::array<StandInSlot, coop::Equipment_Count> m_StandInSlots;
     // Where each puppet was last put (see SetNpcTransform), for the pose hook's world pins.
     struct NpcPin {
         void* animator = nullptr;
@@ -496,11 +489,14 @@ public:
     // The script sync (WorldScript.h): the level's interactions by their place in the scene.
     std::unordered_map<uint64_t, ZEntityRef> m_ScriptRefs;
     struct VoiceEmitter {
-        void* object;
+        ZEntityRef entity;
         bool narration;
+        int32_t handle = -1;
     };
     std::unordered_map<uint64_t, VoiceEmitter> m_VoiceEmitters;
+    uint32_t m_VoiceHandleOffset = 0;
     std::unordered_map<uint64_t, ZEntityRef> m_ObservedStages;
+    std::unordered_map<uint64_t, ZEntityRef> m_CompletedStepRoots;
     std::unordered_map<const void*, uint64_t> m_ItemSpawnerKeys;
     std::unordered_map<uint64_t, ZEntityRef> m_ItemSpawners;
     std::unordered_set<uint64_t> m_SpawnerPickups;
@@ -564,11 +560,11 @@ public:
     };
     std::deque<PendingMissionAction> m_PendingMissionActions;
     struct PendingVoice {
-        WorldScript::Fired pin;
+        WorldScript::VoiceCue cue;
         double until;
     };
     std::deque<PendingVoice> m_PendingVoices;
-    std::vector<WorldScript::Fired> m_OutgoingVoices;
+    std::vector<WorldScript::VoiceCue> m_OutgoingVoices;
     TResourcePtr<ZTemplateEntityFactory> m_ItemRepository;
     std::unordered_map<std::string, uint64_t> m_LocalQuestItems;
     std::unordered_map<std::string, uint64_t> m_ToldQuestItems;
@@ -582,7 +578,7 @@ public:
     void CompletePeerQuestPickup(const PendingMissionAction& p_Action);
     bool ApplyPeerQuestItem(PendingMissionAction& p_Action);
     void UpdateScriptSync();
-    bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring = false, bool p_Voice = false);
+    bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring = false, std::optional<uint64_t> p_VoiceSpeaker = std::nullopt);
     void QueuePeerMissionAction(const std::string& p_Name, const std::string& p_Data, bool p_Restoring);
     void UpdatePeerVoices();
     void UpdatePeerMissionActions();
@@ -593,17 +589,11 @@ public:
     double m_StandInChangedAt = -100.0; // the stand-in last shown, hidden or given an item (see UpdateRestart)
     int ForgetStandInItem(const ZEntityRef& p_Item);
     void UpdateStandInItem();
-    void UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where);
+    void UpdateStandInSlot(size_t p_Index);
     void DropStandInItem(StandInSlot& p_Slot);
-    void DropStandInItem() { DropStandInItem(m_HandSlot); }
     void OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item);
-    int m_StandInAttach = 0; // EAttachLocation (test: other places)
-    bool m_StandInWeapon = false;
-    mutable double m_HeldCheckAt = 0.0;
-    mutable std::string m_HeldItem;
-    mutable std::string m_BackItem; // on our 47's back (see LocalHeldItem)
-    std::string m_BackItemSent;
-    double m_BackItemSentAt = -100.0;
+    mutable double m_NextEquipmentRead = 0.0;
+    mutable coop::Equipment m_LocalEquipment;
     uint64_t m_ItemTestId = 0;
     coop::Transform m_ItemTestXf;
     // True for an event about an NPC we killed only to mirror the partner's game.

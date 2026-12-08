@@ -334,6 +334,7 @@ void Session::UpdatePlayerState(double p_Now) {
         return;
 
     // Twice a second, and soon after a change (unreliable: a lost one is replaced by the next).
+    m_LocalState.equipmentEpoch = SyncedEpoch();
     const bool s_Changed = !(m_LocalState == m_LocalStateSent);
 
     if (p_Now < m_NextStateSend && !(s_Changed && p_Now - m_LastStateSend > 0.15))
@@ -560,33 +561,37 @@ void Session::ReceivePackets(double p_Now) {
         if (!Connection::IsPacket(s_Buffer, static_cast<size_t>(s_Size)))
             continue;
 
-        if (m_Role == SessionRole::Host) {
-            if (!m_Conn) {
-                m_Conn = std::make_unique<Connection>(s_From);
-                m_PeerAcceptedAt = p_Now;
-                m_PeerHandshaken = false;
-            }
-            else if (s_From != m_Conn->Remote()) {
+        if (m_Role == SessionRole::Host && (!m_Conn || s_From != m_Conn->Remote())) {
+            // A delayed sample from the previous peer can arrive after Disconnect.
+            // Admit a new endpoint only when it actually starts a handshake.
+            Connection s_Offer(s_From);
+            Message s_Hello;
+            if (!s_Offer.Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now) ||
+                !s_Offer.PopMessage(s_Hello) || s_Hello.type != MsgType::Hello)
+                continue;
+
+            if (m_Conn) {
                 // Our partner, silent a while, is most likely this newcomer reconnecting from a new
                 // address: make room (a partner who said they are loading keeps their place).
                 if (p_Now - m_Conn->LastReceiveTime() > c_ReplaceSilence && p_Now >= m_PeerBusyUntil) {
                     DropPeer((m_PeerName.empty() ? std::string("Your friend") : m_PeerName) + " lost connection.");
-                    m_Conn = std::make_unique<Connection>(s_From);
-                    m_PeerAcceptedAt = p_Now;
-                    m_PeerHandshaken = false;
                 }
                 else {
                     RejectStranger(s_From, "This session already has two players.");
                     continue;
                 }
             }
-        }
-        else if (!m_Conn || s_From != m_Conn->Remote()) {
-            continue;
-        }
 
-        if (!m_Conn->Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now))
-            continue;
+            m_Conn = std::make_unique<Connection>(std::move(s_Offer));
+            m_PeerAcceptedAt = p_Now;
+            m_PeerHandshaken = false;
+            HandleMessage(s_Hello, p_Now);
+        }
+        else {
+            if (!m_Conn || s_From != m_Conn->Remote() ||
+                !m_Conn->Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now))
+                continue;
+        }
 
         Message s_Msg;
 
@@ -1236,6 +1241,7 @@ void Session::UpdateScene() {
 
 void Session::OnSyncChanged(bool p_Synced) {
     if (p_Synced) {
+        m_NextStateSend = 0.0;
         m_HasLocalOutfitSent = false;
         m_HasLocalSkeletonSent = false;
         m_NextAvatarSend = 0.0;

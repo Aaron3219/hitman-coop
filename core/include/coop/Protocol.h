@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -19,7 +20,7 @@ namespace coop {
 //     join it (it would share NPCs by other rules), and updates itself.
 // 22: body handling has its own ordered state and position stream.
 // 23: the host restores mission state when the peer becomes ready.
-constexpr uint32_t kProtocolVersion = 25;
+constexpr uint32_t kProtocolVersion = 26;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;
@@ -492,13 +493,19 @@ struct PlayerStats {
     bool operator==(const PlayerStats&) const = default;
 };
 
+enum EquipmentSlot : size_t {
+    Equipment_RightHand, Equipment_LeftHand, Equipment_FreeBone, Equipment_Back, Equipment_Rifle, Equipment_Count
+};
+using Equipment = std::array<std::string, Equipment_Count>;
+
 struct MsgPlayerState {
     uint8_t flags = 0;
     uint8_t threat = Threat_Calm;
     uint8_t menu = 0;            // the game menu they have open (EGameUIMenu + 1), 0: none
     uint32_t colour = 0;         // the colour they picked for themselves (0xRRGGBB), 0: the default
     PlayerStats stats;
-    std::string heldItem;        // the item in their 47's hands (its repository id), empty: none
+    uint32_t equipmentEpoch = 0;
+    Equipment equipment;        // one snapshot of the visible attachments, by repository id
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

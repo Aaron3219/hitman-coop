@@ -114,6 +114,7 @@ void OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, co
 bool BlocksReplay(void* p_Object, uint32_t p_Pin);
 void StartPeerVoice(void* p_Object, bool p_Narration);
 void StopPeerVoice(void* p_Object);
+bool PeerVoiceActive(void* p_Object);
 bool BlocksPeerVoiceOutput(void* p_Object, uint32_t p_Pin);
 
 struct Fired {
@@ -124,6 +125,12 @@ struct Fired {
 };
 std::string Encode(const Fired& p_Fired);
 bool Decode(const std::string& p_Text, Fired& p_Out);
+struct VoiceCue {
+    Fired pin;
+    uint64_t speaker = 0; // the actor resolved by the running screenplay, 0 for a local voice binding
+};
+std::string EncodeVoice(const VoiceCue& p_Cue);
+bool DecodeVoice(const std::string& p_Text, VoiceCue& p_Out);
 // What our player set off since the last call (the game's main thread).
 bool Take(std::vector<Fired>& p_Out);
 bool IsVoice(const Fired& p_Fired);

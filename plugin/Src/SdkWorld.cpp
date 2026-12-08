@@ -155,17 +155,9 @@ void SdkWorld::OnSceneCleared() {
     m_ItemKeysReady = false;
     m_PendingBodyOutfits.clear();
     m_PendingSharedKills.clear();
-    {
-        // What the partner carries stays wanted (it is told only when it changes).
-        const std::string s_Hand = m_HandSlot.wanted, s_Back = m_BackSlot.wanted;
-        const int s_HandAttach = m_HandSlot.attach;
-        const bool s_HandWeapon = m_HandSlot.weapon;
-        m_HandSlot = { .wanted = s_Hand, .attach = s_HandAttach, .weapon = s_HandWeapon };
-        m_BackSlot = { .wanted = s_Back, .attach = 3 };
-    }
-    m_BackItem.clear();
-    m_BackItemSent.clear();
-    m_BackItemSentAt = -100.0;
+    m_StandInSlots = {};
+    m_LocalEquipment = {};
+    m_NextEquipmentRead = 0.0;
     m_StandInItemsOff = false;
     WorldScript::Clear();
     MissionPresence::ClearScene();
@@ -175,6 +167,7 @@ void SdkWorld::OnSceneCleared() {
     m_ScriptRefs.clear();
     m_VoiceEmitters.clear();
     m_ObservedStages.clear();
+    m_CompletedStepRoots.clear();
     m_ItemSpawnerKeys.clear();
     m_HiddenQuestSpawners.clear();
     m_MissionFlags.clear();
@@ -259,7 +252,6 @@ void SdkWorld::OnSceneCleared() {
     m_BodyDragTestId = 0;
     // The scene owns the copies the stand-in carries and frees them with the stand-in (the slots
     // were reset above, keeping only what the partner holds: asked for again in the next mission).
-    m_HeldItem.clear();
     m_Doors.clear();
     m_DoorsFound = false;
     m_DoorsSearchAt = 0.0;
@@ -3796,16 +3788,6 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
     RetryPeerBodyOutfits();
     UpdateCopies();
 
-    // What our 47 carries on its back, to the partner: on a change, and every 10 s (a partner who
-    // joins or loads in later gets it too).
-    LocalHeldItem();
-
-    if (m_BackItem != m_BackItemSent || m_Now - m_BackItemSentAt > 10.0) {
-        m_BackItemSent = m_BackItem;
-        m_BackItemSentAt = m_Now;
-        Tell("Coop_BackItem", m_BackItem.empty() ? std::string("-") : m_BackItem);
-    }
-
     // Items wait for their keys (found with the doors, a few seconds in): before that both games
     // would name them differently.
     if (!m_ItemKeysReady)
@@ -4245,7 +4227,7 @@ std::string SdkWorld::ItemSyncTest() const {
     return "items: keys " + std::string(m_ItemKeysReady ? "ready" : "not yet") + ", " + std::to_string(m_SceneItemKeys.size()) + " placed keyed, " +
         std::to_string(s_Keyed) + " present keyed, " + std::to_string(s_Unkeyed) + " other, " + std::to_string(m_PeerHeldItems.size()) +
         " held by the partner, " + std::to_string(m_Copies.size()) + " copies of theirs, " + std::to_string(m_DynamicTold.size()) +
-        " of ours told, " + std::to_string(m_NearItems.size()) + " within reach, back [" + m_BackItem + "]";
+        " of ours told, " + std::to_string(m_NearItems.size()) + " within reach";
 }
 
 namespace {
@@ -5597,29 +5579,51 @@ std::string SdkWorld::BodyTest(const std::string& p_Arg) {
 }
 
 namespace {
-// Drawn: its geometry shown (items in 47's pockets are owned but not drawn). Some items are drawn
-// through their other geometry reference.
-bool ItemDrawn(const ZHM5Item* p_Item) {
-    if (p_Item->m_rGeomentity.m_entityRef)
-        return p_Item->m_rGeomentity.m_entityRef.GetProperty<bool>("m_bVisible").Get();
+constexpr const char* c_EquipmentSlots[] { "hand", "left hand", "free bone", "back", "rifle" };
+static_assert(std::size(c_EquipmentSlots) == coop::Equipment_Count);
+static_assert(static_cast<size_t>(EAttachLocation::eALRightHand) == coop::Equipment_RightHand);
+static_assert(static_cast<size_t>(EAttachLocation::eALLeftHand) == coop::Equipment_LeftHand);
+static_assert(static_cast<size_t>(EAttachLocation::eALFreeBone) == coop::Equipment_FreeBone);
+static_assert(static_cast<size_t>(EAttachLocation::eALBack) == coop::Equipment_Back);
+static_assert(static_cast<size_t>(EAttachLocation::eALRifle) == coop::Equipment_Rifle);
 
-    if (p_Item->m_pGeomEntity.m_entityRef)
-        return p_Item->m_pGeomEntity.m_entityRef.GetProperty<bool>("m_bVisible").Get();
+// ZHM5BaseCharacter::Activate allocates its ZAttachmentHandler in the SDK's gap at 0x60.
+// The handler indexes five item records by EAttachLocation. Each starts with a TEntityRef.
+bool ReadEquipmentAttachments(const ZHitman5* p_Player, std::array<ZEntityRef, coop::Equipment_Count>& p_Items) noexcept {
+    __try {
+        const auto* s_Character = static_cast<const ZHM5BaseCharacter*>(p_Player);
+        const auto* s_Handler = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(s_Character) + 0x60);
+        if (!s_Handler)
+            return false;
 
-    return false;
+        const auto s_Base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        const auto* s_Vtable = *reinterpret_cast<const uintptr_t* const*>(s_Handler);
+        const auto* s_Locator = reinterpret_cast<const uint32_t*>(s_Vtable[-1]);
+        const auto s_LocatorAddress = reinterpret_cast<uintptr_t>(s_Locator);
+        if (s_LocatorAddress < s_Base || s_Locator[0] != 1 || s_Locator[5] != s_LocatorAddress - s_Base)
+            return false;
+
+        constexpr char c_Type[] = ".?AVZAttachmentHandler@@";
+        const auto* s_TypeName = reinterpret_cast<const char*>(s_Base + s_Locator[3] + 2 * sizeof(void*));
+        if (std::memcmp(s_TypeName, c_Type, sizeof(c_Type)) != 0)
+            return false;
+
+        const auto* s_Slots = reinterpret_cast<const ZEntityRef* const*>(s_Handler + 0x20);
+        for (size_t i = 0; i < p_Items.size(); ++i)
+            p_Items[i] = s_Slots[i] ? *s_Slots[i] : ZEntityRef();
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
-// Where an item is, in our 47's own frame: x to its right, y behind it (characters face -Y), z up.
-coop::Vec3 InFrameOf(const coop::Transform& p_Of, const coop::Vec3& p_At) {
-    const coop::Quat s_Inv = { -p_Of.rot.x, -p_Of.rot.y, -p_Of.rot.z, p_Of.rot.w };
-    return QRotate(s_Inv, p_At - p_Of.pos);
-}
-
-// Slung on 47's back (a rifle, a shotgun): behind its spine and above its hips. Held (in a hand,
-// raised or lowered), it is at its side or in front. Both are drawn, and the one drawn first was
-// taken for the held one: the stand-in held the wrong gun (a Bartoli 12G showed as a Fusil G2).
-bool OnBack(const coop::Vec3& p_Local) {
-    return p_Local.y > 0.07f && p_Local.z > 0.55f && std::fabs(p_Local.x) < 0.4f;
+bool ItemDrawn(const ZHM5Item& p_Item) {
+    const auto s_Visible = [](const ZEntityRef& p_Geometry) {
+        return p_Geometry && p_Geometry.GetProperty<bool>("m_bVisible").Get();
+    };
+    return s_Visible(p_Item.m_rGeomentity.m_entityRef) || s_Visible(p_Item.m_pGeomEntity.m_entityRef) ||
+        (p_Item.m_rItemVisible && p_Item.m_rItemVisible.m_entityRef.GetProperty<bool>("m_bValue").Get());
 }
 }
 
@@ -5632,97 +5636,48 @@ std::string SdkWorld::ItemRepository(const ZHM5Item* p_Item) const {
     return s_Text == "00000000-0000-0000-0000-000000000000" ? std::string() : s_Text;
 }
 
-std::string SdkWorld::LocalHeldItem() const {
-    // A few times a second: it walks the level's items.
-    if (m_Now < m_HeldCheckAt)
-        return m_HeldItem;
+const coop::Equipment& SdkWorld::LocalEquipment() const {
+    if (m_Now < m_NextEquipmentRead)
+        return m_LocalEquipment;
 
-    m_HeldCheckAt = m_Now + 0.25;
-    m_HeldItem.clear();
-    m_BackItem.clear();
-    coop::Transform s_Local;
+    m_NextEquipmentRead = m_Now + 0.08;
+    m_LocalEquipment = {};
+    const auto s_Player = SDK()->GetLocalPlayer();
+    std::array<ZEntityRef, coop::Equipment_Count> s_Items;
+    if (!m_InScene || !s_Player || !ReadEquipmentAttachments(s_Player.m_pInterfaceRef, s_Items))
+        return m_LocalEquipment;
 
-    if (!m_InScene || !GetLocalAvatar(s_Local))
-        return m_HeldItem;
-
-    const Owner47 s_Owner;
-
-    if (s_Owner.refs.empty())
-        return m_HeldItem;
-
-    // Every drawn item of ours (placed or not, whatever its id): one on the back, one in hand.
-    float s_BestHand = 1e9f;
-
-    ForEachItem([&](uint64_t, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
-        if (!s_Owner.Has(p_Item->m_pOwner) || !p_Item->m_pItemConfigDescriptor || !ItemDrawn(p_Item))
-            return;
-
-        const auto* s_Spatial = p_Ref.QueryInterface<ZSpatialEntity>();
-
-        if (!s_Spatial)
-            return;
-
-        const coop::Vec3 s_At = InFrameOf(s_Local, ToTransform(s_Spatial->GetObjectToWorldMatrix()).pos);
-        const std::string s_Repo = ItemRepository(p_Item);
-
-        if (s_Repo.empty())
-            return;
-
-        if (OnBack(s_At)) {
-            if (m_BackItem.empty())
-                m_BackItem = s_Repo;
-
-            return;
-        }
-
-        // Two in hand (a rare frame mid-swap): the one furthest out in front.
-        const float s_Score = s_At.y;
-
-        if (s_Score < s_BestHand) {
-            s_BestHand = s_Score;
-            m_HeldItem = s_Repo;
-        }
-    }, true);
-
-    // Drawn on the back and nothing else: on the back it is.
-    return m_HeldItem;
+    for (size_t i = 0; i < s_Items.size(); ++i) {
+        if (!s_Items[i] || std::find(s_Items.begin(), s_Items.begin() + i, s_Items[i]) != s_Items.begin() + i)
+            continue;
+        if (const auto* s_Item = s_Items[i].QueryInterface<ZHM5Item>(); s_Item && ItemDrawn(*s_Item))
+            m_LocalEquipment[i] = ItemRepository(s_Item);
+    }
+    return m_LocalEquipment;
 }
 
 std::string SdkWorld::HeldItemsTest() const {
-    coop::Transform s_Local;
     const auto s_Player = SDK()->GetLocalPlayer();
-
-    if (!GetLocalAvatar(s_Local) || !s_Player)
+    if (!s_Player)
         return "held: no 47";
 
-    std::string s_Out;
-    int s_Count = 0;
-    const Owner47 s_Owner;
+    std::array<ZEntityRef, coop::Equipment_Count> s_Items;
+    if (!ReadEquipmentAttachments(s_Player.m_pInterfaceRef, s_Items))
+        return "held: native attachment table unavailable";
 
-    ForEachItem([&](uint64_t p_Id, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
-        if (!s_Owner.Has(p_Item->m_pOwner))
-            return;
-
-        const auto* s_Spatial = p_Ref.QueryInterface<ZSpatialEntity>();
-        const coop::Transform s_Xf = s_Spatial ? ToTransform(s_Spatial->GetObjectToWorldMatrix()) : coop::Transform {};
-        const coop::Vec3 s_At = InFrameOf(s_Local, s_Xf.pos);
-        const bool s_Visible = p_Item->m_rItemVisible.m_entityRef && p_Item->m_rItemVisible.m_entityRef.GetProperty<bool>("m_bValue").Get();
-        char s_Line[360];
-        std::snprintf(s_Line, sizeof(s_Line), " | %s [%s] drawn=%d visible=%d at x%.2f y%.2f z%.2f%s",
-            p_Item->m_pItemConfigDescriptor ? p_Item->m_pItemConfigDescriptor->m_sTitle.c_str() : "?",
-            p_Item->m_pItemConfigDescriptor ? p_Item->m_pItemConfigDescriptor->m_ItemID.ToString().c_str() : "?", ItemDrawn(p_Item) ? 1 : 0,
-            s_Visible ? 1 : 0, s_At.x, s_At.y, s_At.z, OnBack(s_At) ? " (back)" : "");
-        s_Out += s_Line;
-        ++s_Count;
-    }, true);
-
-    m_HeldCheckAt = 0.0;
-    const std::string s_Held = LocalHeldItem();
-    return "held: " + std::to_string(s_Count) + " owned, in hand [" + s_Held + "], on back [" + m_BackItem + "]" + s_Out;
+    m_NextEquipmentRead = 0.0;
+    const auto& s_Equipment = LocalEquipment();
+    std::string s_Out = "held:";
+    for (size_t i = 0; i < s_Equipment.size(); ++i)
+        s_Out += " " + std::string(c_EquipmentSlots[i]) + " [" + s_Equipment[i] + "]";
+    return s_Out;
 }
 
-void SdkWorld::SetPartnerHeldItem(const std::string& p_RepositoryId) {
-    m_HandSlot.wanted = p_RepositoryId;
+void SdkWorld::SetPartnerEquipment(const coop::Equipment& p_Equipment) {
+    for (size_t i = 0; i < p_Equipment.size(); ++i) {
+        m_StandInSlots[i].wanted = p_Equipment[i];
+        m_StandInSlots[i].weaponOverride.reset();
+    }
 }
 
 namespace {
@@ -5808,6 +5763,7 @@ void SdkWorld::DropStandInItem(StandInSlot& p_Slot) {
     }
 
     p_Slot.item = {};
+    p_Slot.ticket = 0;
     p_Slot.shown.clear();
 }
 
@@ -5815,34 +5771,33 @@ void SdkWorld::UpdateStandInItem() {
     if (!m_InScene || !m_PartnerActor || !m_PartnerActor->m_pInventoryHandler || !Globals::WorldInventory)
         return;
 
-    UpdateStandInSlot(m_HandSlot, "hand");
-    UpdateStandInSlot(m_BackSlot, "back");
+    // Drop old copies before requesting new ones. A hand-to-back move is one update.
+    for (auto& s_Slot : m_StandInSlots) {
+        const auto s_Want = m_PartnerHidden ? std::string_view() : StandInItems::VisualRepositoryId(s_Slot.wanted);
+        if (s_Slot.shown != s_Want)
+            DropStandInItem(s_Slot);
+    }
+
+    for (size_t i = 0; i < m_StandInSlots.size(); ++i)
+        UpdateStandInSlot(i);
 }
 
-void SdkWorld::UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where) {
-    // Hidden (out of the mission, or far off): nothing to give away. The same item in hand and on
-    // the back (a frame mid-draw): only in hand.
-    const auto s_Visual = m_PartnerHidden ? std::string_view() : StandInItems::VisualRepositoryId(p_Slot.wanted);
-    std::string s_Want(s_Visual);
-
-    if (&p_Slot == &m_BackSlot && s_Want == m_HandSlot.wanted)
-        s_Want.clear();
+void SdkWorld::UpdateStandInSlot(size_t p_Index) {
+    auto& s_Slot = m_StandInSlots[p_Index];
+    const std::string_view s_Want = m_PartnerHidden ? std::string_view() : StandInItems::VisualRepositoryId(s_Slot.wanted);
 
     // Asked for already: the copy is on its way (a few frames while its resource loads). One that
     // never came in 5 s is let go of (its late answer is ignored, see OnStandInItemCreated).
-    if (p_Slot.ticket && m_Now - p_Slot.askedAt < 5.0)
+    if (s_Slot.ticket && m_Now - s_Slot.askedAt < 5.0)
         return;
 
-    p_Slot.ticket = 0;
-
-    if (s_Want == p_Slot.shown && (s_Want.empty() || p_Slot.item))
+    if (s_Slot.item)
         return;
-
-    DropStandInItem(p_Slot);
 
     // An item the game can't make here (not in this mission's resources) is tried again later.
     // After a fault in the game's attach, this stand-in is given nothing more.
-    if (s_Want.empty() || m_StandInItemsOff || (s_Want == p_Slot.failedFor && m_Now - p_Slot.failedAt < 10.0))
+    s_Slot.ticket = 0;
+    if (s_Want.empty() || m_StandInItemsOff || (s_Want == s_Slot.failedFor && m_Now - s_Slot.failedAt < 10.0))
         return;
 
     ZEntityRef s_ActorRef = m_PartnerActor->m_pInventoryHandler->m_rActor.m_entityRef;
@@ -5857,56 +5812,60 @@ void SdkWorld::UpdateStandInSlot(StandInSlot& p_Slot, const char* p_Where) {
         s_Delegate, s_NewId, false, {}, s_ActorRef);
 
     if (s_Ticket == *Globals::WorldInventory_InvalidTicket) {
-        p_Slot.failedAt = m_Now;
-        p_Slot.failedFor = s_Want;
-        p_Slot.shown.clear();
+        s_Slot.failedAt = m_Now;
+        s_Slot.failedFor = s_Want;
+        s_Slot.shown.clear();
 
         if (m_Trace)
-            m_Trace("held item: " + s_Want + " can't be made here");
+            m_Trace("held item: " + std::string(s_Want) + " can't be made here");
 
         return;
     }
 
-    // Zeroed first: the game's struct has a flag more than the SDK's (what is carried, at +0x22),
-    // and stack garbage in it sent the item down another path every other time.
-    ZActorInventoryHandler::SPendingItemInfo s_Pending;
-    std::memset(static_cast<void*>(&s_Pending), 0, sizeof(s_Pending));
-    s_Pending.m_nTicket = s_Ticket;
-    s_Pending.m_eAttachLocation = static_cast<EAttachLocation>(p_Slot.attach);
-    s_Pending.m_eMaxTension = EGameTension::EGT_Undefined;
-    s_Pending.m_bLeftHand = false;
-    s_Pending.m_bWeapon = p_Slot.weapon;
-    m_PartnerActor->m_pInventoryHandler->m_aPendingItems.push_back(s_Pending);
-
-    p_Slot.ticket = s_Ticket;
-    p_Slot.askedAt = m_Now;
-    p_Slot.shown = s_Want;
+    s_Slot.ticket = s_Ticket;
+    s_Slot.askedAt = m_Now;
+    s_Slot.shown = s_Want;
 
     if (m_Trace)
-        m_Trace(std::string("held item: asked for ") + s_Want + " (" + p_Where + ")");
+        m_Trace("held item: asked for " + s_Slot.shown + " (" + c_EquipmentSlots[p_Index] + ")");
 }
 
 void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item) {
-    StandInSlot* s_Slot = p_Ticket == m_HandSlot.ticket ? &m_HandSlot : p_Ticket == m_BackSlot.ticket ? &m_BackSlot : nullptr;
-
-    if (!m_PartnerActor || !m_PartnerActor->m_pInventoryHandler || !p_Ticket || !s_Slot) {
-        // Given up on (or the stand-in gone): not left lying at the world's origin.
+    const auto s_Slot = std::ranges::find(m_StandInSlots, p_Ticket, &StandInSlot::ticket);
+    const bool s_Current = p_Ticket && s_Slot != m_StandInSlots.end() &&
+        s_Slot->shown == StandInItems::VisualRepositoryId(s_Slot->wanted);
+    const TEntityRef<IItem> s_Item(p_Item.m_entityRef);
+    if (!m_InScene || !m_PartnerActor || !m_PartnerActor->m_pInventoryHandler || m_PartnerHidden ||
+        m_StandInItemsOff || !s_Current || !s_Item) {
+        if (p_Ticket && s_Slot != m_StandInSlots.end()) {
+            s_Slot->ticket = 0;
+            if (s_Current && !s_Item) {
+                s_Slot->failedFor = s_Slot->shown;
+                s_Slot->failedAt = m_Now;
+            }
+            s_Slot->shown.clear();
+        }
         if (p_Item.m_entityRef && Globals::WorldInventory)
             Functions::ZWorldInventory_DestroyItem->Call(Globals::WorldInventory, p_Item);
-
         return;
     }
 
-    for (auto& s_Pending : m_PartnerActor->m_pInventoryHandler->m_aPendingItems) {
-        if (s_Pending.m_nTicket == p_Ticket) {
-            s_Pending.m_rItem = TEntityRef<IItem>(p_Item.m_entityRef);
-            s_Slot->item = s_Pending.m_rItem;
-            break;
-        }
-    }
+    const size_t s_Index = static_cast<size_t>(s_Slot - m_StandInSlots.begin());
+    // Publish to the native inventory only after the load returns for the current snapshot.
+    // The engine also reads a carried-item flag in the SDK struct's padding.
+    ZActorInventoryHandler::SPendingItemInfo s_Pending;
+    std::memset(static_cast<void*>(&s_Pending), 0, sizeof(s_Pending));
+    s_Pending.m_nTicket = p_Ticket;
+    s_Pending.m_rItem = s_Item;
+    s_Pending.m_eAttachLocation = static_cast<EAttachLocation>(s_Index);
+    s_Pending.m_eMaxTension = EGameTension::EGT_Undefined;
+    s_Pending.m_bLeftHand = s_Index == coop::Equipment_LeftHand;
+    s_Pending.m_bWeapon = s_Slot->weaponOverride.value_or(p_Item.m_entityRef.QueryInterface<IItemWeapon>() != nullptr);
+    m_PartnerActor->m_pInventoryHandler->m_aPendingItems.push_back(s_Pending);
+    s_Slot->item = s_Item;
 
-    BlackBox::Note("standin", "attaching %s (%s, attach %d, weapon %d)", s_Slot->shown.c_str(),
-        s_Slot == &m_BackSlot ? "back" : "hand", s_Slot->attach, s_Slot->weapon ? 1 : 0);
+    BlackBox::Note("standin", "attaching %s (%s, weapon %d)", s_Slot->shown.c_str(),
+        c_EquipmentSlots[s_Index], s_Pending.m_bWeapon ? 1 : 0);
     m_StandInChangedAt = m_Now;
 
     bool s_Attached = false;
@@ -5938,17 +5897,20 @@ void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_I
         if (s_Item->m_rItemPickupEnabled.m_entityRef)
             s_Item->m_rItemPickupEnabled.m_entityRef.SetProperty("m_bValue", false);
 
-    if (m_Trace)
-        m_Trace("held item: " + s_Slot->shown + (s_Slot == &m_BackSlot ? " on the stand-in's back" : " in the stand-in's hand"));
+    if (m_Trace) {
+        const bool s_OnBack = s_Index == coop::Equipment_Back || s_Index == coop::Equipment_Rifle;
+        m_Trace("held item: " + s_Slot->shown + (s_OnBack ? " on the stand-in's " : " in the stand-in's ") + c_EquipmentSlots[s_Index]);
+    }
 }
 
 std::string SdkWorld::StandInItemTest(const std::string& p_Arg) {
     // standinitem <attach> <weapon 0/1> <repository id | mine | off>
     std::istringstream s_Args(p_Arg);
     std::string s_What;
+    size_t s_Attach = coop::Equipment_RightHand;
     int s_Weapon = 0;
-    s_Args >> m_StandInAttach >> s_Weapon >> s_What;
-    m_StandInWeapon = s_Weapon != 0;
+    if (!(s_Args >> s_Attach >> s_Weapon >> s_What) || s_Attach >= m_StandInSlots.size())
+        return "standinitem: expected attach 0-4, weapon 0/1 and an item id, mine or off";
 
     if (s_What == "mine") {
         const auto s_Player = SDK()->GetLocalPlayer();
@@ -5964,15 +5926,12 @@ std::string SdkWorld::StandInItemTest(const std::string& p_Arg) {
     if (s_What == "off")
         s_What.clear();
 
-    // Attach 3 (the back) goes to the back slot, as the partner's back item does.
-    StandInSlot& s_Slot = m_StandInAttach == 3 ? m_BackSlot : m_HandSlot;
+    StandInSlot& s_Slot = m_StandInSlots[s_Attach];
     DropStandInItem(s_Slot);
-    s_Slot.ticket = 0;
     s_Slot.failedAt = -100.0;
-    s_Slot.attach = m_StandInAttach;
-    s_Slot.weapon = m_StandInWeapon;
+    s_Slot.weaponOverride = s_Weapon != 0;
     s_Slot.wanted = s_What;
-    return "standinitem: attach " + std::to_string(m_StandInAttach) + " weapon " + std::to_string(s_Weapon) + " [" + s_What + "]";
+    return "standinitem: attach " + std::to_string(s_Attach) + " weapon " + std::to_string(s_Weapon) + " [" + s_What + "]";
 }
 
 void SdkWorld::ForEachSceneEntity(const std::function<void(uint64_t, const ZEntityRef&, const ScenePlacement&)>& p_Do) const {
@@ -6059,6 +6018,81 @@ const uint8_t* PropertyAddress(const ZEntityRef& p_Ref, const char* p_Name, std:
     }
 
     return nullptr;
+}
+
+using SpeechBinding = TEntityRef<ICharacterSpeakController>;
+
+SpeechBinding* LineBinding(const ZEntityRef& p_Line) {
+    const auto* s_Type = p_Line ? p_Line->GetType() : nullptr;
+    const auto* s_Property = s_Type ? s_Type->FindProperty(WorldScript::PinId("m_rCharacter")) : nullptr;
+    if (!s_Property || !s_Property->m_pPropertyInfo)
+        return nullptr;
+    const auto& s_Info = *s_Property->m_pPropertyInfo;
+    const auto* s_ValueType = s_Info.m_Type ? s_Info.m_Type->GetTypeInfo() : nullptr;
+    if (!s_ValueType || s_ValueType->m_nTypeSize != sizeof(SpeechBinding) || (s_Info.m_Flags & E_HAS_GETTER_SETTER))
+        return nullptr;
+    return reinterpret_cast<SpeechBinding*>(reinterpret_cast<uint8_t*>(p_Line.m_pObj) + s_Property->m_nPropertyOffset);
+}
+
+ZActor* ResolvedSpeaker(const ZEntityRef& p_Line) {
+    const auto* s_Binding = LineBinding(p_Line);
+    if (!s_Binding || !s_Binding->m_entityRef)
+        return nullptr;
+    if (auto* s_Actor = s_Binding->m_entityRef.QueryInterface<ZActor>())
+        return s_Actor;
+
+    // Screenplay roles forward speech to their current actor. Only the game
+    // running the drama is guaranteed to have made that assignment.
+    const auto* s_RoleActor = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_Binding->m_entityRef, "m_rActor"));
+    return s_RoleActor ? s_RoleActor->QueryInterface<ZActor>() : nullptr;
+}
+
+// Native Start records the handle returned by the speaking controller and tests it for -1.
+// The handle lets us observe accepted speech even on a compiled pin path.
+uint32_t VoiceHandleOffset(const STypeID* p_Type) {
+    const auto* s_Info = p_Type ? p_Type->GetTypeInfo() : nullptr;
+    if (!s_Info || !(s_Info->m_nTypeInfoFlags & TIF_Class))
+        return 0;
+    const auto* s_Class = reinterpret_cast<const IClassType*>(s_Info);
+    if (!s_Class->m_pInputPins)
+        return 0;
+
+    for (uint16_t i = 0; i < s_Class->m_nInputPins; ++i) {
+        const auto& s_Pin = s_Class->m_pInputPins[i];
+        if (s_Pin.m_nPinID != WorldScript::PinId("Start"))
+            continue;
+        const auto* s_Code = reinterpret_cast<const uint8_t*>(s_Pin.m_InputPinInfo.m_functor.func.__pfn);
+        MEMORY_BASIC_INFORMATION s_Memory {};
+        if (!s_Code || !VirtualQuery(s_Code, &s_Memory, sizeof(s_Memory)) || s_Memory.State != MEM_COMMIT ||
+            s_Memory.AllocationBase != GetModuleHandleW(nullptr) ||
+            !(s_Memory.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            return 0;
+
+        const auto* s_End = static_cast<const uint8_t*>(s_Memory.BaseAddress) + s_Memory.RegionSize;
+        const size_t s_Length = std::min<size_t>(s_End - s_Code, 0x300);
+        uint32_t s_Handle = 0;
+        for (size_t j = 0; j + 10 <= s_Length; ++j) {
+            const auto* s_Store = s_Code + j;
+            if (s_Store[0] != 0x89 || s_Store[1] != 0x83 || std::memcmp(s_Store + 6, "\x83\xF8\xFF\x74", 4) != 0)
+                continue;
+            uint32_t s_Offset = 0;
+            std::memcpy(&s_Offset, s_Store + 2, sizeof(s_Offset));
+            if (s_Offset < 0x18 || s_Offset > s_Info->m_nTypeSize - sizeof(int32_t))
+                continue;
+            if (s_Handle && s_Handle != s_Offset)
+                return 0;
+            s_Handle = s_Offset;
+        }
+        return s_Handle;
+    }
+    return 0;
+}
+
+int32_t ReadVoiceHandle(const ZEntityRef& p_Line, uint32_t p_Offset) {
+    int32_t s_Handle = -1;
+    if (p_Line && p_Offset)
+        CopyGuarded(reinterpret_cast<const uint8_t*>(p_Line.GetEntity()) + p_Offset, &s_Handle, sizeof(s_Handle));
+    return s_Handle;
 }
 
 void ForEachEntityInProperty(const ZEntityRef& p_Ref, const char* p_Name, const auto& p_Visit) {
@@ -6151,6 +6185,7 @@ void SdkWorld::FindDoors() {
     const STypeID* s_HeroStandIn = s_Type("ZHeroStandIn");
     const STypeID* s_HeroCamera = s_Type("ZHeroCameraStandIn");
     const STypeID* s_Speaker = s_Type("ZCharacterSpeakEntity");
+    m_VoiceHandleOffset = VoiceHandleOffset(s_Speaker);
     const STypeID* s_ActionType = s_Type("ZHM5Action");
     const STypeID* s_Condition = s_Type("IBoolCondition");
     const STypeID* s_Volume = s_Type("ZVolumeTriggerListenerEntity");
@@ -6158,6 +6193,9 @@ void SdkWorld::FindDoors() {
     const STypeID* s_Value = s_Type("ZValueBoolBasic");
     const STypeID* s_ValueSet = s_Type("ZValueBool_Set");
     const STypeID* s_State = s_Type("ZStateEntity");
+    const STypeID* s_StateProxy = s_Type("ZStateProxyEntity");
+    const STypeID* s_Drama = s_Type("ZDramaSituation2");
+    const STypeID* s_Timer = s_Type("ZTimerEntity");
     const auto s_HasType = [](const ZEntityRef& p_Ref, const STypeID* p_Type) {
         return p_Ref && p_Type && p_Ref.QueryInterface(p_Type);
     };
@@ -6174,6 +6212,7 @@ void SdkWorld::FindDoors() {
     std::vector<Instance> s_Instances;
     std::unordered_set<const void*> s_LocalPresentation, s_HeroSequences, s_SpeechObjects, s_PrivateObjects, s_WatchedObjects, s_SceneRoots;
     std::unordered_map<const void*, std::pair<ZEntityRef, ZEntityBlueprintFactoryBase*>> s_PlaybackTemplates;
+    std::unordered_map<const void*, std::pair<ZEntityRef, ZEntityBlueprintFactoryBase*>> s_SequenceOwners;
     std::unordered_map<const void*, uint64_t> s_ValueKeys;
     std::unordered_map<const void*, std::pair<uint64_t, ZEntityRef>> s_Sequences;
     std::vector<std::pair<uint64_t, ZEntityRef>> s_Directors;
@@ -6212,6 +6251,7 @@ void SdkWorld::FindDoors() {
     m_ScriptRefs.clear();
     m_VoiceEmitters.clear();
     m_ObservedStages.clear();
+    m_CompletedStepRoots.clear();
     m_ItemSpawnerKeys.clear();
     m_ItemSpawners.clear();
     m_MissionFlags.clear();
@@ -6348,13 +6388,18 @@ void SdkWorld::FindDoors() {
 
         if (!p_Placement.parent)
             s_SceneRoots.insert(p_Ref.m_pObj);
-        if (p_Placement.parent && (s_IsNative(p_Ref, s_HeroStandIn) || s_IsNative(p_Ref, s_HeroCamera)))
+        // A HeroStandIn may be an ordinary speaking role. Camera ownership or a real
+        // sequence track is what makes a whole prefab local.
+        if (p_Placement.parent && s_IsNative(p_Ref, s_HeroCamera))
             s_PlaybackTemplates.try_emplace(p_Placement.parent.m_pObj, p_Placement.parent, p_Placement.parentFactory);
         if (s_HasType(p_Ref, s_Value) || s_HasType(p_Ref, s_State))
             s_ValueKeys.try_emplace(p_Ref.m_pObj, p_Key);
 
-        if (s_HasType(p_Ref, s_Sequence))
+        if (s_IsNative(p_Ref, s_Sequence)) {
             s_Sequences.try_emplace(p_Ref.m_pObj, p_Key, p_Ref);
+            if (p_Placement.parent)
+                s_SequenceOwners.try_emplace(p_Ref.m_pObj, p_Placement.parent, p_Placement.parentFactory);
+        }
         if (s_HasType(p_Ref, s_Director))
             s_Directors.emplace_back(p_Key, p_Ref);
 
@@ -6447,6 +6492,16 @@ void SdkWorld::FindDoors() {
 
         const uint64_t s_Blueprint = p_Placement.blueprint ? p_Placement.blueprint->m_ridResource.GetID() : 0;
 
+        if (s_Blueprint == MissionGraph::c_OpportunityStep) {
+            const auto s_Completed = TemplateMember(p_Ref, p_Placement.blueprint, s_Blueprint, MissionGraph::c_OpportunityStepCompleted);
+            if (s_Completed && !s_WatchedObjects.contains(s_Completed.m_pObj)) {
+                const int s_Index = p_Placement.blueprint->GetSubEntityIndex(MissionGraph::c_OpportunityStepCompleted);
+                const uint64_t s_Key = (p_Key ^ p_Placement.blueprint->GetSubEntityId(s_Index)) * 0x100000001B3ull + 0x9E3779B97F4A7C15ull;
+                const uint64_t s_WatchKey = s_WatchSignal(s_Key, s_Completed, WorldScript::Source::ProgressFlag, "completed mission story step");
+                m_CompletedStepRoots.emplace(s_WatchKey, p_Ref);
+            }
+        }
+
         if (s_Blueprint == MissionGraph::c_Opportunity) {
             const auto s_Tracked = TemplateMember(p_Ref, p_Placement.blueprint, s_Blueprint, MissionGraph::c_OpportunityTracked);
             const auto s_Hint = TemplateMember(p_Ref, p_Placement.blueprint, s_Blueprint, MissionGraph::c_OpportunityHintTracked);
@@ -6460,7 +6515,8 @@ void SdkWorld::FindDoors() {
         if (s_Blueprint == MissionGraph::c_FocusedInteraction)
             s_WatchSignal(p_Key, p_Ref, WorldScript::Source::LocalPresentation, "local focused interaction");
 
-        if (s_Blueprint == MissionGraph::c_DialogLine || s_Blueprint == MissionGraph::c_ActorOneLiner)
+        if (s_Blueprint == MissionGraph::c_DialogLine || s_Blueprint == MissionGraph::c_ActorOneLiner ||
+            s_Blueprint == MissionGraph::c_DramaSituation)
             s_SpeechObjects.insert(p_Ref.m_pObj);
 
         if (s_Blueprint == MissionGraph::c_IntelSpeech) {
@@ -6469,7 +6525,7 @@ void SdkWorld::FindDoors() {
                 WorldScript::Watched s_Watched { .object = s_Intel.m_pObj, .shared = true, .source = WorldScript::Source::Narrator };
                 strncpy_s(s_Watched.name, "mission narration", _TRUNCATE);
                 s_WatchEntity(s_Watched, p_Key, p_Ref);
-                m_VoiceEmitters.emplace(s_Watched.key, VoiceEmitter { s_Intel.m_pObj, true });
+                m_VoiceEmitters.emplace(s_Watched.key, VoiceEmitter { s_Intel, true });
                 s_SpeechObjects.insert(p_Ref.m_pObj);
                 s_SpeechObjects.insert(s_Intel.m_pObj);
             }
@@ -6477,7 +6533,7 @@ void SdkWorld::FindDoors() {
 
         if (s_IsNative(p_Ref, s_Speaker) && !s_WatchedObjects.contains(p_Ref.m_pObj)) {
             const uint64_t s_Key = s_WatchSignal(p_Key, p_Ref, WorldScript::Source::Conversation, "dialogue line");
-            m_VoiceEmitters.emplace(s_Key, VoiceEmitter { p_Ref.m_pObj, false });
+            m_VoiceEmitters.emplace(s_Key, VoiceEmitter { p_Ref, false, ReadVoiceHandle(p_Ref, m_VoiceHandleOffset) });
             s_SpeechObjects.insert(p_Ref.m_pObj);
         }
 
@@ -6502,6 +6558,10 @@ void SdkWorld::FindDoors() {
 
     // A prefab that owns a hero or hero-camera playback also owns the interactions inside
     // it. Follow the instance's membership through nested templates and aspects.
+    for (const void* s_SequenceObject : s_HeroSequences)
+        if (const auto s_Owner = s_SequenceOwners.find(s_SequenceObject); s_Owner != s_SequenceOwners.end())
+            s_PlaybackTemplates.emplace(s_Owner->second.first.m_pObj, s_Owner->second);
+
     std::unordered_map<const void*, std::unordered_set<ZEntityBlueprintFactoryBase*>> s_VisitedPlayback;
     const auto s_MarkPrivate = [&](const auto& p_Mark, const ZEntityRef& p_Root, ZEntityBlueprintFactoryBase* p_Factory, int p_Depth) -> void {
         if (!p_Root || p_Depth > 16 || !s_VisitedPlayback[p_Root.m_pObj].insert(p_Factory).second)
@@ -6610,7 +6670,7 @@ void SdkWorld::FindDoors() {
                 continue;
             if (s_Condition)
                 s_Node.condition = s_Node.ref.QueryInterface(s_Condition);
-            s_Node.value = s_HasType(s_Node.ref, s_Value);
+            s_Node.value = s_IsNative(s_Node.ref, s_Value);
             if (s_LocalPresentation.contains(s_Node.ref.m_pObj) || s_PrivateObjects.contains(s_Node.ref.m_pObj)) {
                 s_Flow[i] = MissionGraph::Flow::LocalPresentation;
                 continue;
@@ -6624,8 +6684,16 @@ void SdkWorld::FindDoors() {
             }
             else {
                 auto* s_Blueprint = s_Instance.factory->GetSubEntityBlueprint(static_cast<int>(i));
-                s_Node.effect = s_HasType(s_Node.ref, s_State) ? s_Node.ref :
+                s_Node.effect = s_IsNative(s_Node.ref, s_State) ? s_Node.ref :
                     TemplateMember(s_Node.ref, s_Blueprint, MissionGraph::c_StateTemplate, MissionGraph::c_StateEntity);
+                if (!s_Node.effect) {
+                    auto s_Proxy = s_IsNative(s_Node.ref, s_StateProxy) ? s_Node.ref :
+                        TemplateMember(s_Node.ref, s_Blueprint, MissionGraph::c_StateSetTemplate, MissionGraph::c_StateSetProxy);
+                    if (const auto* s_Target = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_Proxy, "m_rState")); s_Target && *s_Target) {
+                        if (auto* s_Native = s_State ? static_cast<ZEntityImpl*>(s_Target->QueryInterface(s_State)) : nullptr)
+                            s_Native->GetID(s_Node.effect);
+                    }
+                }
                 s_Node.stage = static_cast<bool>(s_Node.effect);
             }
             if (s_Node.effect || s_Volumes.contains(s_Node.condition))
@@ -6654,7 +6722,8 @@ void SdkWorld::FindDoors() {
                     s_Flow[s_From] = MissionGraph::Flow::Action;
             }
             if ((s_Link.toPinName == "In" || s_Link.toPinName == "Poll" || s_Link.toPinName == "Get" ||
-                s_Link.toPinName == "ForceUpdateValue") && s_Flow[s_To] == MissionGraph::Flow::Other)
+                s_Link.toPinName == "ForceUpdateValue" || (s_Link.toPinName == "Start" && s_HasType(s_Nodes[s_To].ref, s_Timer))) &&
+                s_Flow[s_To] == MissionGraph::Flow::Other)
                 s_Flow[s_To] = MissionGraph::Flow::Relay;
             if (s_Flow[s_To] != MissionGraph::Flow::LocalPresentation ||
                 WorldScript::LocalPresentationInput(Hash::Crc32(s_Link.toPinName.c_str(), s_Link.toPinName.size())))
@@ -6666,7 +6735,8 @@ void SdkWorld::FindDoors() {
                 : s_Link.toPinName == "SetTrue" || s_Link.toPinName == "SetFalse" || s_Link.toPinName == "SetValue" ||
                     s_Link.toPinName == "Toggle"))
                 s_EffectLinks.push_back({ s_From, s_To });
-            if (s_Flow[s_From] == MissionGraph::Flow::Action || s_SpeechObjects.contains(s_Nodes[s_From].ref.m_pObj))
+            if (s_Flow[s_From] == MissionGraph::Flow::Action || s_SpeechObjects.contains(s_Nodes[s_From].ref.m_pObj) ||
+                s_HasType(s_Nodes[s_From].ref, s_Drama))
                 s_EffectOrigins.push_back(s_From);
 
             if (s_Link.toPinName == "SetFalse" || s_Link.toPinName == "SetValue" || s_Link.toPinName == "Toggle")
@@ -6762,10 +6832,6 @@ void SdkWorld::FindDoors() {
     for (auto& s_Watched : s_Watch) {
         if (s_LocalActions.contains(s_Watched.object))
             s_Watched.shared = false;
-        if (s_PrivateObjects.contains(s_Watched.object) &&
-            (s_Watched.source == WorldScript::Source::Conversation || s_Watched.source == WorldScript::Source::Narrator))
-            s_Watched.shared = false;
-
         for (const auto& [s_Key, s_Door] : m_Doors)
             if (s_Door.ref.m_pObj == s_Watched.object)
                 s_Watched.shared = false;
@@ -7141,8 +7207,6 @@ void SdkWorld::OnPeerMissionEvent(const std::string& p_Name, const std::string& 
         NotifyAs(ToastKind::Partner, m_PartnerName + " completed a challenge: " + coop::GameEvents::PlainText(p_Json, 60) + ".");
     else if (p_Name == "Coop_BodyOutfit")
         ApplyPeerBodyOutfit(p_Json);
-    else if (p_Name == "Coop_BackItem")
-        SetPartnerBackItem(p_Json == "-" ? std::string() : p_Json.substr(0, 64));
     else if (p_Name == "Coop_Ping") {
         Pulse();
         NotifyAs(ToastKind::Partner, m_PartnerName + " is looking for you: follow the arrow.");
@@ -7159,8 +7223,8 @@ void SdkWorld::OnPeerMissionEvent(const std::string& p_Name, const std::string& 
 
 void SdkWorld::OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) {
     if (p_Name == "Coop_Voice") {
-        WorldScript::Fired s_Cue;
-        if (m_InScene && WorldScript::Shared() && m_PendingVoices.size() < 64 && WorldScript::Decode(p_Data, s_Cue))
+        WorldScript::VoiceCue s_Cue;
+        if (m_InScene && WorldScript::Shared() && m_PendingVoices.size() < 64 && WorldScript::DecodeVoice(p_Data, s_Cue))
             m_PendingVoices.push_back({ s_Cue, m_Now + 1.5 });
         return;
     }
@@ -7242,7 +7306,6 @@ void SdkWorld::BeginWorldSync(bool p_Host) {
         s_Binding.state.sent = false;
     m_OutgoingEvents.clear();
     m_OutgoingVoices.clear();
-    m_BackItemSentAt = -100.0;
 }
 
 void SdkWorld::EndWorldSync() {
@@ -7300,7 +7363,7 @@ std::vector<std::pair<std::string, std::string>> SdkWorld::TakeOutgoingEvents() 
     // A live line has a short playback window. Inventory and milestone updates
     // keep their original ordering after these cues.
     for (const auto& s_Voice : m_OutgoingVoices)
-        s_Events.emplace_back("Coop_Voice", WorldScript::Encode(s_Voice));
+        s_Events.emplace_back("Coop_Voice", WorldScript::EncodeVoice(s_Voice));
     m_OutgoingVoices.clear();
 
     // The corresponding script can check the inventory as soon as its interaction is replayed.
@@ -7329,10 +7392,6 @@ void SdkWorld::Tell(const char* p_Name, std::string p_Text) {
 
     if (m_OutgoingEvents.size() >= 256)
         m_OutgoingEvents.erase(m_OutgoingEvents.begin());
-
-    // The partner's back item is told again every 10 s: only the newest is worth keeping.
-    if (std::strcmp(p_Name, "Coop_BackItem") == 0)
-        std::erase_if(m_OutgoingEvents, [](const auto& p_Event) { return p_Event.first == "Coop_BackItem"; });
 
     m_OutgoingEvents.emplace_back(p_Name, std::move(p_Text));
 }
@@ -8163,6 +8222,17 @@ void SdkWorld::UpdateScriptSync() {
     if (s_Have && m_DoorsFound)
         UpdateMissionPresence();
 
+    if (m_PresenceSynced && m_VoiceHandleOffset) {
+        for (auto& [s_Key, s_Voice] : m_VoiceEmitters) {
+            if (s_Voice.narration)
+                continue;
+            const int32_t s_Handle = ReadVoiceHandle(s_Voice.entity, m_VoiceHandleOffset);
+            if (s_Handle >= 0 && s_Handle != s_Voice.handle && !WorldScript::PeerVoiceActive(s_Voice.entity.m_pObj))
+                WorldScript::OnPin(s_Voice.entity.m_pObj, WorldScript::PinId("OnStart"), WorldScript::Value_None, 0, nullptr, false);
+            s_Voice.handle = s_Handle;
+        }
+    }
+
     if (s_Have && WorldScript::Shared() && m_Now >= m_NextMissionFlagScan) {
         m_NextMissionFlagScan = m_Now + 0.1;
 
@@ -8210,7 +8280,9 @@ void SdkWorld::UpdateScriptSync() {
         if (WorldScript::IsVoice(s_Fired)) {
             if (!m_PresenceSynced || m_OutgoingVoices.size() >= 64)
                 continue;
-            m_OutgoingVoices.push_back(s_Fired);
+            const auto& s_Voice = m_VoiceEmitters.at(s_Fired.key);
+            const uint64_t s_Speaker = s_Voice.narration ? 0 : NpcIdOf(ResolvedSpeaker(s_Voice.entity));
+            m_OutgoingVoices.push_back({ s_Fired, s_Speaker });
         }
         else {
             RememberScriptPin(s_Fired);
@@ -8291,19 +8363,41 @@ bool SignalMissionPin(const ZEntityRef& p_Ref, uint32_t p_Pin, const ZObjectRef&
         return false;
     }
 }
+
+bool CommitMissionStep(ZEntityRef p_Step, const ZEntityRef& p_Latch, const ZObjectRef& p_True, const ZObjectRef& p_Empty) noexcept {
+    __try {
+        // The story template exposes its completion latch to dependencies only when
+        // CompletionPermanent is set. Our partner's committed step satisfies it here.
+        if (!p_Step.SetProperty(Hash::Crc32("CompletionPermanent"), p_True))
+            return false;
+        p_Latch.SignalInputPin(WorldScript::PinId("SetTrue"), p_Empty);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 }
 
-bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring, bool p_Voice) {
+bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring, std::optional<uint64_t> p_VoiceSpeaker) {
     if (!WorldScript::Shared())
         return true;
 
     if (!m_DoorsFound)
         return false;
-    if (p_Voice != WorldScript::IsVoice(p_Pin))
+    if (p_VoiceSpeaker.has_value() != WorldScript::IsVoice(p_Pin))
         return true;
 
     if (p_Restoring && !WorldScript::Restorable(p_Pin))
         return true;
+
+    ZEntityRef s_Speaker;
+    if (p_VoiceSpeaker.value_or(0)) {
+        auto* s_Actor = FindNpc(*p_VoiceSpeaker);
+        if (!s_Actor)
+            return false;
+        s_Actor->GetID(s_Speaker);
+    }
 
     ZObjectRef s_Data;
 
@@ -8325,8 +8419,10 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restor
     std::string s_Name;
     uint32_t s_TargetPin = 0;
     const auto s_Replay = WorldScript::PrepareReplay(p_Pin, s_Name, s_TargetPin);
+    const auto s_Step = m_CompletedStepRoots.find(p_Pin.key);
+    const bool s_CommitStep = s_Step != m_CompletedStepRoots.end() && WorldScript::Restorable(p_Pin);
 
-    if (s_Replay == WorldScript::Replay::Skip) {
+    if (s_Replay == WorldScript::Replay::Skip && !s_CommitStep) {
         RememberScriptPin(p_Pin);
         return true;
     }
@@ -8342,19 +8438,36 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restor
     const WorldScript::ReplayScope s_Scope;
     bool s_Applied;
 
-    if (p_Pin.key == m_IngramPhotoOfferKey) {
+    if (s_CommitStep) {
+        const ZVariant<bool> s_True(true);
+        s_Applied = CommitMissionStep(s_Step->second, s_Ref, s_True, {});
+    }
+    else if (p_Pin.key == m_IngramPhotoOfferKey) {
         const auto s_Spawner = m_ScriptRefs.find(m_IngramPhotoSpawnerKey);
         s_Applied = s_Spawner != m_ScriptRefs.end() && !m_LocalQuestItems.contains(MissionGraph::c_IngramPhoto) &&
             !m_PeerQuestItems.contains(MissionGraph::c_IngramPhoto) &&
             SignalMissionPin(s_Spawner->second, Hash::Crc32("SpawnItem"), {}, true);
     }
-    else {
-        const auto s_Voice = m_VoiceEmitters.find(p_Pin.key);
-        if (p_Voice && s_Voice != m_VoiceEmitters.end())
-            WorldScript::StartPeerVoice(s_Voice->second.object, s_Voice->second.narration);
+    else if (p_VoiceSpeaker) {
+        auto& s_Voice = m_VoiceEmitters.at(p_Pin.key);
+        const SpeechBinding s_Actor(s_Speaker);
+        auto* s_Binding = s_Actor && !s_Voice.narration ? LineBinding(s_Voice.entity) : nullptr;
+        SpeechBinding s_Original;
+        if (s_Binding) {
+            s_Original = *s_Binding;
+            *s_Binding = s_Actor;
+        }
+        WorldScript::StartPeerVoice(s_Voice.entity.m_pObj, s_Voice.narration);
         s_Applied = SignalMissionPin(s_Ref, s_TargetPin, s_Data, s_Replay == WorldScript::Replay::Input);
-        if (p_Voice && !s_Applied && s_Voice != m_VoiceEmitters.end())
-            WorldScript::StopPeerVoice(s_Voice->second.object);
+        if (s_Binding && s_Binding->m_entityRef == s_Actor.m_entityRef)
+            *s_Binding = s_Original;
+        if (!s_Voice.narration)
+            s_Voice.handle = ReadVoiceHandle(s_Voice.entity, m_VoiceHandleOffset);
+        if (!s_Applied)
+            WorldScript::StopPeerVoice(s_Voice.entity.m_pObj);
+    }
+    else {
+        s_Applied = SignalMissionPin(s_Ref, s_TargetPin, s_Data, s_Replay == WorldScript::Replay::Input);
     }
 
     if (s_Applied)
@@ -8365,12 +8478,11 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restor
 }
 
 void SdkWorld::UpdatePeerVoices() {
-    while (m_InScene && !m_PendingVoices.empty()) {
-        const auto& s_Cue = m_PendingVoices.front();
-        if (m_Now < s_Cue.until && !ApplyPeerScriptPin(s_Cue.pin, false, true))
-            break;
-        m_PendingVoices.pop_front();
-    }
+    if (!m_InScene || !m_DoorsFound)
+        return;
+    std::erase_if(m_PendingVoices, [&](const PendingVoice& p_Pending) {
+        return m_Now >= p_Pending.until || ApplyPeerScriptPin(p_Pending.cue.pin, false, p_Pending.cue.speaker);
+    });
 }
 
 void SdkWorld::UpdatePeerMissionActions() {
@@ -8461,7 +8573,7 @@ std::string SdkWorld::ScriptTest(const std::string& p_Arg) {
         std::getline(s_Args, s_Rest);
         const auto s_Before = WorldScript::Stats();
         if (WorldScript::Fired s_Pin; WorldScript::Decode(s_Rest, s_Pin))
-            ApplyPeerScriptPin(s_Pin, false, WorldScript::IsVoice(s_Pin));
+            ApplyPeerScriptPin(s_Pin, false, WorldScript::IsVoice(s_Pin) ? std::optional<uint64_t>(0) : std::nullopt);
         const auto s_After = WorldScript::Stats();
         return std::string("script: fired as the partner's: ") + (s_After.applied > s_Before.applied ? "applied" : "not applied");
     }

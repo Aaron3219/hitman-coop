@@ -83,10 +83,13 @@ inline constexpr uint64_t c_DubaiServerTerminal = 0x001C6B2362B2064A;
 inline constexpr uint64_t c_IngramPhotoSetpiece = 0x00E2F94A06763E36;
 inline constexpr uint64_t c_DubaiScenario = 0x006DE61CDCE4C98D;
 inline constexpr uint64_t c_ActorOneLiner = 0x0059C4DA2C277B37;
+inline constexpr uint64_t c_DramaSituation = 0x00BD25C96EAAC850;
 inline constexpr uint64_t c_Opportunity = 0x00F0DE6F7BD2126A;
 inline constexpr uint64_t c_OpportunityTracked = 0xEFF872E2C5A6F284;
 inline constexpr uint64_t c_OpportunityHintTracked = 0xDD12BBBB71E6B79F;
 inline constexpr uint64_t c_OpportunityUnlocked = 0x25848D6C2CD1A7CD;
+inline constexpr uint64_t c_OpportunityStep = 0x00A101BA0A3A4296;
+inline constexpr uint64_t c_OpportunityStepCompleted = 0x6C0BF832238BA9BD;
 inline constexpr uint64_t c_IntelSpeech = 0x00604782EE75F282;
 inline constexpr uint64_t c_IntelSpeechEntity = 0x14FD3A954B47ED78;
 inline constexpr uint64_t c_IngramPhotoReady = 0x3265B3D6B7AB1DE3;
@@ -96,6 +99,8 @@ inline constexpr const char* c_IngramPhoto = "da0891c0-f599-4581-808f-7f1527c8f9
 inline constexpr uint64_t c_DialogLine = 0x00DE2ABB239AEA06;
 inline constexpr uint64_t c_StateTemplate = 0x00C361CD02B71F1E;
 inline constexpr uint64_t c_StateEntity = 0x101C483D6AC6D733;
+inline constexpr uint64_t c_StateSetTemplate = 0x00C854B2D821C680;
+inline constexpr uint64_t c_StateSetProxy = 0xD6ED03FEB3794C79;
 inline constexpr uint64_t c_DartmoorScenario = 0x0061ABD80908FB2A;
 
 constexpr bool LocalPlayerOnly(uint64_t p_Blueprint) {
@@ -117,7 +122,6 @@ inline constexpr MemberSignal c_Signals[] = {
     { 0x00F9C2C00972A0A9, 0xFF9006D9E16ABEF7, WorldScript::Source::CameraScan, "camera scan (surface)" },
     // The other hack activator commits its cooldown and forwards HackCompleted from this fork.
     { 0x0089C5F3ABF1E5F2, 0x2C761CCE6714B2ED, WorldScript::Source::CameraHack, "camera hack" },
-    { 0x00A101BA0A3A4296, 0x6C0BF832238BA9BD, WorldScript::Source::ProgressFlag, "mission story completion" },
     { c_DartmoorScenario, 0x2A9BBAD124E5B27B, WorldScript::Source::ProgressFlag, "butler consulted" },
     { c_DubaiScenario, 0xBEC40A195162DDFA, WorldScript::Source::ProgressFlag, "map terminal used" },
     { c_DubaiScenario, 0xC26A7E57F244EA3B, WorldScript::Source::ProgressFlag, "default map terminal used" },

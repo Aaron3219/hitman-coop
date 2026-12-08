@@ -199,6 +199,18 @@ TEST(Script_PeerPlaybackDoesNotAdvanceTheLocalDialogueGraph) {
     Clear();
 }
 
+TEST(Script_VoiceCueCarriesTheActorResolvedByTheSendingGame) {
+    const VoiceCue s_Cue { { 27, PinId("OnStart") }, 0xA3B4D83CFE87D100 };
+    VoiceCue s_Decoded;
+    REQUIRE(DecodeVoice(EncodeVoice(s_Cue), s_Decoded));
+    CHECK(s_Decoded.pin.key == s_Cue.pin.key && s_Decoded.pin.pin == s_Cue.pin.pin && s_Decoded.speaker == s_Cue.speaker);
+
+    CHECK(!DecodeVoice(Encode(s_Cue.pin), s_Decoded));
+    CHECK(!DecodeVoice(Encode(s_Cue.pin) + " -1", s_Decoded));
+    CHECK(!DecodeVoice(EncodeVoice(s_Cue) + " extra", s_Decoded));
+    CHECK(!DecodeVoice(EncodeVoice({ { 27, PinId("OnStart"), Value_Bool, 1 }, s_Cue.speaker }), s_Decoded));
+}
+
 TEST(Script_DialogueEffectsAndStoryRevealRestoreNativeState) {
     int s_Value, s_Stage, s_Reveal;
     const std::vector<Watched> s_Watched {
