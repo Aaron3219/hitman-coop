@@ -249,6 +249,11 @@ void Session::SendMissionEvent(const std::string& p_Name, const std::string& p_J
     m_Conn->SendReliable(MsgType::MissionEvent, Encode(s_Event));
 }
 
+void Session::SendWorldEvent(const std::string& p_Name, const std::string& p_Data) {
+    if (IsSynced() && m_Conn && p_Data.size() <= kMaxEventJson)
+        m_Conn->SendReliable(MsgType::MissionEvent, Encode(MsgMissionEvent { p_Name, p_Data, m_Epoch }));
+}
+
 void Session::ClaimNpc(uint64_t p_Id, double p_Now, double p_Seconds, const char* p_Why) {
     if (p_Id == 0 || !IsSynced() || !m_Conn)
         return;
@@ -527,6 +532,8 @@ void Session::Tick(double p_Now, float p_Dt) {
 
             m_NpcScanDt = 0.f;
         }
+
+        UpdateBodies(p_Now);
     }
 
     FlushTo(p_Now);
@@ -904,7 +911,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             if (!Decode(p_Msg.payload, s_Down) || s_Down.epoch != m_Epoch || !IsSynced() || !m_KnownDown.insert(s_Down.id).second)
                 break;
 
-            // A body isn't a puppet: it lies where it fell here (a drag comes as the partner's victim).
+            // The body goes back to local physics. Body messages handle any later drag.
             if (m_Puppeted.erase(s_Down.id)) {
                 m_World.ClearNpcPose(s_Down.id);
                 m_World.SetNpcPuppet(s_Down.id, false);
@@ -1027,6 +1034,32 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             break;
         }
 
+        case MsgType::Body: {
+            MsgBody s_Body;
+
+            if (!IsSynced() || !Decode(p_Msg.payload, s_Body) || s_Body.epoch != m_Epoch)
+                break;
+
+            constexpr size_t c_MaxTrackedBodies = 1024;
+            auto s_Last = m_PeerBodySequence.find(s_Body.change.id);
+
+            if (s_Last == m_PeerBodySequence.end()) {
+                if (m_PeerBodySequence.size() >= c_MaxTrackedBodies)
+                    break;
+
+                m_PeerBodySequence.emplace(s_Body.change.id, s_Body.sequence);
+            }
+            else {
+                if (static_cast<int32_t>(s_Body.sequence - s_Last->second) <= 0)
+                    break;
+
+                s_Last->second = s_Body.sequence;
+            }
+
+            m_World.ApplyPeerBody(s_Body.change);
+            break;
+        }
+
         case MsgType::NpcClaim: {
             MsgNpcClaim s_Claim;
 
@@ -1047,8 +1080,18 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::MissionEvent: {
             MsgMissionEvent s_Event;
 
+            if (!Decode(p_Msg.payload, s_Event))
+                break;
+
+            if (s_Event.epoch) {
+                if (s_Event.epoch == m_Epoch && IsSynced() && Admit(m_WorldEventGate, p_Now, 60.0, 256.0))
+                    m_World.OnPeerWorldEvent(s_Event.name, s_Event.json);
+
+                break;
+            }
+
             // A big explosion is a burst of kills: 60 at once, then 15 a second.
-            if (Decode(p_Msg.payload, s_Event) && Admit(m_EventGate, p_Now, 15.0, 60.0))
+            if (Admit(m_EventGate, p_Now, 15.0, 60.0))
                 m_World.OnPeerMissionEvent(s_Event.name, s_Event.json);
 
             break;
@@ -1188,6 +1231,7 @@ void Session::OnSyncChanged(bool p_Synced) {
         m_HasLocalOutfitSent = false;
         m_HasLocalSkeletonSent = false;
         m_NextAvatarSend = 0.0;
+        m_NextBodySend = 0.0;
         m_NextNpcSend = 0.0;
 
         if (m_HasRemoteOutfit)
@@ -1206,6 +1250,8 @@ void Session::OnSyncChanged(bool p_Synced) {
     }
 
     m_World.ResetItems();
+    m_World.ResetBodySync();
+    m_PeerBodySequence.clear();
     m_World.ApplyPeerAlerts({});
     ReleasePuppets();
 
@@ -1333,6 +1379,26 @@ void Session::UpdateItems() {
 
     for (const auto& s_Change : m_ItemScratch)
         m_Conn->SendReliable(MsgType::Item, Encode(MsgItem { m_Epoch, s_Change }));
+}
+
+void Session::UpdateBodies(double p_Now) {
+    if (!IsSynced())
+        return;
+
+    m_BodyChanges.clear();
+    m_HeldBodies.clear();
+    m_World.CollectBodyChanges(m_BodyChanges, m_HeldBodies);
+
+    for (const auto& s_Change : m_BodyChanges)
+        m_Conn->SendReliable(MsgType::Body, Encode(MsgBody { m_Epoch, ++m_NextBodySequence, s_Change }));
+
+    if (p_Now < m_NextBodySend)
+        return;
+
+    m_NextBodySend = std::max(m_NextBodySend + m_Config.avatarInterval, p_Now);
+
+    for (const auto& s_Held : m_HeldBodies)
+        m_Conn->SendUnreliable(MsgType::Body, Encode(MsgBody { m_Epoch, ++m_NextBodySequence, s_Held }));
 }
 
 void Session::UpdateAlerts(double p_Now) {

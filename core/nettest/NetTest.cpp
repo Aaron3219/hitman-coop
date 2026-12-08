@@ -767,13 +767,18 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
         }
 
         // Bodies the host moved or put away, and items it took or let go of.
+        for (const auto& s_Body : s_World.peerBodies) {
+            if (s_Body.phase == BodyPhase::Hidden || s_Body.phase == BodyPhase::Settled || s_Body.phase == BodyPhase::NaturalRest)
+                Log("Host's body %016llx %s at (%.2f, %.2f, %.2f).", static_cast<unsigned long long>(s_Body.id),
+                    s_Body.phase == BodyPhase::Hidden ? "put away" : "at rest", s_Body.xf.pos.x, s_Body.xf.pos.y, s_Body.xf.pos.z);
+        }
+
+        s_World.peerBodies.clear();
+
         for (; s_PeerItemsSeen < s_World.peerItems.size(); ++s_PeerItemsSeen) {
             const auto& s_Item = s_World.peerItems[s_PeerItemsSeen];
 
-            if (s_Item.flags & ItemFlag_Body)
-                Log("Host's body %016llx %s at (%.2f, %.2f, %.2f).", static_cast<unsigned long long>(s_Item.id),
-                    (s_Item.flags & ItemFlag_BodyHidden) ? "put away" : "moved", s_Item.xf.pos.x, s_Item.xf.pos.y, s_Item.xf.pos.z);
-            else if (!(s_Item.flags & ItemFlag_Door))
+            if (!(s_Item.flags & ItemFlag_Door))
                 Log("Host's item %016llx %s at (%.2f, %.2f, %.2f).", static_cast<unsigned long long>(s_Item.id),
                     s_Item.Taken() ? "taken" : "let go of", s_Item.xf.pos.x, s_Item.xf.pos.y, s_Item.xf.pos.z);
         }

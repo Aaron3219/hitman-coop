@@ -48,7 +48,7 @@ public:
     virtual void SetRemoteSkeleton(const std::vector<int16_t>& /*p_Parents*/) {}
     virtual void ShowRemotePose(const Pose& /*p_Pose*/) {}
 
-    // An NPC the local 47 is choking, killing or dragging (flags are NpcFlag_*), and the partner's
+    // An NPC the local 47 is taking down (flags are NpcFlag_*), and the partner's
     // one shown here. Release comes once the partner's stream stops.
     virtual bool GetLocalVictim(uint64_t& /*p_Id*/, Transform& /*p_Xf*/, Pose& /*p_Pose*/, uint8_t& /*p_Flags*/) { return false; }
     virtual void ShowRemoteVictim(uint64_t /*p_Id*/, const Transform& /*p_Xf*/, const Pose& /*p_Pose*/, uint8_t /*p_Flags*/) {}
@@ -73,6 +73,7 @@ public:
     virtual bool GetNpcPose(uint64_t /*p_Id*/, Pose& /*p_Out*/) { return false; }
 
     virtual void OnPeerMissionEvent(const std::string& p_Name, const std::string& p_Json) = 0;
+    virtual void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) { OnPeerMissionEvent(p_Name, p_Data); }
 
     // Scene items our player took or put back since the last call (see ItemChange).
     virtual void CollectItemChanges(std::vector<ItemChange>& p_Out) { (void)p_Out; }
@@ -81,6 +82,10 @@ public:
     // Out of sync (the partner left, restarted, went elsewhere): what they held is back here, and
     // what we hold gets reported again next time.
     virtual void ResetItems() {}
+    // Body transitions are reliable. While held, updated positions go on the avatar cadence.
+    virtual void CollectBodyChanges(std::vector<BodyChange>& /*p_Changes*/, std::vector<BodyChange>& /*p_Held*/) {}
+    virtual void ApplyPeerBody(const BodyChange& /*p_Change*/) {}
+    virtual void ResetBodySync() {}
     // NPCs alert in our game by its own doing (not alerts we copied from the partner).
     virtual void CollectAlerts(std::vector<NpcAlert>& p_Out) { (void)p_Out; }
     // The partner's: the full set, replacing the last (empty: none, or the link is gone).
@@ -255,6 +260,7 @@ public:
     void OnLocalSceneUnloaded();
 
     void SendMissionEvent(const std::string& p_Name, const std::string& p_Json);
+    void SendWorldEvent(const std::string& p_Name, const std::string& p_Data);
     void SendChat(const std::string& p_Text, bool p_Quick = false);
     // An NPC (id) or a place (id 0) our player marked for the partner (or took back: MarkKind_Remove).
     void SendMark(uint64_t p_Id, const Vec3& p_Pos, uint8_t p_Kind = MarkKind_Normal);
@@ -304,6 +310,7 @@ private:
     void UpdateNpcsHost(double p_Now);
     void UpdateNpcsClient(float p_Dt);
     void UpdateItems();
+    void UpdateBodies(double p_Now);
     // Shared NPCs: ownership (host), sending ours, playing the partner's.
     void UpdateSharedNpcs(double p_Now);
     void SetOwners(const std::vector<NpcOwnership>& p_Changes);
@@ -420,7 +427,7 @@ private:
         }
     };
     bool Admit(RateGate& p_Gate, double p_Now, double p_PerSecond, double p_Burst);
-    RateGate m_ChatGate, m_MarkGate, m_EventGate;
+    RateGate m_ChatGate, m_MarkGate, m_EventGate, m_WorldEventGate;
     uint32_t m_FloodDropped = 0;
     double m_FloodToldAt = -100.0;
 
@@ -590,6 +597,11 @@ private:
     std::vector<NpcState> m_SharedScratch;
     std::string m_OwnerCheck;
     std::vector<ItemChange> m_ItemScratch;
+    std::vector<BodyChange> m_BodyChanges;
+    std::vector<BodyChange> m_HeldBodies;
+    std::unordered_map<uint64_t, uint32_t> m_PeerBodySequence;
+    uint32_t m_NextBodySequence = 0;
+    double m_NextBodySend = 0.0;
     MsgAlerts m_AlertSend;
     double m_NextAlertSend = 0.0;
     std::vector<std::vector<uint8_t>> m_OutScratch;

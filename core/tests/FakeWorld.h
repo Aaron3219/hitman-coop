@@ -152,6 +152,11 @@ public:
 
     void ApplyPeerItem(const coop::ItemChange& p_Change) override { peerItems.push_back(p_Change); }
     void ResetItems() override { ++itemResets; }
+    void CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held) override {
+        p_Changes.swap(bodyChanges);
+        p_Held = heldBodies;
+    }
+    void ApplyPeerBody(const coop::BodyChange& p_Change) override { peerBodies.push_back(p_Change); }
     void CollectAlerts(std::vector<coop::NpcAlert>& p_Out) override { p_Out = alerts; }
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override {
         p_Out = skeleton;
@@ -165,6 +170,10 @@ public:
 
     void OnPeerMissionEvent(const std::string& p_Name, const std::string& p_Json) override {
         peerEvents.push_back(p_Name + ":" + p_Json);
+    }
+
+    void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) override {
+        peerWorldEvents.push_back(p_Name + ":" + p_Data);
     }
 
     void Notify(const std::string& p_Text) override { notes.push_back(p_Text); }
@@ -261,6 +270,9 @@ public:
     int remoteVictimPoses = 0;
     std::vector<coop::ItemChange> itemChanges; // ours, waiting to be collected
     std::vector<coop::ItemChange> peerItems;   // the partner's, as applied
+    std::vector<coop::BodyChange> bodyChanges;
+    std::vector<coop::BodyChange> heldBodies;
+    std::vector<coop::BodyChange> peerBodies;
     int itemResets = 0;
     std::vector<coop::NpcAlert> alerts;     // ours
     std::set<uint64_t> puppets;             // NPCs the partner runs (AI off here)
@@ -293,4 +305,5 @@ public:
 
     std::vector<std::string> notes;
     std::vector<std::string> peerEvents;
+    std::vector<std::string> peerWorldEvents;
 };

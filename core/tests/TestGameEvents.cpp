@@ -30,6 +30,28 @@ TEST(GameEvents_ReadFields) {
     CHECK(String("{\"A\":\"x\\ud83dy\"}", "A", s) && s == "x\xEF\xBF\xBD" "y");
 }
 
+TEST(GameEvents_QuestPickupUsesTheRepositoryIdAndItemCategory) {
+    const std::string s_Id = "12345678-9abc-4def-8123-456789abcdef";
+    CHECK(QuestPickup("ItemPickedUp", R"({"Value":{"RepositoryId":"12345678-9ABC-4DEF-8123-456789ABCDEF","ActionRewardType":"AR_QuestItem"}})") == s_Id);
+    CHECK(QuestPickup("ItemPickedUp", R"({"Value":{"RepositoryId":"12345678-9abc-4def-8123-456789abcdef","ItemType":"Other_Keycard_A"}})") == s_Id);
+    CHECK(QuestPickup("ItemPickedUp", R"({"Value":{"RepositoryId":"12345678-9abc-4def-8123-456789abcdef","ItemType":"eCC_Brick"}})").empty());
+    CHECK(QuestPickup("ItemDropped", R"({"Value":{"RepositoryId":"12345678-9abc-4def-8123-456789abcdef","ActionRewardType":"AR_QuestItem"}})").empty());
+    CHECK(QuestPickup("ItemPickedUp", R"({"Value":{"RepositoryId":"12345678-9abc-4def-8123-456789abcdeg","ActionRewardType":"AR_QuestItem"}})").empty());
+    CHECK(NormalizeRepositoryId("00000000-0000-0000-0000-000000000000").empty());
+}
+
+TEST(GameEvents_QuestPickupCarriesAnExactScenePlacement) {
+    const QuestPickupEvent s_Sent { "12345678-9abc-4def-8123-456789abcdef", 0xfedcba1234567890 };
+    QuestPickupEvent s_Received;
+    REQUIRE(DecodeQuestPickup(EncodeQuestPickup(s_Sent), s_Received));
+    CHECK(s_Received.spawner == s_Sent.spawner && s_Received.repositoryId == s_Sent.repositoryId);
+    CHECK(DecodeQuestPickup(s_Sent.repositoryId + " 0", s_Received) && !s_Received.spawner);
+    CHECK(!DecodeQuestPickup(s_Sent.repositoryId, s_Received));
+    CHECK(!DecodeQuestPickup(s_Sent.repositoryId + " -1", s_Received));
+    CHECK(!DecodeQuestPickup(s_Sent.repositoryId + " 4 5", s_Received));
+    CHECK(!DecodeQuestPickup("not-a-guid 4", s_Received));
+}
+
 TEST(GameEvents_AwarenessAndThreat) {
     CHECK(Awareness("Trespassing", c_Trespass) == "trespassing");
     CHECK(Awareness("Trespassing", R"({"Value":{"IsTrespassing":false}})").empty());

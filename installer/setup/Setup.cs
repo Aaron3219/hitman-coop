@@ -828,7 +828,7 @@ namespace HitmanCoopSetup
             Btn(card, m_Game == null ? "Browse..." : "Change", Pill.Kind.Secondary, card.Width - Theme.S(132), (card.Height - Theme.S(36)) / 2, Theme.S(112), Theme.S(36), ChangeGame);
 
             int y = Theme.S(318);
-            if (m_Game != null && !Payload.HasBuild(m_Game.Build) || m_Game != null && !m_Game.Version.StartsWith(m_Game.Build + "."))
+            if (m_Game != null && (!Payload.HasBuild(m_Game.Build) || !m_Game.SupportsBuild(m_Game.Build)))
             {
                 Lbl(m_Page, "\u26A0  There's no HITMAN Co-op build for game " + m_Game.Version + " yet. It installs, but co-op stays off until the game is updated.",
                     Theme.Ui(12.5f), Theme.Amber, Theme.S(110), y, W - Theme.S(220));

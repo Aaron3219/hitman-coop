@@ -3,28 +3,32 @@
 
 #include <Windows.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
+#include <sstream>
 #include <unordered_map>
 
 namespace {
+using WorldScript::PinId;
 std::shared_mutex g_Mutex;
 std::unordered_map<void*, WorldScript::Watched> g_ByObject;
 std::unordered_map<uint64_t, void*> g_ByKey;
 // One bit per hashed pointer: nearly every pin in the game is turned away here, without a lock.
-uint8_t g_Filter[8192];
+std::atomic<uint8_t> g_Filter[8192] {};
 std::atomic<bool> g_Any { false };
 std::atomic<bool> g_Shared { true };
 
 std::atomic<float> g_HeroX { 0.f }, g_HeroY { 0.f }, g_HeroZ { 0.f };
-std::atomic<bool> g_HeroValid { false };
+std::atomic<void*> g_Hero { nullptr };
 
 std::mutex g_FiredMutex;
-std::vector<WorldScript::Fired> g_Fired;
 // Told only once it stays single: a pin that fires again within a moment is the script's own
 // state (the level's "use" prompts repeat one every frame or so), never a player's doing.
 struct Candidate {
@@ -34,14 +38,19 @@ struct Candidate {
 std::vector<Candidate> g_Pending;
 struct PinSeen {
     uint64_t last = 0;
+    uint64_t applied = 0;
+    uint64_t fromPeer = 0;
     uint32_t count = 0;
+    int kind = WorldScript::Value_Other;
+    uint32_t bits = 0;
     bool repeating = false;
 };
 std::unordered_map<uint64_t, PinSeen> g_PinSeen; // (key, pin) -> when last, and whether it repeats
+std::array<uint8_t, static_cast<size_t>(WorldScript::StoryTrack::Count)> g_StoryStages {};
 std::atomic<uint32_t> g_Repeating { 0 };
-// (key, pin) -> tick count until which it isn't told: just told (a hold fires it again), or just
-// applied for the partner.
-std::unordered_map<uint64_t, uint64_t> g_Quiet;
+constexpr uint64_t c_DuplicateMs = 250;
+constexpr uint64_t c_ReplayEchoMs = 1000;
+constexpr uint64_t c_ConversationDuplicateMs = 1500;
 
 thread_local int t_Replaying = 0;
 std::atomic<uint32_t> g_Seen { 0 }, g_Told { 0 }, g_Applied { 0 }, g_Unknown { 0 }, g_Far { 0 }, g_WithData { 0 };
@@ -54,17 +63,87 @@ uint64_t QuietKey(uint64_t p_Key, uint32_t p_Pin) {
     return p_Key * 0x9E3779B97F4A7C15ull ^ p_Pin;
 }
 
-uint32_t Crc32(const char* p_Text) {
-    uint32_t s_Crc = 0xFFFFFFFF;
-
-    for (; *p_Text; ++p_Text) {
-        s_Crc ^= static_cast<uint8_t>(*p_Text);
-
-        for (int i = 0; i < 8; ++i)
-            s_Crc = (s_Crc >> 1) ^ (0xEDB88320 & (0 - (s_Crc & 1)));
+// These pins report an actual player action, even when the prompt has no fixed world position
+// (for example a moving NPC or a dialogue prompt). Prompt state itself can fire every frame.
+bool IsMilestone(WorldScript::Source p_Source, uint32_t p_Pin) {
+    switch (p_Source) {
+        case WorldScript::Source::Pickup: return p_Pin == PinId("OnPickup");
+        case WorldScript::Source::LevelObjective:
+        case WorldScript::Source::Breadcrumb: return p_Pin == PinId("Completed");
+        case WorldScript::Source::Objective: return p_Pin == PinId("SetCompleted");
+        case WorldScript::Source::CameraScan: return p_Pin == PinId("Out");
+        case WorldScript::Source::CameraHack: return p_Pin == PinId("Out06");
+        case WorldScript::Source::Conversation: return p_Pin == PinId("OnStart");
+        case WorldScript::Source::ProgressFlag: return p_Pin == PinId("OnTrue");
+        case WorldScript::Source::StoryState: return p_Pin == PinId("OnCurrent");
+        case WorldScript::Source::LocalPeeking: return false;
+        case WorldScript::Source::Action:
+            switch (p_Pin) {
+                case PinId("Activated"):
+                case PinId("ActivatedVoid"):
+                case PinId("ActivatedInputAction"):
+                case PinId("Started"):
+                case PinId("Completed"):
+                case PinId("Executed"):
+                case PinId("ExecutedData"):
+                case PinId("ExecutedLH"):
+                case PinId("ExecutedRH"):
+                case PinId("ItemUsed"):
+                case PinId("PromptExecuted"):
+                case PinId("SwipeActivated"): return true;
+                default: return false;
+            }
     }
 
-    return ~s_Crc;
+    return false;
+}
+
+bool CapturesInput(WorldScript::Source p_Source) {
+    return p_Source == WorldScript::Source::LevelObjective || p_Source == WorldScript::Source::Objective ||
+        p_Source == WorldScript::Source::Breadcrumb;
+}
+
+bool PlaysOnce(WorldScript::Source p_Source) {
+    return CapturesInput(p_Source) || p_Source == WorldScript::Source::ProgressFlag;
+}
+
+uint32_t ReplayInput(WorldScript::Source p_Source) {
+    switch (p_Source) {
+        case WorldScript::Source::CameraScan:
+        case WorldScript::Source::CameraHack: return PinId("In");
+        case WorldScript::Source::Conversation: return PinId("Start");
+        case WorldScript::Source::ProgressFlag: return PinId("SetTrue");
+        case WorldScript::Source::StoryState: return PinId("SetCurrent");
+        default: return 0;
+    }
+}
+
+uint32_t CaptureOutput(WorldScript::Source p_Source) {
+    switch (p_Source) {
+        case WorldScript::Source::CameraScan: return PinId("Out");
+        case WorldScript::Source::CameraHack: return PinId("Out06");
+        case WorldScript::Source::ProgressFlag: return PinId("OnTrue");
+        case WorldScript::Source::StoryState: return PinId("OnCurrent");
+        default: return 0;
+    }
+}
+
+uint64_t DuplicateWindow(WorldScript::Source p_Source) {
+    return p_Source == WorldScript::Source::Conversation ? c_ConversationDuplicateMs : c_DuplicateMs;
+}
+
+bool IsShareablePin(WorldScript::Source p_Source, uint32_t p_Pin) {
+    if (p_Source != WorldScript::Source::Action)
+        return IsMilestone(p_Source, p_Pin);
+
+    switch (p_Pin) {
+        case PinId("PromptPositionIndex"):
+        case PinId("Opened"):
+        case PinId("Closed"):
+        case PinId("Selected"):
+        case PinId("Deselected"): return false;
+        default: return true;
+    }
 }
 
 // Pin ids are the CRC32 of their names; these are the ones interactions are likely to use.
@@ -78,6 +157,8 @@ constexpr const char* c_PinNames[] = {
     "OnBegin", "OnEnd", "Selected", "OnSelected", "Picked", "OnPicked", "Open", "Close", "OnOpen", "OnClose", "On", "Off", "Toggle",
     "OnToggle", "SetVisible", "SetEnabled", "Enable", "Disable", "Show", "Hide", "ActionStarted", "ActionCompleted", "ActionAborted",
     "OnActionStarted", "OnActionCompleted", "OnActionAborted", "SubactionActivated", "OnSubactionActivated", "ItemUsed", "OnItemUsed",
+    "PromptExecuted", "PromptPositionIndex", "SwipeActivated", "ActivatedVoid", "ActivatedInputAction", "ExecutedData", "ExecutedLH",
+    "ExecutedRH", "OnPickup", "SetCompleted", "Out", "Out06", "OnTrue", "OnCurrent", "PhotoTaken", "OnUnlock", "HackCompleted",
 };
 }
 
@@ -86,7 +167,7 @@ std::string WorldScript::PinName(uint32_t p_Pin) {
     static std::once_flag s_Once;
     std::call_once(s_Once, [] {
         for (const char* s_Name : c_PinNames)
-            s_Names.emplace(Crc32(s_Name), s_Name);
+            s_Names.emplace(PinId(s_Name), s_Name);
     });
 
     char s_Text[64];
@@ -103,7 +184,8 @@ void WorldScript::SetWatched(std::vector<Watched> p_List) {
     std::unique_lock s_Lock(g_Mutex);
     g_ByObject.clear();
     g_ByKey.clear();
-    std::memset(g_Filter, 0, sizeof(g_Filter));
+    for (auto& s_Byte : g_Filter)
+        s_Byte.store(0, std::memory_order_relaxed);
 
     for (auto& s_Entry : p_List) {
         if (!s_Entry.object || !s_Entry.key || g_ByObject.contains(s_Entry.object))
@@ -111,31 +193,37 @@ void WorldScript::SetWatched(std::vector<Watched> p_List) {
 
         // Two entities with one key (the walk met a template twice) could be told apart in
         // neither game: watched, never shared.
-        if (!g_ByKey.emplace(s_Entry.key, s_Entry.object).second)
+        if (const auto [s_Existing, s_Unique] = g_ByKey.emplace(s_Entry.key, s_Entry.object); !s_Unique) {
+            g_ByObject.at(s_Existing->second).shared = false;
             s_Entry.shared = false;
+        }
 
         const size_t s_Slot = Slot(s_Entry.object);
-        g_Filter[s_Slot >> 3] |= static_cast<uint8_t>(1 << (s_Slot & 7));
+        g_Filter[s_Slot >> 3].fetch_or(static_cast<uint8_t>(1 << (s_Slot & 7)), std::memory_order_relaxed);
         g_ByObject.emplace(s_Entry.object, s_Entry);
     }
 
     g_Any = !g_ByObject.empty();
     std::lock_guard s_FiredLock(g_FiredMutex);
-    g_Fired.clear();
-    g_Quiet.clear();
     g_Pending.clear();
     g_PinSeen.clear();
+    g_StoryStages.fill(0);
 }
 
 void WorldScript::Clear() {
     SetWatched({});
+    g_Hero = nullptr;
 }
 
-void WorldScript::SetHero(float p_X, float p_Y, float p_Z, bool p_Valid) {
+void WorldScript::SetHero(float p_X, float p_Y, float p_Z, void* p_Hero) {
     g_HeroX = p_X;
     g_HeroY = p_Y;
     g_HeroZ = p_Z;
-    g_HeroValid = p_Valid;
+    g_Hero = p_Hero;
+}
+
+bool WorldScript::IsHero(void* p_Object) {
+    return p_Object && p_Object == g_Hero.load(std::memory_order_relaxed);
 }
 
 void WorldScript::SetShared(bool p_On) {
@@ -165,156 +253,245 @@ WorldScript::ValueKind WorldScript::KindOf(const char* p_TypeName) {
     return Value_Other;
 }
 
-void WorldScript::OnOutputPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName) {
-    if (!g_Any.load(std::memory_order_relaxed) || !p_Object)
-        return;
+bool WorldScript::MightWatch(void* p_Object) {
+    if (!p_Object || !g_Any.load(std::memory_order_relaxed))
+        return false;
 
     const size_t s_Slot = Slot(p_Object);
+    return (g_Filter[s_Slot >> 3].load(std::memory_order_relaxed) & (1 << (s_Slot & 7))) != 0;
+}
 
-    if (!(g_Filter[s_Slot >> 3] & (1 << (s_Slot & 7))))
+bool WorldScript::BlocksReplay(void* p_Object, uint32_t p_Pin) {
+    if (!Replaying() || (p_Pin != PinId("Enter") && p_Pin != PinId("Leave")) || !MightWatch(p_Object))
+        return false;
+
+    std::shared_lock s_Lock(g_Mutex);
+    const auto s_It = g_ByObject.find(p_Object);
+    return s_It != g_ByObject.end() && s_It->second.source == Source::LocalPeeking;
+}
+
+void WorldScript::OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName, bool p_Input) {
+    std::shared_lock s_WatchLock(g_Mutex);
+    const auto s_It = g_ByObject.find(p_Object);
+
+    if (s_It == g_ByObject.end())
         return;
 
-    Watched s_Entry;
-    {
-        std::shared_lock s_Lock(g_Mutex);
-        const auto s_It = g_ByObject.find(p_Object);
+    const auto& s_Entry = s_It->second;
 
-        if (s_It == g_ByObject.end())
-            return;
+    const uint32_t s_ReplayInput = ReplayInput(s_Entry.source);
+    const uint32_t s_Capture = p_Input && p_Pin == s_ReplayInput ? CaptureOutput(s_Entry.source) : 0;
 
-        s_Entry = s_It->second;
+    if (s_Capture)
+        p_Pin = s_Capture;
+    else if (p_Input != CapturesInput(s_Entry.source))
+        return;
+
+    if (!IsShareablePin(s_Entry.source, p_Pin))
+        return;
+
+    // These replay inputs have no arguments.
+    if (s_ReplayInput) {
+        p_Kind = Value_None;
+        p_Bits = 0;
+    }
+
+    const bool s_Milestone = IsMilestone(s_Entry.source, p_Pin);
+    const uint64_t s_Now = GetTickCount64();
+    const uint64_t s_Key = QuietKey(s_Entry.key, p_Pin);
+    float s_Distance = -1.f;
+
+    if (s_Entry.hasPos && g_Hero.load(std::memory_order_relaxed)) {
+        const float s_X = s_Entry.pos[0] - g_HeroX.load(std::memory_order_relaxed);
+        const float s_Y = s_Entry.pos[1] - g_HeroY.load(std::memory_order_relaxed);
+        const float s_Z = s_Entry.pos[2] - g_HeroZ.load(std::memory_order_relaxed);
+        s_Distance = std::sqrt(s_X * s_X + s_Y * s_Y + s_Z * s_Z);
     }
 
     g_Seen.fetch_add(1, std::memory_order_relaxed);
+    bool s_Note = false;
+    const char* s_Why = nullptr;
 
-    // One we are signalling for the partner right now, and whatever it sets off at once.
-    if (t_Replaying > 0)
-        return;
-
-    const uint64_t s_Now = GetTickCount64();
-    const uint64_t s_Key = QuietKey(s_Entry.key, p_Pin);
-    bool s_Repeating = false, s_Note = true;
     {
         std::lock_guard s_Lock(g_FiredMutex);
         PinSeen& s_Seen = g_PinSeen[s_Key];
+        auto& s_Stage = g_StoryStages[static_cast<size_t>(s_Entry.storyTrack)];
+        const bool s_Story = s_Entry.storyTrack != StoryTrack::None;
 
-        if (s_Seen.count && s_Now - s_Seen.last < 1500 && !s_Seen.repeating) {
+        if (s_Story && s_Entry.storyStage <= s_Stage)
+            return;
+
+        if (s_Story)
+            s_Stage = s_Entry.storyStage;
+
+        const bool s_Duplicate = s_Seen.applied && s_Seen.kind == p_Kind && s_Seen.bits == p_Bits &&
+            (PlaysOnce(s_Entry.source) || s_Now - s_Seen.applied < DuplicateWindow(s_Entry.source) ||
+                (s_Seen.fromPeer && s_Now - s_Seen.fromPeer < c_ReplayEchoMs));
+
+        if (s_Milestone && !s_Duplicate && p_Kind != Value_Other) {
+            // Record the local execution even during replay: this pin may be a consequence
+            // of an earlier replayed action and arrive from the partner in its own message.
+            s_Seen.applied = s_Now;
+            s_Seen.kind = p_Kind;
+            s_Seen.bits = p_Bits;
+            s_Seen.fromPeer = Replaying() ? s_Now : 0;
+        }
+
+        if (Replaying())
+            return;
+
+        if (!s_Milestone && s_Seen.count && s_Now - s_Seen.last < 1500 && !s_Seen.repeating) {
             s_Seen.repeating = true;
             g_Repeating.fetch_add(1, std::memory_order_relaxed);
-            // The one waiting to be told was the start of the repeats: not told.
             std::erase_if(g_Pending, [&](const Candidate& p_Candidate) {
                 return p_Candidate.fired.key == s_Entry.key && p_Candidate.fired.pin == p_Pin;
             });
         }
 
-        s_Repeating = s_Seen.repeating;
-        // A repeating pin is noted three times, not thousands (the flight recorder would be full of it).
-        s_Note = ++s_Seen.count <= 3;
         s_Seen.last = s_Now;
-    }
+        s_Note = ++s_Seen.count <= 3;
 
-    float s_Distance = -1.f;
-
-    if (s_Entry.hasPos && g_HeroValid.load(std::memory_order_relaxed)) {
-        const float s_X = s_Entry.pos[0] - g_HeroX.load(std::memory_order_relaxed), s_Y = s_Entry.pos[1] - g_HeroY.load(std::memory_order_relaxed),
-                    s_Z = s_Entry.pos[2] - g_HeroZ.load(std::memory_order_relaxed);
-        s_Distance = std::sqrt(s_X * s_X + s_Y * s_Y + s_Z * s_Z);
-    }
-
-    const char* s_Why = "will be told to the partner if it stays single";
-
-    if (!s_Entry.shared)
-        s_Why = "not a kind that is shared";
-    else if (!g_Shared.load(std::memory_order_relaxed))
-        s_Why = "sharing is switched off";
-    else if (p_Kind == Value_Other) {
-        s_Why = "carries a value that can't be sent: not shared";
-        g_WithData.fetch_add(1, std::memory_order_relaxed);
-    }
-    else if (s_Repeating) {
-        s_Why = "repeats: the script's own state, not shared";
-    }
-    else if (s_Distance < 0.f || s_Distance > 4.f) {
-        // No place to tell, or our 47 is nowhere near: the script did this, as it does in the
-        // partner's game too.
-        s_Why = s_Distance < 0.f ? "no place to tell whose it is: not shared" : "our 47 isn't at it: the script's own";
-        g_Far.fetch_add(1, std::memory_order_relaxed);
-    }
-    else {
-        std::lock_guard s_Lock(g_FiredMutex);
-        uint64_t& s_Until = g_Quiet[s_Key];
-
-        if (s_Now < s_Until)
-            s_Why = "just told or just applied: not again";
-        else if (g_Pending.size() < 64)
-            g_Pending.push_back({ { s_Entry.key, p_Pin, p_Kind, p_Bits }, s_Now + 800 });
+        if (!s_Entry.shared || !Shared())
+            s_Why = "sharing disabled";
+        else if (p_Kind == Value_Other && s_Entry.source != Source::Pickup) {
+            s_Why = "unsupported value type";
+            g_WithData.fetch_add(1, std::memory_order_relaxed);
+        }
+        else if (s_Duplicate || s_Seen.repeating) {
+            s_Why = "duplicate or repeating pin";
+        }
+        else if (!s_Milestone && (s_Distance < 0.f || s_Distance > 4.f)) {
+            s_Why = "could not attribute the pin to our 47";
+            g_Far.fetch_add(1, std::memory_order_relaxed);
+        }
+        else if (g_Pending.size() < 256) {
+            s_Why = "queued for the partner";
+            g_Pending.push_back({ { s_Entry.key, p_Pin, p_Kind, p_Bits }, s_Now + (s_Milestone ? 0 : 800) });
+        }
+        else {
+            s_Why = "script queue full";
+        }
     }
 
     if (s_Note)
-        BlackBox::Note("script", "%s of '%s' (type %x, key %016llx, %.1f m from our 47%s%s, value %08x): %s", PinName(p_Pin).c_str(), s_Entry.name, s_Entry.type,
-            static_cast<unsigned long long>(s_Entry.key), s_Distance, p_Kind != Value_None ? ", with a " : "",
-            p_Kind != Value_None ? (p_TypeName ? p_TypeName : "value") : "", p_Bits, s_Why);
+        BlackBox::Note("script", "%s of '%s' (type %x, key %016llx, %.1f m from our 47, %s value %08x): %s", PinName(p_Pin).c_str(), s_Entry.name, s_Entry.type,
+            static_cast<unsigned long long>(s_Entry.key), s_Distance, p_TypeName ? p_TypeName : "", p_Bits, s_Why);
+}
+
+std::string WorldScript::Encode(const Fired& p_Fired) {
+    return std::to_string(p_Fired.key) + " " + std::to_string(p_Fired.pin) + " " +
+        std::to_string(p_Fired.kind) + " " + std::to_string(p_Fired.bits);
+}
+
+bool WorldScript::Decode(const std::string& p_Text, Fired& p_Out) {
+    std::istringstream s_In(p_Text);
+    Fired s_Fired;
+
+    if (!(s_In >> s_Fired.key >> s_Fired.pin) || !s_Fired.key || !s_Fired.pin)
+        return false;
+
+    // The test channel also accepts a key and pin for a signal with no data.
+    if (!(s_In >> std::ws).eof() && (!(s_In >> s_Fired.kind >> s_Fired.bits) || !(s_In >> std::ws).eof()))
+        return false;
+
+    switch (s_Fired.kind) {
+        case Value_None:
+        case Value_Hero:
+        case Value_NullEntity:
+            if (s_Fired.bits)
+                return false;
+            break;
+        case Value_Bool:
+            if (s_Fired.bits > 1)
+                return false;
+            break;
+        case Value_Float:
+            if (!std::isfinite(std::bit_cast<float>(s_Fired.bits)))
+                return false;
+            break;
+        case Value_Int32:
+        case Value_UInt32: break;
+        default: return false;
+    }
+
+    p_Out = s_Fired;
+    return true;
 }
 
 bool WorldScript::Take(std::vector<Fired>& p_Out) {
     std::lock_guard s_Lock(g_FiredMutex);
     const uint64_t s_Now = GetTickCount64();
 
-    // Candidates that stayed single are told now.
-    for (auto s_It = g_Pending.begin(); s_It != g_Pending.end();) {
-        if (s_Now < s_It->due) {
-            ++s_It;
-            continue;
-        }
+    std::erase_if(g_Pending, [&](const Candidate& p_Candidate) {
+        if (s_Now < p_Candidate.due)
+            return false;
 
-        g_Quiet[QuietKey(s_It->fired.key, s_It->fired.pin)] = s_Now + 400;
-        g_Fired.push_back(s_It->fired);
+        p_Out.push_back(p_Candidate.fired);
         g_Told.fetch_add(1, std::memory_order_relaxed);
-        s_It = g_Pending.erase(s_It);
-    }
-
-    if (g_Fired.empty())
-        return false;
-
-    p_Out.insert(p_Out.end(), g_Fired.begin(), g_Fired.end());
-    g_Fired.clear();
-    return true;
+        return true;
+    });
+    return !p_Out.empty();
 }
 
-void* WorldScript::BeginReplay(uint64_t p_Key, uint32_t p_Pin, std::string& p_Name) {
-    void* s_Object = nullptr;
-    {
-        std::shared_lock s_Lock(g_Mutex);
-        const auto s_It = g_ByKey.find(p_Key);
+WorldScript::Replay WorldScript::PrepareReplay(const Fired& p_Fired, std::string& p_Name, uint32_t& p_TargetPin) {
+    std::shared_lock s_WatchLock(g_Mutex);
+    const auto s_It = g_ByKey.find(p_Fired.key);
 
-        if (s_It != g_ByKey.end()) {
-            s_Object = s_It->second;
-
-            if (const auto s_Entry = g_ByObject.find(s_Object); s_Entry != g_ByObject.end())
-                p_Name = s_Entry->second.name;
-        }
-    }
-
-    if (!s_Object) {
+    if (s_It == g_ByKey.end()) {
         g_Unknown.fetch_add(1, std::memory_order_relaxed);
-        return nullptr;
+        return Replay::Missing;
     }
+
+    const auto& s_Entry = g_ByObject.at(s_It->second);
+
+    if (!Shared() || !s_Entry.shared || !IsShareablePin(s_Entry.source, p_Fired.pin))
+        return Replay::Skip;
+
+    const uint32_t s_ReplayInput = ReplayInput(s_Entry.source);
+
+    if (p_Fired.kind == Value_Other || (s_ReplayInput && p_Fired.kind != Value_None))
+        return Replay::Skip;
+
+    const uint64_t s_Now = GetTickCount64();
 
     {
-        // Ours for a moment: if this game's script fires the same pin again by itself, it isn't
-        // told back to the partner who started it.
         std::lock_guard s_Lock(g_FiredMutex);
-        g_Quiet[QuietKey(p_Key, p_Pin)] = GetTickCount64() + 3000;
+        PinSeen& s_Seen = g_PinSeen[QuietKey(p_Fired.key, p_Fired.pin)];
+        auto& s_Stage = g_StoryStages[static_cast<size_t>(s_Entry.storyTrack)];
+        const bool s_Story = s_Entry.storyTrack != StoryTrack::None;
+
+        if (s_Story && s_Entry.storyStage <= s_Stage)
+            return Replay::Skip;
+
+        if (s_Seen.applied && s_Seen.kind == p_Fired.kind && s_Seen.bits == p_Fired.bits &&
+            (PlaysOnce(s_Entry.source) || s_Now - s_Seen.applied < DuplicateWindow(s_Entry.source)))
+            return Replay::Skip;
+
+        if (s_Story)
+            s_Stage = s_Entry.storyStage;
+
+        s_Seen.applied = s_Now;
+        s_Seen.fromPeer = s_Now;
+        s_Seen.kind = p_Fired.kind;
+        s_Seen.bits = p_Fired.bits;
     }
 
+    p_Name = s_Entry.name;
+    p_TargetPin = s_ReplayInput ? s_ReplayInput : p_Fired.pin;
     g_Applied.fetch_add(1, std::memory_order_relaxed);
-    ++t_Replaying;
-    return s_Object;
+    return s_ReplayInput || CapturesInput(s_Entry.source) ? Replay::Input : Replay::Output;
 }
 
-void WorldScript::EndReplay() {
-    if (t_Replaying > 0)
-        --t_Replaying;
+WorldScript::ReplayScope::ReplayScope() {
+    ++t_Replaying;
+}
+
+WorldScript::ReplayScope::~ReplayScope() {
+    --t_Replaying;
+}
+
+bool WorldScript::Replaying() {
+    return t_Replaying > 0;
 }
 
 WorldScript::Counts WorldScript::Stats() {

@@ -37,6 +37,7 @@ const char* MsgTypeName(MsgType p_Type) {
         case MsgType::PlayerState: return "PlayerState";
         case MsgType::NpcCheck: return "NpcCheck";
         case MsgType::NpcClaim: return "NpcClaim";
+        case MsgType::Body: return "Body";
         case MsgType::Pose: return "Pose";
         case MsgType::VictimPose: return "VictimPose";
         default: return "Unknown";
@@ -633,6 +634,25 @@ bool MsgItem::Read(ByteReader& r) {
     return r.U32(epoch) && r.U64(change.id) && r.U8(change.flags) && ReadTransform(r, change.xf);
 }
 
+void MsgBody::Write(ByteWriter& w) const {
+    w.U32(epoch);
+    w.U32(sequence);
+    w.U64(change.id);
+    w.U8(static_cast<uint8_t>(change.phase));
+    WriteTransform(w, change.xf);
+}
+
+bool MsgBody::Read(ByteReader& r) {
+    uint8_t s_Phase;
+
+    if (!r.U32(epoch) || !r.U32(sequence) || !r.U64(change.id) || !change.id ||
+        !r.U8(s_Phase) || s_Phase >= static_cast<uint8_t>(BodyPhase::Count) || !ReadTransform(r, change.xf))
+        return false;
+
+    change.phase = static_cast<BodyPhase>(s_Phase);
+    return true;
+}
+
 void MsgAlerts::Write(ByteWriter& w) const {
     w.U32(epoch);
     const size_t s_Count = std::min<size_t>(alerts.size(), kMaxAlerts);
@@ -769,10 +789,11 @@ bool MsgSkeleton::Read(ByteReader& r) {
 void MsgMissionEvent::Write(ByteWriter& w) const {
     w.Str(name);
     w.Str(json);
+    w.U32(epoch);
 }
 
 bool MsgMissionEvent::Read(ByteReader& r) {
-    return r.Str(name, 128) && r.Str(json, kMaxEventJson);
+    return r.Str(name, 128) && r.Str(json, kMaxEventJson) && r.U32(epoch);
 }
 
 } // namespace coop

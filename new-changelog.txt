@@ -1,0 +1,5 @@
+- Quest item pickups sync between players, and picked-up props disappear for both.
+- Mission progression and story dialogue sync when one player completes a shared step.
+- Camera scans sync for scannable objects and story objectives.
+- Peeping through a hole no longer teleports the other player.
+- NPC body dragging, dropping, dumping, and hiding sync between players.

@@ -17,7 +17,8 @@ namespace coop {
 // 16: NPC poses carry only the bones that changed (MsgNpcPose); item and body rest places.
 // 19: 0.15.0 (Steam addresses, NPC ownership ranges, deaths told by the game that killed): 0.14.0 can't
 //     join it (it would share NPCs by other rules), and updates itself.
-constexpr uint32_t kProtocolVersion = 19;
+// 22: body handling has its own ordered state and position stream.
+constexpr uint32_t kProtocolVersion = 22;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;
@@ -59,6 +60,7 @@ enum class MsgType : uint8_t {
     PlayerState,
     NpcCheck,
     NpcClaim,
+    Body,
     Count,
 };
 
@@ -260,12 +262,7 @@ enum ItemFlags : uint8_t {
     ItemFlag_Door = 1 << 1,
     ItemFlag_DoorOpen = 1 << 2,
     ItemFlag_DoorFromFront = 1 << 3, // the player was on the door's +Y side
-    // Not an item but a body (id: the NPC's), moved in the sender's game since it went down
-    // (dragged, dumped) and at rest now, at xf. The receiver moves its own there (see SdkWorld).
-    ItemFlag_Body = 1 << 4,
-    ItemFlag_BodyHidden = 1 << 5, // put away there: in a closet, a container, over a ledge
-    // At rest: an item that stopped moving, or a body that came to lie still in the game it fell
-    // in. The receiver holds its copy there a while against its own physics.
+    // At rest: the receiver holds its copy there a while against its own physics.
     ItemFlag_Rest = 1 << 6,
 };
 
@@ -282,6 +279,33 @@ struct ItemChange {
 struct MsgItem {
     uint32_t epoch = 0;
     ItemChange change;
+
+    void Write(ByteWriter& w) const;
+    bool Read(ByteReader& r);
+};
+
+enum class BodyPhase : uint8_t {
+    Dragging,
+    Dumping,
+    Released,
+    Settled,
+    Hidden,
+    NaturalRest, // where the NPC fell, before either player handled it
+    Count,
+};
+
+struct BodyChange {
+    uint64_t id = 0;
+    BodyPhase phase = BodyPhase::NaturalRest;
+    Transform xf;
+
+    bool Held() const { return phase == BodyPhase::Dragging || phase == BodyPhase::Dumping; }
+};
+
+struct MsgBody {
+    uint32_t epoch = 0;
+    uint32_t sequence = 0; // orders reliable transitions and unreliable positions for each NPC
+    BodyChange change;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -478,6 +502,7 @@ struct MsgPlayerState {
 struct MsgMissionEvent {
     std::string name;
     std::string json;
+    uint32_t epoch = 0; // 0 for notifications, otherwise the mission run the event mutates
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

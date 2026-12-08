@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "coop/BodyHandling.h"
 #include "coop/Session.h"
 
 #include "Log.h"
@@ -83,9 +84,13 @@ public:
     std::vector<PoseHook::Bone> m_NpcPoseBones;
     void KillNpc(uint64_t p_Id) override;
     void OnPeerMissionEvent(const std::string& p_Name, const std::string& p_Json) override;
+    void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) override;
     void CollectItemChanges(std::vector<coop::ItemChange>& p_Out) override;
     void ApplyPeerItem(const coop::ItemChange& p_Change) override;
     void ResetItems() override;
+    void CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held) override;
+    void ApplyPeerBody(const coop::BodyChange& p_Change) override;
+    void ResetBodySync() override;
     void CollectAlerts(std::vector<coop::NpcAlert>& p_Out) override;
     void ApplyPeerAlerts(const std::vector<coop::NpcAlert>& p_Alerts) override;
     size_t m_PeerAlertCount = 0; // NPCs kept alert for the partner (test channel)
@@ -302,28 +307,29 @@ public:
     void FindDoors();
     void CollectDoorChanges(std::vector<coop::ItemChange>& p_Out);
     void ApplyPeerDoor(const coop::ItemChange& p_Change);
-    void ForEachSceneEntity(const std::function<void(uint64_t, const ZEntityRef&)>& p_Do) const;
+    struct ScenePlacement {
+        ZEntityBlueprintFactoryBase* blueprint = nullptr;
+        ZEntityRef parent;
+        ZEntityBlueprintFactoryBase* parentFactory = nullptr;
+        uint64_t parentBlueprint = 0;
+        uint64_t member = 0;
+        bool localPlayerOnly = false;
+    };
+    void ForEachSceneEntity(const std::function<void(uint64_t, const ZEntityRef&, const ScenePlacement&)>& p_Do) const;
 
-    // Bodies (NPCs down), where each was last agreed to lie: moved in our game since (dragged,
-    // dumped, put away), the partner is told once it rests. Moved by the partner, ours is moved
-    // there (see MovedBody); put away by them, ours is hidden. A ragdoll set somewhere goes back to
-    // where it lay (its matrix set once, every frame, or with the ragdoll off and on again in the
-    // same frame: Paris, 3.280.0), so it is moved with its ragdoll off.
+    // Motion authored by our player and the state of our copy of the partner's body.
     struct Body {
-        coop::Vec3 agreed;
-        coop::Vec3 last;
+        ZActor* actor = nullptr;
+        coop::BodyHandling handling;
+        coop::Vec3 last {};
         double stillSince = 0.0;
-        double downAt = 0.0;
-        bool hidden = false;
-        bool gone = false;
+        double downAt = -1.0;
         // What it wears: 47 taking its clothes changes it (the partner is told, see BodyOutfit).
         bool outfitKnown = false;
         const void* kit = nullptr;
         int32_t charset = -1;
         int32_t variation = -1;
-        bool unseen = false; // the AI "unseen" switch pointed at it (see ApplyPeerBody)
         bool peerHidden = false; // put away in the partner's game: no drag, no knock-out icon here
-        bool handled = false;    // dragged or dumped by our 47 since last told (only that is told)
         // Still in its clothes (ZActor's m_bHasClothOutfit), watched on every scan: however the
         // game strips a body, this goes off, and the partner is told.
         bool clothKnown = false;
@@ -331,6 +337,13 @@ public:
         bool restTold = false; // where it came to lie, told once (it fell in our game: ours is the one that counts)
     };
     std::unordered_map<uint64_t, Body> m_Bodies;
+    mutable std::unordered_set<uint64_t> m_DisabledBodies;
+    struct PendingBody {
+        coop::BodyChange change;
+        double until;
+    };
+    std::unordered_map<uint64_t, PendingBody> m_PendingBodies;
+    bool m_ResendBodyChanges = false;
     // Bodies we put down for the partner (their kill or knock-out, shown here): where theirs
     // lies is where ours should.
     std::unordered_set<uint64_t> m_DownForPartner;
@@ -346,7 +359,9 @@ public:
         double lastHeld = -100.0;  // the partner's stream last placed it (a drag)
         enum Stage { Held, Settling, Waiting } stage = Held; // Waiting: a retry after a pull that stalled
         bool hiddenMove = false;   // moved out of sight (no one near): shown once it lies there
+        bool blockedDrag = false;  // our drag prompt was blocked for the partner's grip
         bool drag = false;
+        std::deque<coop::Vec3> path;
         coop::Vec3 prev {}, vel {};
         bool hasPrev = false;
         float startOff = 0.f;
@@ -361,9 +376,8 @@ public:
         int hops = 0, tries = 0;
     };
     std::unordered_map<uint64_t, MovedBody> m_MovedBodies;
-    // Test: 0 as it should, 2 hidden as before (moved bodies hidden, drags not followed).
+    // Test: mode 2 disables the movement controller.
     int m_BodyMoveMode = 0;
-    bool m_BodiesStuck = false;
     uint32_t m_BodyMovesOk = 0, m_BodyMovesFailed = 0, m_BodyHops = 0, m_BodyRetries = 0;
     double m_LastBodyPull = 0.0;
     double m_NextUnitCheck = 0.0;
@@ -378,6 +392,7 @@ public:
     // Unseen to our AI (the switch the stand-in has): a body that lies elsewhere in the partner's
     // game, or is put away there, raises no alarm here.
     void MakeBodyUnseen(uint64_t p_Id, ZActor* p_Actor);
+    void ClearBodyUnseen(uint64_t p_Id);
     // The shared id of one of the level's NPCs (0 if it isn't one, or is the stand-in).
     uint64_t NpcIdOf(ZActor* p_Actor) const;
     // A hit (an SHitInfo) dealt by our own 47: its weapon owner, read through the game's type info.
@@ -387,7 +402,7 @@ public:
     void MoveBodyTo(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf, bool p_Hidden = true);
     void UpdateMovedBodies();
     void ForgetMovedBody(uint64_t p_Id);
-    void HideBodyForPartner(uint64_t p_Id, ZActor* p_Actor, bool p_PutAway);
+    void HideBodyForPartner(uint64_t p_Id, ZActor* p_Actor);
     std::string DescribeMovedBodies() const;
     // Items the partner moved, held where they said for a moment (see ApplyPeerItem).
     struct PinnedItem {
@@ -408,14 +423,15 @@ public:
         coop::Transform from, to;
     } m_Probe;
     void UpdateBodyProbe();
-    std::vector<ZEntityRef> m_BodyUnseen; // the scene's, freed with it
+    std::unordered_map<uint64_t, ZEntityRef> m_BodyUnseen; // the scene's, freed with it
     void RememberBodyOutfit(Body& p_Body, ZActor* p_Actor);
-    void CollectBodyChanges(std::vector<coop::ItemChange>& p_Out);
-    void ApplyPeerBody(const coop::ItemChange& p_Change);
-    void AgreeBody(uint64_t p_Id, ZActor* p_Actor);
+    bool TryApplyPeerBody(const coop::BodyChange& p_Change);
+    void RetryPeerBodies();
     std::string BodyTest(const std::string& p_Arg);
     // Team events the world wants sent to the partner (name, text), taken each frame while synced.
-    std::vector<std::pair<std::string, std::string>> TakeOutgoingEvents() { return std::exchange(m_OutgoingEvents, {}); }
+    std::vector<std::pair<std::string, std::string>> TakeOutgoingEvents();
+    void NoteQuestPickup(const std::string& p_Json);
+    void UpdateMissionSync();
     // A body's outfit changed in the partner's game (47 took its clothes): "id repositoryId charset
     // variation nude". Kept and tried again for a while when that body isn't down here yet.
     void ApplyPeerBodyOutfit(const std::string& p_Text);
@@ -463,18 +479,40 @@ public:
     float m_PinTestYaw = 0.f; // test: puppets are put down turned by this many degrees
     // The script sync (WorldScript.h): the level's interactions by their place in the scene.
     std::unordered_map<uint64_t, ZEntityRef> m_ScriptRefs;
+    std::unordered_map<const void*, uint64_t> m_ItemSpawnerKeys;
+    std::unordered_set<uint64_t> m_HiddenQuestSpawners;
     std::vector<WorldScript::Fired> m_ScriptFired;
-    struct PendingPin {
-        uint64_t key;
-        uint32_t pin;
-        double at;
-        int kind = 0;
-        uint32_t bits = 0;
+    struct MissionFlag {
+        ZEntityRef value;
+        ZEntityRef source;
+        uint32_t pin = 0;
+        bool active = false;
     };
-    std::vector<PendingPin> m_PendingPins;
+    std::vector<MissionFlag> m_MissionFlags;
+    double m_NextMissionFlagScan = 0.0;
+    struct PendingMissionAction {
+        double until = 0.0;
+        WorldScript::Fired pin;
+        std::string questItem;
+        uint64_t questSpawner = 0;
+        bool requested = false;
+    };
+    std::deque<PendingMissionAction> m_PendingMissionActions;
+    TResourcePtr<ZTemplateEntityFactory> m_ItemRepository;
+    std::unordered_map<std::string, uint64_t> m_LocalQuestItems;
+    std::unordered_map<std::string, uint64_t> m_ToldQuestItems;
+    std::unordered_set<std::string> m_PeerQuestItems;
+    bool m_QuestInventoryScanned = false;
+    bool LoadItemRepository();
+    bool IsQuestItem(const ZRepositoryID& p_Id) const;
+    void RecordQuestPickup(std::string p_Id, uint64_t p_Spawner);
+    uint64_t FindQuestSpawner(const ZRepositoryID& p_Id, uint64_t p_Key) const;
+    void HidePeerQuestItem(const ZRepositoryID& p_Id, uint64_t p_Spawner);
+    void CompletePeerQuestPickup(const PendingMissionAction& p_Action);
+    bool ApplyPeerQuestItem(PendingMissionAction& p_Action);
     void UpdateScriptSync();
-    void ApplyPeerScriptPin(const std::string& p_Text);
-    void RetryPeerScriptPins();
+    bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin);
+    void UpdatePeerMissionActions();
     double m_NextNpcTable = 0.0;
     void NoteNpcTable();
     void FlushNpcPins();
@@ -530,7 +568,7 @@ public:
     void UpdatePoses();
     std::string BodyMoveTest(const std::string& p_Arg);
     std::string BodyProbeStart(const std::string& p_Arg);
-    void SetBodyMoveMode(int p_Mode) { m_BodyMoveMode = p_Mode; m_BodiesStuck = false; }
+    void SetBodyMoveMode(int p_Mode) { m_BodyMoveMode = p_Mode; }
     std::string DescribeVictims() const;
     // Test: puts our 47 that far behind the nearest standing NPC, facing the same way (ready to subdue).
     std::string StepBehindNearestNpc(float p_Distance, bool p_Loneliest = false);
@@ -733,11 +771,9 @@ private:
     // Knocks out (alive) or kills the partner's victim here, as it is on their screen.
     void PutDown(ZActor* p_Actor, uint64_t p_Id, uint8_t p_Flags);
     bool m_RemoteVictimDowned = false; // put down here already
-    bool m_RemoteVictimDragged = false; // and moved since (a drag), so posed again
     // Its AI held still while the partner has it: standing beside our 47's takedown, it saw that
     // and raised the alarm, though the partner was taking it down at the same moment.
     bool m_RemoteVictimStilled = false;
-    coop::Vec3 m_RemoteVictimDownPos;
     // Knocked out by the partner. There is no way to knock an NPC out on command, so here it is
     // killed without a ragdoll and held in the partner's last pose, but still reported as alive.
     std::unordered_set<uint64_t> m_HeldDown;

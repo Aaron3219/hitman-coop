@@ -1570,6 +1570,34 @@ TEST(Session_MissionEventsReachPeer) {
     CHECK(d.clientWorld.peerEvents.back() == "ContractEnd:{\"Value\":{}}");
 }
 
+TEST(Session_WorldEventsUseTheCurrentMissionRunAndArriveInOrder) {
+    Duo d(29);
+    d.HostLoads(c_Miami, 0);
+    d.Start();
+    d.Step(1.0);
+    d.host.SendWorldEvent("Coop_Pin", "while loading");
+
+    d.ClientLoads(c_Miami, 0, 0.f);
+    REQUIRE(d.StepUntilSynced(3.0));
+
+    d.client.SendWorldEvent("Coop_QuestItem", "quest item");
+    d.client.SendWorldEvent("Coop_Pin", "uses quest item");
+    d.Step(0.5);
+    CHECK((d.hostWorld.peerWorldEvents == std::vector<std::string> {
+        "Coop_QuestItem:quest item", "Coop_Pin:uses quest item"
+    }));
+    CHECK(d.clientWorld.peerWorldEvents.empty());
+
+    d.client.SendWorldEvent("Coop_Pin", "from the previous run");
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    REQUIRE(d.StepUntilSynced(3.0));
+    d.host.SendWorldEvent("Coop_Pin", "from the current run");
+    d.Step(0.5);
+    CHECK(d.hostWorld.peerWorldEvents.size() == 2);
+    CHECK((d.clientWorld.peerWorldEvents == std::vector<std::string> { "Coop_Pin:from the current run" }));
+}
+
 TEST(Session_ItemChangesReachPeer) {
     Duo d(30);
     d.HostLoads(c_Miami, 0);
@@ -1590,17 +1618,72 @@ TEST(Session_ItemChangesReachPeer) {
     CHECK(!d.clientWorld.peerItems[0].Taken());
     CHECK(Distance(d.clientWorld.peerItems[0].xf.pos, s_Dropped.xf.pos) < 0.01f);
 
-    // Where it came to rest, and where a body came to lie: their flags arrive as sent.
+    // The item came to rest after being dropped.
     ItemChange s_Rest { 0x42, ItemFlag_Rest, {} };
     s_Rest.xf.pos = { 3.2f, 4.1f, 0.02f };
-    ItemChange s_Body { 0x1000, static_cast<uint8_t>(ItemFlag_Body | ItemFlag_Rest), {} };
-    s_Body.xf.pos = { -7.f, 2.f, 0.1f };
     d.hostWorld.itemChanges.push_back(s_Rest);
-    d.hostWorld.itemChanges.push_back(s_Body);
     d.Step(0.5);
-    REQUIRE(d.clientWorld.peerItems.size() == 3);
+    REQUIRE(d.clientWorld.peerItems.size() == 2);
     CHECK(d.clientWorld.peerItems[1].flags == ItemFlag_Rest && Distance(d.clientWorld.peerItems[1].xf.pos, s_Rest.xf.pos) < 0.01f);
-    CHECK(d.clientWorld.peerItems[2].flags == (ItemFlag_Body | ItemFlag_Rest) && d.clientWorld.peerItems[2].id == 0x1000);
+}
+
+TEST(Session_BodyReleaseWinsOverLateDragPositions) {
+    Duo d(105);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+
+    BodyChange body { 37, BodyPhase::Dragging, {} };
+    d.hostWorld.bodyChanges.push_back(body);
+    body.xf.pos.x = 1.f;
+    d.hostWorld.heldBodies = { body };
+    d.Step(0.25);
+    REQUIRE(!d.clientWorld.peerBodies.empty());
+    CHECK(d.clientWorld.peerBodies.back().Held());
+    CHECK(d.clientWorld.peerBodies.back().xf.pos.x == 1.f);
+
+    d.net->config.minLatency = d.net->config.maxLatency = 0.6;
+    body.xf.pos.x = 2.f;
+    d.hostWorld.heldBodies = { body };
+    d.Step(0.2);
+
+    d.net->config.minLatency = d.net->config.maxLatency = 0.01;
+    d.hostWorld.heldBodies.clear();
+    body.phase = BodyPhase::Released;
+    body.xf.pos.x = 2.2f;
+    d.hostWorld.bodyChanges.push_back(body);
+    d.Step(0.25);
+    REQUIRE(d.clientWorld.peerBodies.back().phase == BodyPhase::Released);
+    const auto received = d.clientWorld.peerBodies.size();
+
+    d.Step(0.6);
+    CHECK(d.clientWorld.peerBodies.size() == received);
+    CHECK(!d.clientWorld.remoteVictim.id);
+}
+
+TEST(Session_BodyDumpAndHideAreReliable) {
+    Duo d(106);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+
+    d.net->config.cut = true;
+    BodyChange body { 37, BodyPhase::Dumping, {} };
+    d.clientWorld.bodyChanges.push_back(body);
+    d.Step(0.25);
+    body.phase = BodyPhase::Hidden;
+    d.clientWorld.bodyChanges.push_back(body);
+    d.Step(0.25);
+    CHECK(d.hostWorld.peerBodies.empty());
+
+    d.net->config.cut = false;
+    d.net->config.duplicate = 1.0;
+    d.Step(1.0);
+    REQUIRE(d.hostWorld.peerBodies.size() == 2);
+    CHECK(d.hostWorld.peerBodies[0].phase == BodyPhase::Dumping && d.hostWorld.peerBodies[0].id == body.id);
+    CHECK(d.hostWorld.peerBodies[1].phase == BodyPhase::Hidden && d.hostWorld.peerBodies[1].id == body.id);
 }
 
 TEST(Session_SkeletonSentOnceAndOnChange) {

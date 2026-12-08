@@ -309,6 +309,8 @@ void HitmanCoop::Init() {
     // The script sync (WorldScript.h). [sync] scripted_actions = false: watched, never shared.
     WorldScript::SetShared(GetSettingBool("sync", "scripted_actions", true));
     Hooks::SignalOutputPin->AddDetour(this, &HitmanCoop::OnSignalOutputPin);
+    if (Hooks::SignalInputPin)
+        Hooks::SignalInputPin->AddDetour(this, &HitmanCoop::OnSignalInputPin);
     m_World.m_EventHook = [this](const std::string& p_Name, const std::string& p_Json) { return OnTeamEvent(p_Name, p_Json); };
 
     if (m_Test.Enabled()) {
@@ -1806,12 +1808,13 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     m_World.UpdatePauseCap();
     UpdateWaitForPartner(s_Now, m_FrameStatus);
     m_World.UpdateRestart(m_LevelState == static_cast<int>(ZLevelManager::EGameState::EGS_Playing));
+    m_World.UpdateMissionSync();
 
     // What the world tells the partner itself (a body's clothes taken, an item dropped). Kept while
     // not synced (the partner loading in): taken then, a stripped body stayed dressed for them.
     if (m_FrameStatus.synced && m_Session)
         for (auto& [s_Name, s_Text] : m_World.TakeOutgoingEvents())
-            m_Session->SendMissionEvent(s_Name, s_Text);
+            m_Session->SendWorldEvent(s_Name, s_Text);
 
     // Shots that hit the partner's stand-in: both are told, once in a while.
     if (const int s_Hits = m_FriendlyHits.exchange(0); s_Hits > 0 && s_Now - m_FriendlyToldAt > 6.0 && m_FrameStatus.synced) {
@@ -2490,20 +2493,45 @@ void HitmanCoop::OnMissionRestarted(const std::string& p_Scene) {
     }
 }
 
-// Every output pin any entity signals, on whatever thread: all but the level's interactions are
-// turned away at once (WorldScript.h).
-DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data) {
+static void NoteScriptPin(const ZEntityRef& p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data, bool p_Input) {
+    if (!WorldScript::MightWatch(p_Entity.m_pObj))
+        return;
+
     const bool s_HasData = !p_Data.IsEmpty();
     const char* s_Type = s_HasData && p_Data.GetTypeID() && p_Data.GetTypeID()->GetTypeInfo() ? p_Data.GetTypeID()->GetTypeInfo()->pszTypeName : nullptr;
-    const WorldScript::ValueKind s_Kind = s_HasData ? WorldScript::KindOf(s_Type) : WorldScript::Value_None;
+    WorldScript::ValueKind s_Kind = WorldScript::Value_None;
+
+    if (s_HasData)
+        s_Kind = s_Type ? WorldScript::KindOf(s_Type) : WorldScript::Value_Other;
+
     uint32_t s_Bits = 0;
 
-    if (s_Kind == WorldScript::Value_Bool)
+    if (const auto* s_Ref = s_HasData ? p_Data.As<ZEntityRef>() : nullptr) {
+        if (!*s_Ref)
+            s_Kind = WorldScript::Value_NullEntity;
+        else if (WorldScript::IsHero(s_Ref->m_pObj))
+            s_Kind = WorldScript::Value_Hero;
+    }
+    else if (!p_Data.GetData() && s_HasData)
+        s_Kind = WorldScript::Value_Other;
+    else if (s_Kind == WorldScript::Value_Bool)
         s_Bits = *static_cast<const uint8_t*>(p_Data.GetData()) ? 1 : 0;
     else if (s_Kind != WorldScript::Value_None && s_Kind != WorldScript::Value_Other && p_Data.GetData())
         std::memcpy(&s_Bits, p_Data.GetData(), sizeof(s_Bits));
 
-    WorldScript::OnOutputPin(p_Entity.m_pObj, p_PinId, s_Kind, s_Bits, s_Type);
+    WorldScript::OnPin(p_Entity.m_pObj, p_PinId, s_Kind, s_Bits, s_Type, p_Input);
+}
+
+DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data) {
+    NoteScriptPin(p_Entity, p_PinId, p_Data, false);
+    return HookResult<bool>(HookAction::Continue());
+}
+
+DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalInputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data) {
+    if (WorldScript::BlocksReplay(p_Entity.m_pObj, p_PinId))
+        return HookResult<bool>(HookAction::Return(), false);
+
+    NoteScriptPin(p_Entity, p_PinId, p_Data, true);
     return HookResult<bool>(HookAction::Continue());
 }
 
@@ -2618,6 +2646,9 @@ DEFINE_PLUGIN_DETOUR(
 
         const std::string s_Json(s_Data.c_str(), s_Data.size());
         const std::string s_Name = EventName(s_Json);
+
+        if (s_Name == "ItemPickedUp")
+            m_World.NoteQuestPickup(s_Json);
 
         // An NPC we killed only to match the partner's game: theirs scores it, ours must not.
         // Its kill, and witnesses or finds of its body: those were the partner's, in their game.

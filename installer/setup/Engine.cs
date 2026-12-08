@@ -51,6 +51,12 @@ namespace HitmanCoopSetup
             get { return Version.StartsWith("3.280.") ? "3.280" : "3.290"; }
         }
 
+        public bool SupportsBuild(string build)
+        {
+            return Version.StartsWith(build + ".", StringComparison.Ordinal) ||
+                (build == "3.290" && Version.StartsWith("3.300.", StringComparison.Ordinal));
+        }
+
         public string Retail
         {
             get { return System.IO.Path.Combine(Path, "Retail"); }
@@ -579,7 +585,7 @@ namespace HitmanCoopSetup
             log("Game: HITMAN World of Assassination " + game.Version + " (" + game.Store + ") in " + game.Path);
             log("Installing the HITMAN Co-op " + Program.Version + " build for game " + build + ".x.");
 
-            if (!game.Version.StartsWith(build + "."))
+            if (!game.SupportsBuild(build))
                 log("Note: there's no HITMAN Co-op build for game " + game.Version + "; the " + build + " one is installed. Co-op stays off in the game (it says so) until the game is updated.");
 
             progress(5, "Checking your game");

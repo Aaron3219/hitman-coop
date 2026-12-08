@@ -5,6 +5,7 @@
 
 #include "SimNetwork.h"
 #include "TestFramework.h"
+#include "coop/BodyHandling.h"
 #include "coop/Connection.h"
 #include "coop/Interpolation.h"
 #include "coop/Protocol.h"
@@ -130,7 +131,9 @@ TEST(Protocol_RoundTripAll) {
     }
     {
         MsgMissionEvent m { "ContractEnd", "{\"x\":1}" }, o;
-        CHECK(Decode(Encode(m), o) && o.name == m.name && o.json == m.json);
+        CHECK(Decode(Encode(m), o) && o.name == m.name && o.json == m.json && o.epoch == 0);
+        m.epoch = 7;
+        CHECK(Decode(Encode(m), o) && o.epoch == 7);
     }
     {
         MsgChat m { 1, "Wait for me" }, o;
@@ -352,6 +355,75 @@ TEST(Protocol_RejectsTrailingBytes) {
     s_Bytes.push_back(0);
     MsgSceneReady o;
     CHECK(!Decode(s_Bytes, o));
+}
+
+TEST(Protocol_BodyRoundTripAndValidation) {
+    MsgBody m { 8, 41, { 15, BodyPhase::Dumping, {} } };
+    m.change.xf.pos = { 12.f, -5.f, 3.f };
+    MsgBody decoded;
+    REQUIRE(Decode(Encode(m), decoded));
+    CHECK(decoded.epoch == m.epoch && decoded.sequence == m.sequence);
+    CHECK(decoded.change.id == m.change.id && decoded.change.phase == BodyPhase::Dumping);
+    CHECK(Distance(decoded.change.xf.pos, m.change.xf.pos) < 0.001f);
+
+    m.change.phase = BodyPhase::Count;
+    CHECK(!Decode(Encode(m), decoded));
+    m.change.phase = BodyPhase::Released;
+    m.change.xf.pos.z = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!Decode(Encode(m), decoded));
+    m.change.xf.pos.z = 3.f;
+    m.change.id = 0;
+    CHECK(!Decode(Encode(m), decoded));
+}
+
+TEST(BodyHandling_ShortDragReleasesAndSettles) {
+    BodyHandling handling;
+    BodyChange sample { 71, BodyPhase::Released, {} };
+    CHECK(!handling.Observe(sample, 0.0)); // the initial fall is independent of dragging
+    sample.phase = BodyPhase::Dragging;
+    REQUIRE(handling.Observe(sample, 0.12));
+    sample.xf.pos.x = 0.4f;
+    CHECK(!handling.Observe(sample, 0.16));
+    CHECK(handling.Latest().xf.pos.x == 0.4f);
+    sample.phase = BodyPhase::Released;
+    REQUIRE(handling.Observe(sample, 0.2));
+    CHECK(handling.Latest().phase == BodyPhase::Released);
+    sample.xf.pos.z = -1.f;
+    CHECK(!handling.Observe(sample, 0.6));
+    CHECK(!handling.Observe(sample, 1.15));
+    REQUIRE(handling.Observe(sample, 1.3));
+    CHECK(handling.Latest().phase == BodyPhase::Settled && handling.Latest().xf.pos.z == -1.f);
+    sample.phase = BodyPhase::Hidden;
+    CHECK(!handling.Observe(sample, 3.5)); // later removal was not part of this drag
+}
+
+TEST(BodyHandling_CanHideImmediatelyAfterStartingADump) {
+    BodyHandling handling;
+    BodyChange sample { 71, BodyPhase::Hidden, {} };
+    CHECK(!handling.Observe(sample, 0.0)); // initially absent or hidden by the game itself
+    sample.phase = BodyPhase::Dragging;
+    REQUIRE(handling.Observe(sample, 0.1));
+    sample.phase = BodyPhase::Dumping;
+    REQUIRE(handling.Observe(sample, 0.2));
+    sample.phase = BodyPhase::Hidden;
+    REQUIRE(handling.Observe(sample, 0.21));
+    CHECK(handling.Latest().phase == BodyPhase::Hidden);
+    CHECK(!handling.Observe(sample, 1.0));
+    sample.phase = BodyPhase::Released;
+    CHECK(!handling.Observe(sample, 2.0));
+}
+
+TEST(BodyHandling_TracksADumpThatRemovesTheActor) {
+    BodyHandling handling;
+    BodyChange sample { 77, BodyPhase::Dumping, {} };
+    REQUIRE(handling.Observe(sample, 0.0));
+    sample.phase = BodyPhase::Released;
+    REQUIRE(handling.Observe(sample, 0.4));
+    REQUIRE(handling.Observe(sample, 1.1));
+    CHECK(handling.Latest().phase == BodyPhase::Settled);
+    REQUIRE(handling.ObserveMissing(false, 1.25));
+    CHECK(handling.Latest().phase == BodyPhase::Hidden);
+    CHECK(!handling.ObserveMissing(false, 1.4));
 }
 
 TEST(Protocol_RejectsAbsurdPositions) {

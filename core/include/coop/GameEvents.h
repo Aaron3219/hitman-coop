@@ -2,6 +2,7 @@
 
 #include <set>
 #include <string>
+#include <string_view>
 
 #include "Protocol.h"
 
@@ -14,6 +15,18 @@ namespace GameEvents {
     // The value after "Key": anywhere in the JSON (the first one). False if missing or another type.
     bool String(const std::string& p_Json, const char* p_Key, std::string& p_Out);
     bool Bool(const std::string& p_Json, const char* p_Key, bool& p_Out);
+
+    // Repository IDs travel as canonical GUIDs. An invalid or empty ID returns an empty string.
+    std::string NormalizeRepositoryId(std::string_view p_Id);
+    // The repository ID of a mission item or key acquired by 47, including pickups without a world item.
+    std::string QuestPickup(const std::string& p_Name, const std::string& p_Json);
+    // The scene key identifies the physical source when several props share a repository ID.
+    struct QuestPickupEvent {
+        std::string repositoryId;
+        uint64_t spawner = 0;
+    };
+    std::string EncodeQuestPickup(const QuestPickupEvent& p_Pickup);
+    bool DecodeQuestPickup(std::string_view p_Text, QuestPickupEvent& p_Pickup);
 
     // UTF-8 text in plain printable letters (the overlay's font has no accents): "André" -> "Andre".
     std::string PlainText(const std::string& p_Utf8, size_t p_MaxLen = 64);

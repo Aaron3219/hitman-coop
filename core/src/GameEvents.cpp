@@ -1,6 +1,7 @@
 #include "coop/GameEvents.h"
 
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 
@@ -91,6 +92,68 @@ bool Bool(const std::string& p_Json, const char* p_Key, bool& p_Out) {
     }
 
     return false;
+}
+
+std::string NormalizeRepositoryId(std::string_view p_Id) {
+    if (p_Id.size() != 36 || p_Id == "00000000-0000-0000-0000-000000000000")
+        return {};
+
+    std::string s_Id(p_Id);
+
+    for (size_t i = 0; i < s_Id.size(); ++i) {
+        char& s_Char = s_Id[i];
+
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s_Char != '-')
+                return {};
+        }
+        else {
+            if (s_Char >= 'A' && s_Char <= 'F')
+                s_Char += 'a' - 'A';
+
+            if (!(s_Char >= '0' && s_Char <= '9') && !(s_Char >= 'a' && s_Char <= 'f'))
+                return {};
+        }
+    }
+
+    return s_Id;
+}
+
+std::string QuestPickup(const std::string& p_Name, const std::string& p_Json) {
+    if (p_Name != "ItemPickedUp")
+        return {};
+
+    std::string s_Reward, s_Type, s_Id;
+    String(p_Json, "ActionRewardType", s_Reward);
+    String(p_Json, "ItemType", s_Type);
+
+    if (s_Reward != "AR_QuestItem" && s_Reward != "AR_Key" && s_Reward != "AR_Keycard" &&
+        s_Type != "Other_Keycard_A" && s_Type != "eOther_Keycard_A")
+        return {};
+
+    return String(p_Json, "RepositoryId", s_Id) ? NormalizeRepositoryId(s_Id) : std::string();
+}
+
+std::string EncodeQuestPickup(const QuestPickupEvent& p_Pickup) {
+    return p_Pickup.repositoryId + " " + std::to_string(p_Pickup.spawner);
+}
+
+bool DecodeQuestPickup(std::string_view p_Text, QuestPickupEvent& p_Pickup) {
+    const size_t s_Space = p_Text.find(' ');
+
+    if (s_Space == std::string_view::npos)
+        return false;
+
+    QuestPickupEvent s_Pickup;
+    s_Pickup.repositoryId = NormalizeRepositoryId(p_Text.substr(0, s_Space));
+    const char* s_End = p_Text.data() + p_Text.size();
+    const auto s_Parsed = std::from_chars(p_Text.data() + s_Space + 1, s_End, s_Pickup.spawner);
+
+    if (s_Pickup.repositoryId.empty() || s_Parsed.ec != std::errc() || s_Parsed.ptr != s_End)
+        return false;
+
+    p_Pickup = std::move(s_Pickup);
+    return true;
 }
 
 std::string PlainText(const std::string& p_Utf8, size_t p_MaxLen) {

@@ -13,12 +13,29 @@
 // its script stayed where it was, and whichever game ran the NPC, the mission was stuck (a target
 // who never spoke again after the NDA was signed, 0.13.95).
 //
-// This watches the pins of the level's interactions. One fired while our 47 stands at it is told
-// to the partner, whose game signals the same pin on the same entity (found by its place in the
-// scene, the same in both games): the script there goes on as if their player had done it.
-// Doors, items, outfits, bodies, containers and hiding places are left out: they have their own
-// sync, and firing their pins a second time would undo it.
+// Each replay targets the matching entity in the partner's scene. Authored camera, conversation
+// and story signals run the game's own completion or playback inputs.
 namespace WorldScript {
+
+enum class Source {
+    Action, Pickup, LevelObjective, Objective, Breadcrumb, CameraScan, CameraHack,
+    Conversation, ProgressFlag, StoryState, LocalPeeking
+};
+
+enum class StoryTrack { None, StaffEscort, Butler, Count };
+
+constexpr uint32_t PinId(const char* p_Name) {
+    uint32_t s_Hash = 0xFFFFFFFF;
+
+    for (; *p_Name; ++p_Name) {
+        s_Hash ^= static_cast<uint8_t>(*p_Name);
+
+        for (int i = 0; i < 8; ++i)
+            s_Hash = (s_Hash >> 1) ^ (0xEDB88320 & (0 - (s_Hash & 1)));
+    }
+
+    return ~s_Hash;
+}
 
 struct Watched {
     void* object = nullptr;  // the entity (ZEntityRef::m_pObj)
@@ -28,36 +45,55 @@ struct Watched {
     bool hasPos = false;
     float pos[3] {};
     char name[40] {};
+    Source source = Source::Action;
+    StoryTrack storyTrack = StoryTrack::None;
+    uint8_t storyStage = 0;
 };
 
 // The level's interactions, set when a mission is ready (replaces the last list).
 void SetWatched(std::vector<Watched> p_List);
 void Clear();
 // Where our 47 stands (each frame).
-void SetHero(float p_X, float p_Y, float p_Z, bool p_Valid);
+void SetHero(float p_X, float p_Y, float p_Z, void* p_Hero);
+bool IsHero(void* p_Object);
 // [sync] scripted_actions: told and applied, or only watched (the flight recorder still gets them).
 void SetShared(bool p_On);
 bool Shared();
 
 // What a pin carries: nothing, or a simple value that can be sent (anything else is never shared).
-enum ValueKind : int { Value_None = 0, Value_Int32 = 1, Value_Bool = 2, Value_Float = 3, Value_UInt32 = 4, Value_Other = -1 };
+enum ValueKind : int {
+    Value_None = 0, Value_Int32 = 1, Value_Bool = 2, Value_Float = 3, Value_UInt32 = 4,
+    Value_Hero = 5, Value_NullEntity = 6, Value_Other = -1
+};
 ValueKind KindOf(const char* p_TypeName);
 
-// From the output pin hook, on whatever thread signals it. Cheap for anything not watched.
-void OnOutputPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName);
+// Called from the pin hooks, on whichever thread signals the pin.
+bool MightWatch(void* p_Object);
+void OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName, bool p_Input);
+bool BlocksReplay(void* p_Object, uint32_t p_Pin);
 
 struct Fired {
-    uint64_t key;
-    uint32_t pin;
+    uint64_t key = 0;
+    uint32_t pin = 0;
     int kind = Value_None;
     uint32_t bits = 0; // the value's bytes (int32, bool, float32, uint32)
 };
+std::string Encode(const Fired& p_Fired);
+bool Decode(const std::string& p_Text, Fired& p_Out);
 // What our player set off since the last call (the game's main thread).
 bool Take(std::vector<Fired>& p_Out);
-// The partner's: the entity to signal, or nullptr when this game doesn't have it. Marks it, so
-// the pin we then signal isn't told back.
-void* BeginReplay(uint64_t p_Key, uint32_t p_Pin, std::string& p_Name);
-void EndReplay();
+
+enum class Replay { Missing, Skip, Input, Output };
+Replay PrepareReplay(const Fired& p_Fired, std::string& p_Name, uint32_t& p_TargetPin);
+
+class ReplayScope {
+public:
+    ReplayScope();
+    ~ReplayScope();
+    ReplayScope(const ReplayScope&) = delete;
+    ReplayScope& operator=(const ReplayScope&) = delete;
+};
+bool Replaying();
 
 struct Counts {
     size_t watched = 0, shared = 0;
