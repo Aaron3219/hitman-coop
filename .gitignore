@@ -1,5 +1,6 @@
 /_deps/
-/_build/
+/_build
+/_build-3280/
 /_dist/
 /core/build*/
 /ref/
