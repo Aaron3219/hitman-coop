@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -304,7 +305,7 @@ private:
     std::string HelloRejection(const MsgHello& p_Hello) const;
     bool IsReturningPartner(const MsgHello& p_Hello, const Endpoint& p_From) const;
     void HandleHello(const MsgHello& p_Hello, double p_Now);
-    void RejectStranger(const Endpoint& p_From, const std::string& p_Reason);
+    void RejectStranger(Connection& p_Offer, const std::string& p_Reason, double p_Now);
 
     void UpdateScene();
     void UpdateAvatar(double p_Now);
@@ -474,6 +475,8 @@ private:
 
     std::unique_ptr<IDatagramSocket> m_Socket;
     std::unique_ptr<Connection> m_Conn;
+    std::unique_ptr<Connection> m_LegacyProbe;
+    std::deque<uint64_t> m_RetiredConnectionIds;
 
     SessionRole m_Role = SessionRole::None;
     SessionState m_State = SessionState::Idle;

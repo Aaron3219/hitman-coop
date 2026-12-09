@@ -9,13 +9,10 @@ static constexpr size_t c_HeaderSize = 2 + 2 + 2 + 4 + 1;
 static constexpr size_t c_MessageHeaderMax = 1 + 1 + 2 + 2;
 static constexpr uint8_t c_FlagReliable = 1;
 
-// How long after the newest packet one it overtook on the way can still come.
-static constexpr double c_OvertakenWithin = 1.0;
-
-Connection::Connection(Endpoint p_Remote, uint16_t p_InitialSeq, uint16_t p_InitialReliableId) :
+Connection::Connection(Endpoint p_Remote, uint64_t p_ConnectionId, uint16_t p_InitialSeq, uint16_t p_InitialReliableId) :
     m_Remote(p_Remote),
-    m_FirstSeq(p_InitialSeq == 0 ? 1 : p_InitialSeq),
-    m_LocalSeq(m_FirstSeq),
+    m_Id(p_ConnectionId),
+    m_LocalSeq(p_InitialSeq == 0 ? 1 : p_InitialSeq),
     m_NextReliableId(p_InitialReliableId),
     m_NextExpectedReliable(p_InitialReliableId) {}
 
@@ -51,7 +48,8 @@ double Connection::ResendInterval() const {
 
 void Connection::Flush(double p_Now, std::vector<std::vector<uint8_t>>& p_Out) {
     std::vector<OutMessage> s_Batch;
-    size_t s_BatchBytes = c_HeaderSize;
+    const size_t s_HeaderBytes = c_HeaderSize + (m_Id ? sizeof(m_Id) : 0);
+    size_t s_BatchBytes = s_HeaderBytes;
     size_t s_PacketsBuilt = 0;
 
     const auto s_Push = [&](const OutMessage& p_Msg) -> bool {
@@ -64,7 +62,7 @@ void Connection::Flush(double p_Now, std::vector<std::vector<uint8_t>>& p_Out) {
             WritePacket(s_Batch, p_Now, p_Out);
             ++s_PacketsBuilt;
             s_Batch.clear();
-            s_BatchBytes = c_HeaderSize;
+            s_BatchBytes = s_HeaderBytes;
 
             if (s_PacketsBuilt == kMaxPacketsPerFlush)
                 return false;
@@ -157,7 +155,11 @@ void Connection::WritePacket(
 
     const uint16_t s_Seq = m_LocalSeq++;
 
-    s_Writer.U16(kPacketMagic);
+    s_Writer.U16(m_Id ? kSessionPacketMagic : kPacketMagic);
+
+    if (m_Id)
+        s_Writer.U64(m_Id);
+
     s_Writer.U16(s_Seq);
     s_Writer.U16(m_RemoteSeq);
     s_Writer.U32(m_HasRemoteSeq ? m_RecvBits : 0);
@@ -191,23 +193,42 @@ void Connection::WritePacket(
     p_Out.push_back(std::move(s_Writer.Data()));
 }
 
-bool Connection::IsPacket(const uint8_t* p_Data, size_t p_Size) {
-    return p_Size >= c_HeaderSize && p_Size <= kMaxPacketSize && p_Data[0] == (kPacketMagic & 0xFF) &&
-        p_Data[1] == (kPacketMagic >> 8);
+std::optional<uint64_t> Connection::PacketId(const uint8_t* p_Data, size_t p_Size) {
+    if (p_Size < c_HeaderSize || p_Size > kMaxPacketSize)
+        return std::nullopt;
+
+    ByteReader s_Reader(p_Data, p_Size);
+    uint16_t s_Magic = 0;
+    s_Reader.U16(s_Magic);
+
+    if (s_Magic == kPacketMagic)
+        return uint64_t { 0 };
+
+    uint64_t s_Id = 0;
+    if (s_Magic == kSessionPacketMagic && p_Size >= c_HeaderSize + sizeof(s_Id) && s_Reader.U64(s_Id) && s_Id)
+        return s_Id;
+
+    return std::nullopt;
 }
 
 bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
-    if (!IsPacket(p_Data, p_Size)) {
+    const auto s_ConnectionId = PacketId(p_Data, p_Size);
+    if (!s_ConnectionId) {
         ++m_Stats.packetsMalformed;
         return false;
     }
 
-    ByteReader s_Reader(p_Data, p_Size);
-    uint16_t s_Magic, s_Seq, s_Ack;
+    if (*s_ConnectionId != m_Id) {
+        ++m_Stats.packetsForeign;
+        return false;
+    }
+
+    const size_t s_Prefix = sizeof(uint16_t) + (m_Id ? sizeof(m_Id) : 0);
+    ByteReader s_Reader(p_Data + s_Prefix, p_Size - s_Prefix);
+    uint16_t s_Seq, s_Ack;
     uint32_t s_AckBits;
     uint8_t s_Count;
 
-    s_Reader.U16(s_Magic);
     s_Reader.U16(s_Seq);
     s_Reader.U16(s_Ack);
     s_Reader.U32(s_AckBits);
@@ -257,22 +278,6 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
         ++m_Stats.packetsMalformed;
         return false;
     }
-
-    // Another game's at this address (over Steam the address is the Steam ID): the partner's game
-    // restarted, or this is a new game getting what was sent the crashed one. Taken, it would keep
-    // a dead connection alive and set the sequence numbers and the reliable stream wrong.
-    // A late packet is just behind the newest in number, and comes soon after it: a restarted game's
-    // numbers can come close to the crashed one's (it had sent few), but only after a restart's time.
-    const bool s_JustBehind = m_HasRemoteSeq && p_Now - m_LastReceiveTime <= c_OvertakenWithin && !SeqGreater(s_Seq, m_RemoteSeq) &&
-        static_cast<uint16_t>(m_RemoteSeq - s_Seq) <= 32;
-
-    if (!IsOurs(s_Ack, s_AckBits, s_JustBehind)) {
-        ++m_Stats.packetsForeign;
-        return false;
-    }
-
-    if (s_Ack != 0)
-        m_RemoteHeardUs = true;
 
     m_Stats.bytesReceived += p_Size;
     ++m_Stats.packetsReceived;
@@ -345,23 +350,10 @@ bool Connection::Receive(const uint8_t* p_Data, size_t p_Size, double p_Now) {
     return true;
 }
 
-// A packet's ack is the newest of our packets the sender got (0, with no bits: none yet; no packet
-// of ours is numbered 0). A sender that has heard us never goes back to "none" in a newer packet;
-// and none can ack a packet we never sent, which is checkable exactly until our numbers have all
-// been used once. A packet just behind the newest of theirs, and soon after it (p_JustBehind), may
-// be from before they heard us, overtaken on the way.
-bool Connection::IsOurs(uint16_t p_Ack, uint32_t p_AckBits, bool p_JustBehind) const {
-    if (p_Ack == 0)
-        return p_AckBits == 0 && (!m_RemoteHeardUs || p_JustBehind);
-
-    if (m_Stats.packetsSent >= 65535)
-        return true;
-
-    // From our first packet's number to our newest's (0 among them only if passed, and not sent).
-    return static_cast<uint16_t>(p_Ack - m_FirstSeq) < static_cast<uint16_t>(m_LocalSeq - m_FirstSeq);
-}
-
 void Connection::ProcessAcks(uint16_t p_Ack, uint32_t p_AckBits, double p_Now) {
+    if (p_Ack == 0)
+        return;
+
     for (uint32_t i = 0; i <= 32; ++i) {
         if (i > 0 && !(p_AckBits & (1u << (i - 1))))
             continue;

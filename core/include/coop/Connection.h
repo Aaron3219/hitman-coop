@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <vector>
 
 #include "Protocol.h"
@@ -12,11 +13,12 @@
 namespace coop {
 
 // Packet layout (little endian):
-//   u16 magic, u16 seq, u16 ack, u32 ackBits, u8 messageCount,
+//   u16 magic, [u64 connection id for session packets], u16 seq, u16 ack, u32 ackBits, u8 messageCount,
 //   then per message: u8 type, u8 flags, [u16 reliableId if flags & 1], u16 length, payload.
 // Reliable messages are resent until a packet carrying them is acked, and delivered in order.
 // Unreliable messages are sent once and delivered only from packets newer than any seen before.
-constexpr uint16_t kPacketMagic = 0x4348;
+constexpr uint16_t kPacketMagic = 0x4348; // legacy version negotiation
+constexpr uint16_t kSessionPacketMagic = 0x5348;
 
 struct Message {
     MsgType type = MsgType::Hello;
@@ -58,7 +60,7 @@ public:
     static constexpr double kUnreliableHold = 0.25;
 
     // Packet numbers skip 0 (an initial 0 starts at 1): an ack of 0 is "none of yours yet".
-    explicit Connection(Endpoint p_Remote, uint16_t p_InitialSeq = 1, uint16_t p_InitialReliableId = 0);
+    explicit Connection(Endpoint p_Remote, uint64_t p_ConnectionId = 0, uint16_t p_InitialSeq = 1, uint16_t p_InitialReliableId = 0);
 
     // Returns false if the payload is too large to ever send.
     bool SendReliable(MsgType p_Type, std::vector<uint8_t> p_Payload);
@@ -67,20 +69,20 @@ public:
     // Builds the datagrams that should go out now.
     void Flush(double p_Now, std::vector<std::vector<uint8_t>>& p_Out);
 
-    // Processes one datagram from the remote. Returns false if it was ignored: malformed, or another
-    // connection's at the same address (the remote's game restarted; see IsOurs).
+    // Processes a datagram from the remote. A malformed packet or a different connection ID is ignored.
     bool Receive(const uint8_t* p_Data, size_t p_Size, double p_Now);
 
     bool PopMessage(Message& p_Out);
 
     const Endpoint& Remote() const { return m_Remote; }
+    uint64_t Id() const { return m_Id; }
     double LastReceiveTime() const { return m_LastReceiveTime; }
     bool HasReceived() const { return m_HasRemoteSeq; }
     bool Overflowed() const { return m_Overflowed; }
     ConnectionStats Stats() const;
 
-    // Cheap check that a datagram carries our magic and a full header.
-    static bool IsPacket(const uint8_t* p_Data, size_t p_Size);
+    // Reads the connection ID from a complete packet header. Legacy packets have ID zero.
+    static std::optional<uint64_t> PacketId(const uint8_t* p_Data, size_t p_Size);
 
 private:
     struct PendingReliable {
@@ -107,7 +109,6 @@ private:
         const std::vector<uint8_t>* payload;
     };
 
-    bool IsOurs(uint16_t p_Ack, uint32_t p_AckBits, bool p_JustBehind) const;
     void ProcessAcks(uint16_t p_Ack, uint32_t p_AckBits, double p_Now);
     void OnPacketAcked(SentPacket& p_Packet, double p_Now, bool p_Direct);
     void DeliverReliable(uint16_t p_Id, MsgType p_Type, std::vector<uint8_t> p_Payload);
@@ -116,12 +117,11 @@ private:
 
     Endpoint m_Remote;
 
-    uint16_t m_FirstSeq; // of our first packet
+    uint64_t m_Id;
     uint16_t m_LocalSeq;
     std::array<SentPacket, 1024> m_SentPackets {};
 
     bool m_HasRemoteSeq = false;
-    bool m_RemoteHeardUs = false; // a packet of theirs acked one of ours
     uint16_t m_RemoteSeq = 0;
     uint32_t m_RecvBits = 0;
     bool m_AckDirty = false;

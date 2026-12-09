@@ -19,7 +19,7 @@ add_library(coop_core STATIC
 )
 
 target_include_directories(coop_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(coop_core PUBLIC ws2_32)
+target_link_libraries(coop_core PUBLIC ws2_32 bcrypt)
 target_compile_definitions(coop_core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
 
 if (MSVC)

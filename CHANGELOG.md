@@ -27,6 +27,9 @@ Both players always need the same version.
 - A player whose game crashes while loading can reconnect without waiting for the two-minute
   loading timeout. The host can recognize the player by Steam ID or the reconnect key saved in
   the mod settings. This works over Steam, direct UDP and the co-op relay.
+- Each connection attempt has its own network ID. Delayed packets from a previous game, including
+  its welcome reply, cannot affect the new session when it uses the same address. Both players
+  need network protocol 30.
 - Joining no longer fails now and then with "No answer from the host" on a link that loses
   packets. When the host's first answer to a joining game was lost on the way, the host read the
   joining game's next packet as confirming the answer had arrived, and never sent it again.

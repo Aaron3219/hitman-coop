@@ -21,7 +21,8 @@ namespace coop {
 // 22: body handling has its own ordered state and position stream.
 // 23: the host restores mission state when the peer becomes ready.
 // 29: the joining player can identify a previous connection after restarting.
-constexpr uint32_t kProtocolVersion = 29;
+// 30: a fresh connection ID accompanies each session packet.
+constexpr uint32_t kProtocolVersion = 30;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;

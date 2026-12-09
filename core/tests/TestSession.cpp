@@ -698,7 +698,15 @@ TEST(Session_NpcReturningToItsFirstOwnerRejectsThatOwnersOldMotion) {
     d.HostLoads(c_Miami, 10);
     d.ClientLoads(c_Miami, 10, 0.f);
     d.hostWorld.player.pos = d.clientWorld.player.pos = FakeWorld::Center(0x1000);
+    uint64_t s_ConnectionId = 0;
+    d.net->onSend = [&](const Endpoint& p_From, const Endpoint&, std::span<const uint8_t> p_Data) {
+        if (p_From == c_ClientEp && !s_ConnectionId)
+            s_ConnectionId = Connection::PacketId(p_Data.data(), p_Data.size()).value_or(0);
+    };
     d.Start();
+    d.net->onSend = {};
+    REQUIRE(s_ConnectionId != 0);
+
     REQUIRE(d.StepUntilSynced(2.0));
     d.Step(2.0);
     REQUIRE(d.clientWorld.puppets.contains(0x1000));
@@ -716,7 +724,7 @@ TEST(Session_NpcReturningToItsFirstOwnerRejectsThatOwnersOldMotion) {
     s_Old.epoch = d.host.Status().epoch;
     s_Old.timeMs = static_cast<uint32_t>(d.t * 1000.0 + 500.0);
     s_Old.npcs.push_back({ .id = 0x1000, .xf = { { -500.f, 0.f, 0.f }, {} }, .flags = NpcFlag_Alive });
-    Connection s_PreviousDriver(c_ClientEp, 4000);
+    Connection s_PreviousDriver(c_ClientEp, s_ConnectionId, 4000);
     REQUIRE(s_PreviousDriver.SendUnreliable(MsgType::NpcSnapshot, Encode(s_Old)));
     std::vector<std::vector<uint8_t>> s_Packets;
     s_PreviousDriver.Flush(d.t, s_Packets);
@@ -1400,6 +1408,51 @@ TEST(Session_PartnerWhoCrashedWhileLoadingGetsBackInOverSteam) {
     CHECK(s_Synced);
 }
 
+TEST(Session_SteamJoinIgnoresAWelcomeForTheCrashedGame) {
+    Duo d(121);
+    d.net->config.minLatency = d.net->config.maxLatency = 0.05;
+    const Endpoint s_HostSteam = Endpoint::Steam(76561198000000001ull);
+    const Endpoint s_ClientSteam = Endpoint::Steam(76561198000000002ull);
+    std::vector<uint8_t> s_PreviousHello;
+    d.net->onSend = [&](const Endpoint& p_From, const Endpoint&, std::span<const uint8_t> p_Data) {
+        if (p_From == s_ClientSteam && Connection::PacketId(p_Data.data(), p_Data.size()).value_or(0) != 0)
+            s_PreviousHello.assign(p_Data.begin(), p_Data.end());
+    };
+    d.host.Host(d.net->Open(s_HostSteam));
+    d.client.Join(d.net->Open(s_ClientSteam), s_HostSteam, 0.0);
+    d.net->onSend = {};
+    REQUIRE(!s_PreviousHello.empty());
+
+    // The host received the first Hello and sent Welcome. Its recipient crashes before reading it.
+    d.t = 0.1;
+    d.net->SetTime(d.t);
+    d.host.Tick(d.t, static_cast<float>(d.dt));
+    REQUIRE(d.host.Status().state == SessionState::Connected);
+
+    FakeWorld s_World("restarted client");
+    Session s_Restarted(s_World, Duo::WithName({}, "Restarted"));
+    s_Restarted.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    d.t = 0.2;
+    d.net->SetTime(d.t);
+    s_Restarted.Tick(d.t, static_cast<float>(d.dt));
+
+    // The only Welcome available is addressed to the previous client at the same Steam ID.
+    CHECK(s_Restarted.Status().state == SessionState::Connecting);
+    CHECK(d.host.Status().peerName == "Client");
+    StepWithoutClient(d, 5.0, &s_Restarted);
+    REQUIRE(s_Restarted.Status().state == SessionState::Connected);
+    CHECK(d.host.Status().peerName == "Restarted");
+
+    s_Restarted.Leave("test complete", d.t);
+    StepWithoutClient(d, 0.2);
+    REQUIRE(d.host.Status().state == SessionState::Listening);
+
+    // A replay of the first game's Hello must leave the host free for a new join.
+    d.net->Open(s_ClientSteam)->SendTo(s_HostSteam, s_PreviousHello.data(), s_PreviousHello.size());
+    StepWithoutClient(d, 0.2);
+    CHECK(d.host.Status().state == SessionState::Listening);
+}
+
 // The same when the game crashes in the first load, right after joining: the crashed game had sent
 // few packets, so the restarted one's numbers come close to them. They aren't taken for late
 // packets of the crashed game's, which would keep its connection alive and the player out.
@@ -1866,12 +1919,13 @@ TEST(Session_ProtocolMismatchIsRejected) {
     Session s_Host(s_HostWorld, SessionConfig {});
     s_Host.Host(s_Net->Open(c_HostEp));
 
-    // A future client speaking protocol 999.
+    // A client from the previously merged build uses the original packet layout.
     auto s_Sock = s_Net->Open(c_ClientEp);
     Connection s_Conn(c_HostEp);
     MsgHello s_Hello;
-    s_Hello.protocol = 999;
-    s_Hello.playerName = "Future";
+    s_Hello.protocol = 29;
+    s_Hello.playerName = "Previous";
+    s_Hello.reconnectKey = c_ReconnectKey;
     s_Conn.SendReliable(MsgType::Hello, Encode(s_Hello));
 
     bool s_GotReject = false;
@@ -1900,6 +1954,57 @@ TEST(Session_ProtocolMismatchIsRejected) {
 
     CHECK(s_GotReject);
     CHECK(s_Host.Status().state == SessionState::Listening);
+}
+
+TEST(Session_VersionProbeGetsAUsefulRejectionFromAnOlderHost) {
+    auto s_Net = SimNetwork::Create(126);
+    FakeWorld s_World("joining");
+    SessionConfig s_Config;
+    s_Config.reconnectKey = c_ReconnectKey;
+    Session s_Client(s_World, s_Config);
+    auto s_HostSocket = s_Net->Open(c_HostEp);
+    Connection s_OldHost(c_ClientEp);
+    s_Client.Join(s_Net->Open(c_ClientEp), c_HostEp, 0.0);
+
+    // Reproduce the old decoder, which expects only these four fields in Hello.
+    bool s_LegacyHello = false;
+    for (double t = 0.1; t < 2.0 && s_Client.Status().state == SessionState::Connecting; t += 0.1) {
+        s_Net->SetTime(t);
+        uint8_t s_Buffer[2048];
+        Endpoint s_From;
+        int s_Size;
+
+        while ((s_Size = s_HostSocket->RecvFrom(s_From, s_Buffer, sizeof(s_Buffer))) >= 0) {
+            if (!s_OldHost.Receive(s_Buffer, static_cast<size_t>(s_Size), t))
+                continue;
+
+            Message s_Msg;
+            while (s_OldHost.PopMessage(s_Msg)) {
+                if (s_Msg.type != MsgType::Hello)
+                    continue;
+
+                ByteReader s_Reader(s_Msg.payload);
+                MsgHello s_Hello;
+                if (s_Reader.U32(s_Hello.protocol) && s_Reader.Str(s_Hello.modVersion, 64) &&
+                    s_Reader.Str(s_Hello.gameVersion, 64) && s_Reader.Str(s_Hello.playerName, 64) &&
+                    s_Reader.AtEnd() && s_Hello.protocol != 28) {
+                    s_LegacyHello = true;
+                    s_OldHost.SendReliable(MsgType::Reject, Encode(MsgReject { "Different HITMAN Co-op versions: protocol 28." }));
+                }
+            }
+        }
+
+        std::vector<std::vector<uint8_t>> s_Packets;
+        s_OldHost.Flush(t, s_Packets);
+        for (const auto& s_Packet : s_Packets)
+            s_HostSocket->SendTo(c_ClientEp, s_Packet.data(), s_Packet.size());
+
+        s_Client.Tick(t, 0.1f);
+    }
+
+    CHECK(s_LegacyHello);
+    CHECK(s_Client.Status().state == SessionState::Failed);
+    CHECK(s_Client.Status().message.find("Different HITMAN Co-op versions") != std::string::npos);
 }
 
 TEST(Session_GameVersionPolicy) {

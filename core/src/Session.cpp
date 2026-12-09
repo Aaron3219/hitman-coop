@@ -3,14 +3,19 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-
 #include <limits>
+#include <string_view>
+
+#include <Windows.h>
+#include <bcrypt.h>
 
 namespace coop {
 
 namespace {
 // Hunting, arresting or fighting (EGameTension 6 and up): after a 47, not just looking around.
 constexpr uint8_t c_ChasingTension = 6;
+constexpr size_t c_RememberedConnections = 32;
+constexpr std::string_view c_VersionMismatch = "Different HITMAN Co-op versions:";
 }
 
 
@@ -64,6 +69,8 @@ Session::~Session() = default;
 void Session::Host(std::unique_ptr<IDatagramSocket> p_Socket) {
     m_Socket = std::move(p_Socket);
     m_Conn.reset();
+    m_LegacyProbe.reset();
+    m_RetiredConnectionIds.clear();
     m_Role = SessionRole::Host;
     m_State = SessionState::Listening;
     m_Message = "Hosting. Waiting for a friend to join.";
@@ -81,8 +88,16 @@ void Session::Host(std::unique_ptr<IDatagramSocket> p_Socket) {
 }
 
 void Session::Join(std::unique_ptr<IDatagramSocket> p_Socket, const Endpoint& p_Host, double p_Now) {
+    uint64_t s_ConnectionId = 0;
+    if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&s_ConnectionId), sizeof(s_ConnectionId), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0 ||
+        s_ConnectionId == 0) {
+        Fail("Could not start the connection.");
+        return;
+    }
+
     m_Socket = std::move(p_Socket);
-    m_Conn = std::make_unique<Connection>(p_Host);
+    m_Conn = std::make_unique<Connection>(p_Host, s_ConnectionId);
+    m_LegacyProbe = std::make_unique<Connection>(p_Host);
     m_Role = SessionRole::Client;
     m_State = SessionState::Connecting;
     m_Message = "Connecting to " + p_Host.ToString() + "...";
@@ -105,6 +120,9 @@ void Session::Join(std::unique_ptr<IDatagramSocket> p_Socket, const Endpoint& p_
     s_Hello.reconnectKey = m_Config.reconnectKey;
     m_Conn->SendReliable(MsgType::Hello, Encode(s_Hello));
 
+    // The original Hello layout lets older builds return their version mismatch message.
+    s_Hello.reconnectKey.clear();
+    m_LegacyProbe->SendReliable(MsgType::Hello, Encode(s_Hello));
     FlushTo(p_Now);
 }
 
@@ -119,6 +137,7 @@ void Session::Leave(const std::string& p_Reason, double p_Now) {
 
     ResetSceneState();
     m_Conn.reset();
+    m_LegacyProbe.reset();
     m_Socket.reset();
     m_Role = SessionRole::None;
     m_State = SessionState::Idle;
@@ -149,6 +168,7 @@ void Session::Fail(const std::string& p_Reason) {
     Log(LogLevel::Warn, "net", "session ended: %s%s", p_Reason.c_str(), LinkSummary().c_str());
     ResetSceneState();
     m_Conn.reset();
+    m_LegacyProbe.reset();
     m_Socket.reset();
     m_Role = SessionRole::None;
     m_State = SessionState::Failed;
@@ -162,6 +182,15 @@ void Session::DropPeer(const std::string& p_Reason) {
     Log(LogLevel::Info, "net", "partner gone: %s%s", p_Reason.c_str(), LinkSummary().c_str());
     ResetSceneState();
     m_PeerScene = {};
+
+    // A delayed Hello from a connection we already accepted cannot start another session.
+    if (m_Conn) {
+        if (m_RetiredConnectionIds.size() == c_RememberedConnections)
+            m_RetiredConnectionIds.pop_front();
+
+        m_RetiredConnectionIds.push_back(m_Conn->Id());
+    }
+
     m_Conn.reset();
     m_State = SessionState::Listening;
     m_Message = p_Reason + " Waiting for a friend to join.";
@@ -543,6 +572,9 @@ void Session::FlushTo(double p_Now) {
     m_OutScratch.clear();
     m_Conn->Flush(p_Now, m_OutScratch);
 
+    if (m_LegacyProbe)
+        m_LegacyProbe->Flush(p_Now, m_OutScratch);
+
     for (const auto& s_Datagram : m_OutScratch)
         m_Socket->SendTo(m_Conn->Remote(), s_Datagram.data(), s_Datagram.size());
 }
@@ -557,32 +589,46 @@ void Session::ReceivePackets(double p_Now) {
         if (s_Size < 0)
             break;
 
-        if (!Connection::IsPacket(s_Buffer, static_cast<size_t>(s_Size)))
+        const size_t s_Length = static_cast<size_t>(s_Size);
+        const auto s_ConnectionId = Connection::PacketId(s_Buffer, s_Length);
+        if (!s_ConnectionId)
             continue;
 
-        // The partner's packets go to the connection. The rest only matters to a host, as a handshake:
-        // a newcomer, or the partner's own address with packets their connection doesn't take
-        // (their game restarted: over Steam the address is the Steam ID, so it comes back the same).
-        const bool s_Ours = m_Conn && s_From == m_Conn->Remote() && m_Conn->Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now);
+        const bool s_FromPeer = m_Conn && s_From == m_Conn->Remote();
+        const bool s_Ours = s_FromPeer && *s_ConnectionId != 0 && m_Conn->Receive(s_Buffer, s_Length, p_Now);
 
-        if (!s_Ours && m_Role != SessionRole::Host)
+        if (!s_Ours && m_Role == SessionRole::Client) {
+            if (s_FromPeer && *s_ConnectionId == 0 && m_LegacyProbe && m_LegacyProbe->Receive(s_Buffer, s_Length, p_Now)) {
+                Message s_Msg;
+                while (m_LegacyProbe && m_LegacyProbe->PopMessage(s_Msg)) {
+                    MsgReject s_Reject;
+                    if (s_Msg.type == MsgType::Reject && Decode(s_Msg.payload, s_Reject) && s_Reject.reason.starts_with(c_VersionMismatch))
+                        Fail("The host refused the connection: " + s_Reject.reason);
+                }
+            }
+
             continue;
+        }
 
         if (!s_Ours) {
-            // A delayed sample from the previous peer can arrive after Disconnect.
-            // Admit a new endpoint only when it actually starts a handshake.
-            Connection s_Offer(s_From);
+            if (std::ranges::find(m_RetiredConnectionIds, *s_ConnectionId) != m_RetiredConnectionIds.end())
+                continue;
+
+            Connection s_Offer(s_From, *s_ConnectionId);
             Message s_Handshake;
             MsgHello s_Hello;
 
-            if (!s_Offer.Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now) ||
+            if (!s_Offer.Receive(s_Buffer, s_Length, p_Now) ||
                 !s_Offer.PopMessage(s_Handshake) || s_Handshake.type != MsgType::Hello || !Decode(s_Handshake.payload, s_Hello))
                 continue;
+
+            if (*s_ConnectionId == 0 && s_Hello.protocol == kProtocolVersion)
+                continue; // the joining game's compatibility probe
 
             if (const std::string s_Reason = HelloRejection(s_Hello); !s_Reason.empty()) {
                 Log(LogLevel::Warn, "net", "refused '%s' (mod %s, protocol %u, game %s): %s", s_Hello.playerName.c_str(),
                     s_Hello.modVersion.c_str(), s_Hello.protocol, s_Hello.gameVersion.c_str(), s_Reason.c_str());
-                RejectStranger(s_From, s_Reason);
+                RejectStranger(s_Offer, s_Reason, p_Now);
                 continue;
             }
 
@@ -605,7 +651,7 @@ void Session::ReceivePackets(double p_Now) {
                     continue;
                 }
                 else {
-                    RejectStranger(s_From, "This session already has two players.");
+                    RejectStranger(s_Offer, "This session already has two players.", p_Now);
                     continue;
                 }
             }
@@ -621,15 +667,14 @@ void Session::ReceivePackets(double p_Now) {
     }
 }
 
-void Session::RejectStranger(const Endpoint& p_From, const std::string& p_Reason) {
-    Connection s_Temp(p_From);
-    s_Temp.SendReliable(MsgType::Reject, Encode(MsgReject { p_Reason }));
+void Session::RejectStranger(Connection& p_Offer, const std::string& p_Reason, double p_Now) {
+    p_Offer.SendReliable(MsgType::Reject, Encode(MsgReject { p_Reason }));
 
     std::vector<std::vector<uint8_t>> s_Out;
-    s_Temp.Flush(0.0, s_Out);
+    p_Offer.Flush(p_Now, s_Out);
 
     for (const auto& s_Datagram : s_Out)
-        m_Socket->SendTo(p_From, s_Datagram.data(), s_Datagram.size());
+        m_Socket->SendTo(p_Offer.Remote(), s_Datagram.data(), s_Datagram.size());
 }
 
 void Session::HandleMessage(const Message& p_Msg, double p_Now) {
@@ -651,6 +696,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             if (m_Role != SessionRole::Client || m_State != SessionState::Connecting || !Decode(p_Msg.payload, s_Welcome))
                 break;
 
+            m_LegacyProbe.reset();
             m_State = SessionState::Connected;
             m_PeerName = s_Welcome.hostName;
             m_PeerGameVersion = s_Welcome.gameVersion;
@@ -1149,7 +1195,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
 
 std::string Session::HelloRejection(const MsgHello& p_Hello) const {
     if (p_Hello.protocol != kProtocolVersion) {
-        return "Different HITMAN Co-op versions: the host has " + m_Config.modVersion + ", you have " +
+        return std::string(c_VersionMismatch) + " the host has " + m_Config.modVersion + ", you have " +
             (p_Hello.modVersion.empty() ? std::string("an older one") : p_Hello.modVersion) +
             ". Both players need the same version: get it from the HITMAN Co-op Discord or GitHub page and run its setup (mod protocol " +
             std::to_string(kProtocolVersion) + " vs " + std::to_string(p_Hello.protocol) + ").";

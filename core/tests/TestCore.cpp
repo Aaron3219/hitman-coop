@@ -605,14 +605,17 @@ TEST(Fuzz_AllDecoders) {
     FuzzDecoder<MsgPlayerState>(s_Rng, Encode(MsgPlayerState { PlayerFlag_Trespassing, 2, 3, {} }), c_Iterations);
 }
 
+static constexpr uint64_t c_ConnectionId = 0xDEB34B290C559CB5ull;
+static constexpr uint64_t c_NewConnectionId = 0x055211F1F4C8BF71ull;
+
 // Drives two Connections over the simulated network.
 struct ConnectionPair {
     ConnectionPair(uint32_t p_Seed, uint16_t p_Seq, uint16_t p_RelId) :
         net(SimNetwork::Create(p_Seed)),
         sa(net->Open({ 1, 1 })),
         sb(net->Open({ 2, 2 })),
-        a({ 2, 2 }, p_Seq, p_RelId),
-        b({ 1, 1 }, static_cast<uint16_t>(p_Seq + 31000), p_RelId) {}
+        a({ 2, 2 }, c_ConnectionId, p_Seq, p_RelId),
+        b({ 1, 1 }, c_ConnectionId, static_cast<uint16_t>(p_Seq + 31000), p_RelId) {}
 
     void Step(double p_Now) {
         net->SetTime(p_Now);
@@ -862,19 +865,17 @@ struct PlayedConnection {
 
     // Numbers far from a new connection's, as after minutes of play (both start the reliable ids
     // at the same number, as a connection's two ends do).
-    Connection host { { 1, 1 }, 20000, 500 };
-    Connection partner { { 2, 2 }, 40000, 500 };
+    Connection host { { 1, 1 }, c_ConnectionId, 20000, 500 };
+    Connection partner { { 2, 2 }, c_ConnectionId, 40000, 500 };
 };
 
-// The partner's game restarts at the same address (over Steam the address is the Steam ID). The
-// new game's packets ack nothing of ours, though the partner had heard us: they aren't this
-// connection's, so they neither keep it alive nor move its sequence numbers.
+// A restarted game can reuse the same Steam address and has its own connection ID.
 TEST(Connection_IgnoresARestartedRemote) {
     PlayedConnection p;
     REQUIRE(p.host.HasReceived());
     const double s_Heard = p.host.LastReceiveTime();
 
-    Connection s_Restarted({ 1, 1 });
+    Connection s_Restarted({ 1, 1 }, c_NewConnectionId);
     s_Restarted.SendReliable(MsgType::Hello, Encode(MsgHello {}));
     CHECK(Deliver(s_Restarted, p.host, 60.0) == 0);
     CHECK(p.host.LastReceiveTime() == s_Heard);
@@ -891,8 +892,8 @@ TEST(Connection_IgnoresARestartedRemote) {
 // But a packet the partner sent before it had heard us, overtaken on the way by a newer one that
 // acks us, is this connection's: still taken.
 TEST(Connection_TakesAnEarlyPacketThatCameLate) {
-    Connection s_Host({ 1, 1 });
-    Connection s_Partner({ 2, 2 });
+    Connection s_Host({ 1, 1 }, c_ConnectionId);
+    Connection s_Partner({ 2, 2 }, c_ConnectionId);
     s_Partner.SendReliable(MsgType::Hello, Encode(MsgHello {}));
     std::vector<std::vector<uint8_t>> s_Early;
     s_Partner.Flush(0.0, s_Early); // acks nothing: it has heard nothing yet
@@ -908,13 +909,10 @@ TEST(Connection_TakesAnEarlyPacketThatCameLate) {
     CHECK(s_Host.PopMessage(m) && m.type == MsgType::Hello);
 }
 
-// The other way round: the new game at that address gets what the host still sent the earlier
-// one (Steam restarts a broken session and delivers it). Those packets ack packets this game never
-// sent; taken, they would set its sequence numbers and reliable stream wrong, and the host's answer
-// to its Hello would never be read.
+// Steam can deliver packets queued for the game that was previously at the address.
 TEST(Connection_IgnoresPacketsMeantForAnEarlierGame) {
     PlayedConnection p;
-    Connection s_Game({ 1, 1 });
+    Connection s_Game({ 1, 1 }, c_NewConnectionId);
     s_Game.SendReliable(MsgType::Hello, Encode(MsgHello {}));
     std::vector<std::vector<uint8_t>> s_Hello;
     s_Game.Flush(60.0, s_Hello);
@@ -923,7 +921,7 @@ TEST(Connection_IgnoresPacketsMeantForAnEarlierGame) {
     CHECK(!s_Game.HasReceived());
 
     // The host's new connection answers the Hello, and that is read.
-    Connection s_Answer({ 2, 2 });
+    Connection s_Answer({ 2, 2 }, c_NewConnectionId);
 
     for (const auto& d : s_Hello)
         s_Answer.Receive(d.data(), d.size(), 60.0);
@@ -943,12 +941,9 @@ TEST(Connection_IgnoresPacketsMeantForAnEarlierGame) {
     CHECK(s_Game.PopMessage(m) && m.type == MsgType::MissionEvent && m.payload[0] == 8);
 }
 
-// A restarted game's numbers come close to the crashed one's when that had sent only a few packets
-// (it crashed in its first load). Its packets are no late ones of the crashed game's all the same:
-// that one has been silent for as long as the restart took.
-TEST(Connection_IgnoresARestartedRemoteThatHadSentLittle) {
-    Connection s_Host({ 1, 1 });
-    Connection s_Partner({ 2, 2 });
+TEST(Connection_IgnoresAnImmediateRestartWithOverlappingSequenceNumbers) {
+    Connection s_Host({ 1, 1 }, c_ConnectionId);
+    Connection s_Partner({ 2, 2 }, c_ConnectionId);
     s_Partner.SendReliable(MsgType::Hello, Encode(MsgHello {}));
 
     for (int i = 0; i < 10; ++i) {
@@ -956,30 +951,27 @@ TEST(Connection_IgnoresARestartedRemoteThatHadSentLittle) {
         Deliver(s_Host, s_Partner, i * 0.1);
     }
 
-    Connection s_Restarted({ 1, 1 });
+    Connection s_Restarted({ 1, 1 }, c_NewConnectionId);
     s_Restarted.SendReliable(MsgType::Hello, Encode(MsgHello {}));
-    CHECK(Deliver(s_Restarted, s_Host, 30.0) == 0);
+    CHECK(Deliver(s_Restarted, s_Host, 1.0) == 0);
     CHECK(s_Host.Stats().packetsForeign == 1);
 }
 
-// A partner that has acked only our first packet has heard us. When packet numbers began at 0,
-// that ack read the same as "none yet", and a restarted game at that address passed for the
-// partner.
-TEST(Connection_AnAckOfTheFirstPacketIsHeard) {
-    Connection s_Host({ 1, 1 });
-    Connection s_Partner({ 2, 2 });
+TEST(Connection_AnAckForThePreviousConnectionLeavesTheNewWelcomePending) {
+    Connection s_OldHost({ 1, 1 }, c_ConnectionId);
+    Connection s_OldClient({ 2, 2 }, c_ConnectionId);
+    REQUIRE(Deliver(s_OldHost, s_OldClient, 0.0) == 1);
 
-    // The partner sends a while before it hears the host (further back than a late packet).
-    for (int i = 0; i < 40; ++i)
-        CHECK(Deliver(s_Partner, s_Host, i * 0.2) == 1);
+    Connection s_Host({ 1, 1 }, c_NewConnectionId);
+    Connection s_Client({ 2, 2 }, c_NewConnectionId);
+    REQUIRE(s_Host.SendReliable(MsgType::Welcome, Encode(MsgWelcome {})));
+    REQUIRE(Deliver(s_Host, s_Client, 0.1) == 1);
 
-    CHECK(Deliver(s_Host, s_Partner, 8.0) == 1);
-    CHECK(Deliver(s_Partner, s_Host, 8.1) == 1); // acks the host's first packet
-
-    Connection s_Restarted({ 1, 1 });
-    s_Restarted.SendReliable(MsgType::Hello, Encode(MsgHello {}));
-    CHECK(Deliver(s_Restarted, s_Host, 8.2) == 0);
-    CHECK(s_Host.Stats().packetsForeign == 1);
+    // Both hosts sent sequence 1. Only the matching connection can acknowledge it.
+    CHECK(Deliver(s_OldClient, s_Host, 0.2) == 0);
+    CHECK(s_Host.Stats().reliablePending == 1);
+    CHECK(Deliver(s_Client, s_Host, 0.3) == 1);
+    CHECK(s_Host.Stats().reliablePending == 0);
 }
 
 // Nor is "none yet" an ack of our first packet. Read as one, it counted the reliable messages in

@@ -1,8 +1,10 @@
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <random>
+#include <span>
 #include <vector>
 
 #include "coop/Socket.h"
@@ -29,6 +31,7 @@ public:
     double Now() const { return m_Now; }
 
     LinkConfig config;
+    std::function<void(const coop::Endpoint&, const coop::Endpoint&, std::span<const uint8_t>)> onSend;
     uint64_t delivered = 0;
     uint64_t dropped = 0;
 
@@ -85,6 +88,9 @@ inline std::unique_ptr<coop::IDatagramSocket> SimNetwork::Open(coop::Endpoint p_
 }
 
 inline void SimNetwork::Send(const coop::Endpoint& p_From, const coop::Endpoint& p_To, const uint8_t* p_Data, size_t p_Size) {
+    if (onSend)
+        onSend(p_From, p_To, { p_Data, p_Size });
+
     std::uniform_real_distribution<double> s_Unit(0.0, 1.0);
     std::uniform_real_distribution<double> s_Latency(config.minLatency, config.maxLatency);
 
