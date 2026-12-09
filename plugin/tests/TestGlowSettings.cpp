@@ -145,6 +145,27 @@ TEST(GlowSettings_ASearchOfTheEntityListFindsItsEntriesAgain) {
     CHECK(s_Cache.Entries().size() == 1);
 }
 
+TEST(GlowSettings_ReplacingAManagerEntryTriggersOnlyAManagerSearch) {
+    GlowSettings::Cache s_Cache = Settled(10.0);
+    s_Cache.Add({ Entity(12), 0x1234, {}, true });
+    s_Cache.Drop(Entity(12));
+
+    const auto s_Plan = s_Cache.Update(11.0, { c_A, c_B }, 100);
+    CHECK(s_Plan.search.empty() && s_Plan.searchManager && s_Plan.apply);
+    s_Cache.Add({ Entity(13), 0x1234, {}, true });
+    CHECK(!s_Cache.Update(12.0, { c_A, c_B }, 100).Searches());
+}
+
+TEST(GlowSettings_LateManagerChangesCanFillAnEmptyCache) {
+    GlowSettings::Cache s_Cache;
+    for (double s_Now = 0.0; s_Now <= 200.0; ++s_Now)
+        s_Cache.Update(s_Now, { c_A }, 100);
+
+    const auto s_Plan = s_Cache.Update(201.0, { c_A }, 101);
+    CHECK(s_Plan.search.empty() && s_Plan.searchManager && s_Plan.apply);
+    CHECK(!s_Cache.Update(202.0, { c_A }, 102).Searches());
+}
+
 TEST(GlowSettings_OneEntryPerEntity) {
     GlowSettings::Cache s_Cache = Settled(10.0);
     CHECK(!s_Cache.Add({ Entity(10), 0x9999, {}, true }));

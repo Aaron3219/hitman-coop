@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -57,7 +59,7 @@ public:
 
     // One check, given the parts loaded now. The caller searches what the plan says (adding what
     // it finds), then recolours the entries if it says so.
-    Plan Update(double p_Now, const std::vector<Part>& p_Loaded) {
+    Plan Update(double p_Now, const std::vector<Part>& p_Loaded, std::optional<size_t> p_ManagerSize = {}) {
         Plan s_Plan;
         m_NextCheck = p_Now + c_CheckEvery;
 
@@ -96,6 +98,12 @@ public:
             m_SearchAll = false;
         }
 
+        // A manager-only entry can be replaced without a brick changing. Search the
+        // manager once after losing a cached entry, and retry an empty cache when
+        // the manager grows or shrinks, without walking the scene again.
+        const bool s_EmptyListChanged = m_Found.empty() && p_ManagerSize && p_ManagerSize != m_LastManagerSize &&
+            p_Now >= m_NextManagerProbe;
+        s_Plan.searchManager |= std::exchange(m_ManagerEntryLost, false) || s_EmptyListChanged;
         s_Plan.apply = s_Plan.Searches() || s_Plan.removed || m_ApplyNow || p_Now - m_AppliedAt >= c_ApplyEvery;
 
         if (s_Plan.apply) {
@@ -110,8 +118,11 @@ public:
         // The entity manager's list searched: the ones found in it before are found again, so all
         // of them are listed now. The search may find the list can't be looked up by id, and then
         // none is checked before the recolour: one left over could have been deleted since.
-        if (s_Plan.searchManager)
+        if (s_Plan.searchManager) {
+            m_LastManagerSize = p_ManagerSize;
+            m_NextManagerProbe = p_Now + c_ApplyEvery;
             std::erase_if(m_Found, [](const Found& p_Found) { return p_Found.fromManager; });
+        }
 
         return s_Plan;
     }
@@ -128,7 +139,12 @@ public:
 
     // One that is gone (no longer in the entity manager's list).
     void Drop(const void* p_Entity) {
-        std::erase_if(m_Found, [&](const Found& p_Found) { return p_Found.entity == p_Entity; });
+        std::erase_if(m_Found, [&](const Found& p_Found) {
+            if (p_Found.entity != p_Entity)
+                return false;
+            m_ManagerEntryLost |= p_Found.fromManager;
+            return true;
+        });
     }
 
     // The colour changed: set on the next frame.
@@ -158,6 +174,9 @@ private:
     double m_NextCheck = 0.0;
     double m_AppliedAt = -1e9;
     double m_NextRetry = 0.0;
+    double m_NextManagerProbe = 0.0;
+    std::optional<size_t> m_LastManagerSize;
+    bool m_ManagerEntryLost = false;
     int m_Retries = 0;
     bool m_Started = false;   // the whole scene searched once
     bool m_EverFound = false; // any found in this scene

@@ -723,7 +723,8 @@ void SdkWorld::CheckGlowSettings() {
     // The only way to the entries: Update forgets the unloaded parts' before they are used.
     std::vector<GlowSettings::Part> s_Loaded;
     ForEachScenePart([&](const ZEntityRef& p_Part, uint64_t p_Key) { s_Loaded.push_back({ p_Part.m_pObj, p_Key }); });
-    const GlowSettings::Plan s_Plan = m_GlowSettings.Update(m_Now, s_Loaded);
+    const auto s_ManagerSize = Globals::EntityManager ? std::optional(Globals::EntityManager->m_Entities.size()) : std::nullopt;
+    const GlowSettings::Plan s_Plan = m_GlowSettings.Update(m_Now, s_Loaded, s_ManagerSize);
 
     if (s_Plan.Searches()) {
         LARGE_INTEGER s_Start, s_End, s_Freq;
