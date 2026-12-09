@@ -2189,7 +2189,8 @@ TEST(Session_BodyReleaseWinsOverLateDragPositions) {
     d.Step(0.25);
     REQUIRE(!d.clientWorld.peerBodies.empty());
     CHECK(d.clientWorld.peerBodies.back().Held());
-    CHECK(d.clientWorld.peerBodies.back().xf.pos.x == 1.f);
+    REQUIRE(!d.clientWorld.peerBodyFrames.empty());
+    CHECK(d.clientWorld.peerBodyFrames.back().change.xf.pos.x == 1.f);
 
     d.net->config.minLatency = d.net->config.maxLatency = 0.6;
     body.xf.pos.x = 2.f;
@@ -2204,10 +2205,87 @@ TEST(Session_BodyReleaseWinsOverLateDragPositions) {
     d.Step(0.25);
     REQUIRE(d.clientWorld.peerBodies.back().phase == BodyPhase::Released);
     const auto received = d.clientWorld.peerBodies.size();
+    const auto frames = d.clientWorld.peerBodyFrames.size();
 
     d.Step(0.6);
     CHECK(d.clientWorld.peerBodies.size() == received);
+    CHECK(d.clientWorld.peerBodyFrames.size() == frames);
     CHECK(!d.clientWorld.remoteVictim.id);
+}
+
+TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
+    SessionConfig cfg;
+    cfg.adaptiveDelay = false;
+    cfg.interpolationDelay = 0.20;
+    cfg.avatarInterval = 0.10;
+    Duo d(124, cfg, cfg);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.t = 4294966.5; // a drag can span the sender's 32-bit millisecond clock wrap
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+    d.net->config.minLatency = 0.008;
+    d.net->config.maxLatency = 0.035;
+
+    auto& world = d.hostWorld;
+    BodyChange body { 64, BodyPhase::Dragging, {} };
+    world.bodyChanges.push_back(body);
+    const double start = d.t;
+    double dumpStart = 0.0;
+    world.localBodyPose.rotations.resize(2);
+    d.onStep = [&](double now) {
+        world.player.pos.x = static_cast<float>(2.0 * (now - start));
+        if (body.Held()) {
+            body.xf.pos.x = world.player.pos.x - 1.f;
+            body.xf.pos.z = body.phase == BodyPhase::Dumping ? static_cast<float>(now - dumpStart) : 0.f;
+            world.localBodyPose.rootPos.z = body.xf.pos.z * 0.5f;
+            world.heldBodies = { body };
+        }
+    };
+    d.Step(0.55);
+    dumpStart = d.t;
+    body.phase = BodyPhase::Dumping;
+    world.bodyChanges.push_back(body);
+    d.Step(0.9);
+    body.phase = BodyPhase::Hidden;
+    body.container = 0x55;
+    world.heldBodies.clear();
+    world.bodyChanges.push_back(body);
+
+    d.Step(0.06);
+    auto& watch = d.clientWorld;
+    REQUIRE(watch.peerBodies.size() == 2);
+    CHECK(watch.peerBodies[0].phase == BodyPhase::Dragging);
+    CHECK(watch.peerBodies[1].phase == BodyPhase::Dumping);
+
+    d.Step(0.3);
+    REQUIRE(watch.peerBodies.size() == 3);
+    CHECK(watch.peerBodies.back().phase == BodyPhase::Hidden && watch.peerBodies.back().container == body.container);
+    CHECK(std::count_if(watch.peerBodyFrames.begin(), watch.peerBodyFrames.end(), [](const auto& frame) {
+        // Mid-dump frames must have the animated root and still be one metre from the avatar.
+        return frame.change.phase == BodyPhase::Dumping && frame.change.xf.pos.z > 0.15f && frame.change.xf.pos.z < 0.75f &&
+            std::abs(frame.change.xf.pos.z * 0.5f - frame.pose.rootPos.z) < 0.005f &&
+            std::abs(frame.avatar.pos.x - frame.change.xf.pos.x - 1.f) < 0.025f;
+    }) > 20);
+    const auto frames = watch.peerBodyFrames.size();
+    d.Step(0.4);
+    CHECK(watch.peerBodyFrames.size() == frames);
+}
+
+TEST(Session_LateJoinWhileTheHostIsAlreadyDragging) {
+    Duo d(125);
+    d.HostLoads(c_Miami, 0);
+    d.hostWorld.heldBodies = { { 64, BodyPhase::Dragging, { { 3.f, 1.f, 0.f } } } };
+    d.hostWorld.worldSnapshot.bodies = { { 64, BodyPhase::Released, {} } };
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+    d.Step(0.6);
+    REQUIRE(d.clientWorld.peerBodies.size() == 2);
+    CHECK(d.clientWorld.peerBodies.front().phase == BodyPhase::Released);
+    CHECK(d.clientWorld.peerBodies.back().phase == BodyPhase::Dragging);
+    REQUIRE(!d.clientWorld.peerBodyFrames.empty());
+    CHECK(d.clientWorld.peerBodyFrames.back().change.xf.pos.x == 3.f);
 }
 
 TEST(Session_BodyDumpAndHideAreReliable) {

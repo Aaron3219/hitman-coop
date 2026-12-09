@@ -166,7 +166,14 @@ public:
         p_Changes.swap(bodyChanges);
         p_Held = heldBodies;
     }
+    bool GetLocalBodyPose(uint64_t, const coop::Transform&, coop::Pose& p_Out) override {
+        p_Out = localBodyPose;
+        return !p_Out.rotations.empty();
+    }
     void ApplyPeerBody(const coop::BodyChange& p_Change) override { peerBodies.push_back(p_Change); }
+    void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Pose& p_Pose) override {
+        peerBodyFrames.push_back({ p_Change, p_Pose, remoteXf });
+    }
     void CollectAlerts(std::vector<coop::NpcAlert>& p_Out) override { p_Out = alerts; }
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override {
         p_Out = skeleton;
@@ -285,6 +292,13 @@ public:
     std::vector<coop::BodyChange> bodyChanges;
     std::vector<coop::BodyChange> heldBodies;
     std::vector<coop::BodyChange> peerBodies;
+    coop::Pose localBodyPose;
+    struct BodyFrame {
+        coop::BodyChange change;
+        coop::Pose pose;
+        coop::Transform avatar;
+    };
+    std::vector<BodyFrame> peerBodyFrames;
     coop::WorldSnapshot worldSnapshot;
     std::vector<std::string> restoredEvents;
     int itemResets = 0;

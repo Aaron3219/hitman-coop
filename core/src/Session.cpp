@@ -1105,26 +1105,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::Body: {
             MsgBody s_Body;
 
-            if (!IsSynced() || !Decode(p_Msg.payload, s_Body) || s_Body.epoch != m_Epoch)
-                break;
-
-            constexpr size_t c_MaxTrackedBodies = 1024;
-            auto s_Last = m_PeerBodySequence.find(s_Body.change.id);
-
-            if (s_Last == m_PeerBodySequence.end()) {
-                if (m_PeerBodySequence.size() >= c_MaxTrackedBodies)
-                    break;
-
-                m_PeerBodySequence.emplace(s_Body.change.id, s_Body.sequence);
-            }
-            else {
-                if (static_cast<int32_t>(s_Body.sequence - s_Last->second) <= 0)
-                    break;
-
-                s_Last->second = s_Body.sequence;
-            }
-
-            m_World.ApplyPeerBody(s_Body.change);
+            if (IsSynced() && Decode(p_Msg.payload, s_Body) && s_Body.epoch == m_Epoch)
+                ReceiveBody(s_Body, p_Now);
             break;
         }
 
@@ -1348,7 +1330,8 @@ void Session::OnSyncChanged(bool p_Synced) {
     m_World.ResetItems();
     m_World.ResetBodySync();
     m_World.ClearRemoteOutfit();
-    m_PeerBodySequence.clear();
+    m_PeerBodies.clear();
+    m_SentBodyPhases.clear();
     m_World.ApplyPeerAlerts({});
     ReleasePuppets();
 
@@ -1376,7 +1359,7 @@ void Session::SendWorldSnapshot() {
     // Queue the complete state before later live changes. The connection's reliable window
     // paces its delivery and gives subsequent changes precedence over restored values.
     for (const auto& s_Body : s_World.bodies)
-        m_Conn->SendReliable(MsgType::Body, Encode(MsgBody { m_Epoch, ++m_NextBodySequence, s_Body }));
+        m_Conn->SendReliable(MsgType::Body, Encode(MsgBody { m_Epoch, ++m_NextBodySequence, s_Body, 0, MsgBody::Snapshot }));
 
     for (const auto& s_Item : s_World.items)
         m_Conn->SendReliable(MsgType::Item, Encode(MsgItem { m_Epoch, s_Item }));
@@ -1463,9 +1446,17 @@ void Session::UpdateAvatar(double p_Now) {
         m_NextAvatarSend = std::max(m_NextAvatarSend + m_Config.avatarInterval, p_Now);
     }
 
-    if (m_Config.adaptiveDelay)
-        m_RemoteAvatar.Retarget(std::max(m_RemoteAvatar.Wanted(m_Config.interpolationMin, m_Config.interpolationMax),
-            m_RemotePose.Empty() ? 0.0 : m_RemotePose.Wanted(m_Config.interpolationMin, m_Config.interpolationMax)));
+    if (m_Config.adaptiveDelay) {
+        double s_Delay = m_RemoteAvatar.Wanted(m_Config.interpolationMin, m_Config.interpolationMax);
+        if (!m_RemotePose.Empty())
+            s_Delay = std::max(s_Delay, m_RemotePose.Wanted(m_Config.interpolationMin, m_Config.interpolationMax));
+        for (const auto& [s_Id, s_Phases] : m_PeerBodies) {
+            const auto& s_Phase = s_Phases.front();
+            if (!s_Phase.motion.Empty() && p_Now - s_Phase.lastMotion <= 0.75)
+                s_Delay = std::max(s_Delay, s_Phase.motion.Wanted(m_Config.interpolationMin, m_Config.interpolationMax));
+        }
+        m_RemoteAvatar.Retarget(s_Delay);
+    }
     m_RemotePlaybackTime = m_RemoteAvatar.PlaybackTime(p_Now);
     MsgAvatarState s_State;
 
@@ -1505,20 +1496,125 @@ void Session::UpdateBodies(double p_Now) {
     if (!IsSynced())
         return;
 
+    PlayPeerBodies(p_Now);
+
     m_BodyChanges.clear();
     m_HeldBodies.clear();
     m_World.CollectBodyChanges(m_BodyChanges, m_HeldBodies);
 
-    for (const auto& s_Change : m_BodyChanges)
-        m_Conn->SendReliable(MsgType::Body, Encode(MsgBody { m_Epoch, ++m_NextBodySequence, s_Change }));
+    const uint32_t s_TimeMs = static_cast<uint32_t>(static_cast<uint64_t>(p_Now * 1000.0));
+    const auto s_SendTransition = [&](const BodyChange& p_Change) {
+        const uint32_t s_Sequence = ++m_NextBodySequence;
+        m_Conn->SendReliable(MsgType::Body, Encode(MsgBody { m_Epoch, s_Sequence, p_Change, s_TimeMs }));
+        return s_Sequence;
+    };
+
+    for (const auto& s_Change : m_BodyChanges) {
+        const uint32_t s_Sequence = s_SendTransition(s_Change);
+        if (s_Change.Held())
+            m_SentBodyPhases.insert_or_assign(s_Change.id, s_Sequence);
+        else
+            m_SentBodyPhases.erase(s_Change.id);
+    }
 
     if (p_Now < m_NextBodySend)
         return;
 
     m_NextBodySend = std::max(m_NextBodySend + m_Config.avatarInterval, p_Now);
 
-    for (const auto& s_Held : m_HeldBodies)
-        m_Conn->SendUnreliable(MsgType::Body, Encode(MsgBody { m_Epoch, ++m_NextBodySequence, s_Held }));
+    for (const auto& s_Held : m_HeldBodies) {
+        // After reconnect we can already be in the middle of a local drag.
+        auto [s_Phase, s_New] = m_SentBodyPhases.try_emplace(s_Held.id, 0);
+        if (s_New)
+            s_Phase->second = s_SendTransition(s_Held);
+
+        MsgBody s_Frame { m_Epoch, s_Phase->second, s_Held, s_TimeMs, MsgBody::Motion };
+        if (!m_World.GetLocalBodyPose(s_Held.id, s_Frame.change.xf, s_Frame.pose))
+            s_Frame.pose = {};
+        m_Conn->SendUnreliable(MsgType::Body, Encode(s_Frame));
+    }
+}
+
+void Session::ReceiveBody(const MsgBody& p_Body, double p_Now) {
+    const auto& s_Change = p_Body.change;
+
+    if (p_Body.update == MsgBody::Snapshot) {
+        m_World.ApplyPeerBody(s_Change);
+        return;
+    }
+
+    auto s_Track = m_PeerBodies.find(s_Change.id);
+    if (p_Body.update == MsgBody::Motion) {
+        if (s_Track == m_PeerBodies.end())
+            return;
+
+        for (auto& s_Phase : s_Track->second) {
+            if (s_Phase.sequence != p_Body.sequence || s_Phase.change.phase != s_Change.phase ||
+                static_cast<int32_t>(p_Body.timeMs - s_Phase.timeMs) < 0)
+                continue;
+
+            s_Phase.motion.Push(p_Now, p_Body.timeMs, { s_Change.xf, p_Body.pose });
+            s_Phase.lastMotion = p_Now;
+            break;
+        }
+        return;
+    }
+
+    constexpr size_t c_MaxTrackedBodies = 1024;
+    if (s_Track == m_PeerBodies.end()) {
+        if (m_PeerBodies.size() >= c_MaxTrackedBodies)
+            return;
+        s_Track = m_PeerBodies.try_emplace(s_Change.id).first;
+    }
+
+    auto& s_Phases = s_Track->second;
+    if (!s_Phases.empty() && static_cast<int32_t>(p_Body.sequence - s_Phases.back().sequence) <= 0)
+        return;
+
+    constexpr size_t c_MaxQueuedPhases = 16;
+    if (s_Phases.size() >= c_MaxQueuedPhases)
+        s_Phases.pop_front();
+    s_Phases.push_back({ s_Change, p_Body.sequence, p_Body.timeMs, p_Now, p_Now });
+}
+
+void Session::PlayPeerBodies(double p_Now) {
+    const auto s_Due = [&](const PeerBodyPhase& p_Phase) {
+        if (p_Now - p_Phase.received >= m_Config.interpolationMax + 0.15)
+            return true; // a stopped avatar stream must not block a release or hide
+
+        return m_RemotePlaybackTime &&
+            UnwrapSenderTime(p_Phase.timeMs / 1000.0, *m_RemotePlaybackTime) <= *m_RemotePlaybackTime;
+    };
+
+    for (auto s_Track = m_PeerBodies.begin(); s_Track != m_PeerBodies.end();) {
+        auto& s_Phases = s_Track->second;
+        while (!s_Phases.empty() && s_Due(s_Phases.front())) {
+            auto& s_Phase = s_Phases.front();
+
+            if (!s_Phase.applied) {
+                m_World.ApplyPeerBody(s_Phase.change);
+                s_Phase.applied = true;
+            }
+
+            if (!s_Phase.change.Held() || (s_Phases.size() > 1 && s_Due(s_Phases[1]))) {
+                s_Phases.pop_front();
+                continue;
+            }
+
+            if (m_RemotePlaybackTime && p_Now - s_Phase.lastMotion <= 0.75 &&
+                s_Phase.motion.SampleAt(*m_RemotePlaybackTime, m_BodyFrameScratch)) {
+                auto s_Change = s_Phase.change;
+                s_Change.xf = m_BodyFrameScratch.xf;
+                m_World.ShowPeerBody(s_Change, m_BodyFrameScratch.pose);
+            }
+            break;
+        }
+
+        if (s_Phases.empty())
+            s_Track = m_PeerBodies.erase(s_Track);
+        else
+            ++s_Track;
+    }
 }
 
 void Session::UpdateAlerts(double p_Now) {

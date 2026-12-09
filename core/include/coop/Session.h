@@ -95,9 +95,11 @@ public:
     virtual void ApplyPeerItem(const ItemChange& p_Change) { (void)p_Change; }
     // Out of sync: clear temporary item playback. Persistent changes belong to the current scene.
     virtual void ResetItems() {}
-    // Body transitions are reliable. While held, updated positions go on the avatar cadence.
+    // Body transitions are reliable. While held, rendered poses go on the avatar cadence.
     virtual void CollectBodyChanges(std::vector<BodyChange>& /*p_Changes*/, std::vector<BodyChange>& /*p_Held*/) {}
+    virtual bool GetLocalBodyPose(uint64_t /*p_Id*/, const Transform& /*p_Xf*/, Pose& /*p_Pose*/) { return false; }
     virtual void ApplyPeerBody(const BodyChange& /*p_Change*/) {}
+    virtual void ShowPeerBody(const BodyChange& p_Change, const Pose& /*p_Pose*/) { ApplyPeerBody(p_Change); }
     virtual void ResetBodySync() {}
     // NPCs alert in our game by its own doing (not alerts we copied from the partner).
     virtual void CollectAlerts(std::vector<NpcAlert>& p_Out) { (void)p_Out; }
@@ -317,6 +319,8 @@ private:
     void UpdateNpcsClient(float p_Dt);
     void UpdateItems();
     void UpdateBodies(double p_Now);
+    void ReceiveBody(const MsgBody& p_Body, double p_Now);
+    void PlayPeerBodies(double p_Now);
     // Shared NPCs: ownership (host), sending ours, playing the partner's.
     void UpdateSharedNpcs(double p_Now);
     void SetOwners(const std::vector<NpcOwnership>& p_Changes);
@@ -622,7 +626,26 @@ private:
     std::vector<ItemChange> m_ItemScratch;
     std::vector<BodyChange> m_BodyChanges;
     std::vector<BodyChange> m_HeldBodies;
-    std::unordered_map<uint64_t, uint32_t> m_PeerBodySequence;
+    struct BodyFrame {
+        Transform xf;
+        Pose pose;
+
+        friend BodyFrame Lerp(const BodyFrame& a, const BodyFrame& b, float t) {
+            return { coop::Lerp(a.xf, b.xf, t), coop::Lerp(a.pose, b.pose, t) };
+        }
+    };
+    struct PeerBodyPhase {
+        BodyChange change;
+        uint32_t sequence;
+        uint32_t timeMs;
+        double received;
+        double lastMotion;
+        bool applied = false;
+        TimedBuffer<BodyFrame> motion { 0.1, 24 };
+    };
+    std::unordered_map<uint64_t, std::deque<PeerBodyPhase>> m_PeerBodies;
+    std::unordered_map<uint64_t, uint32_t> m_SentBodyPhases;
+    BodyFrame m_BodyFrameScratch;
     uint32_t m_NextBodySequence = 0;
     double m_NextBodySend = 0.0;
     MsgAlerts m_AlertSend;

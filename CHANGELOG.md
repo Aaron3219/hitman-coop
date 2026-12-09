@@ -5,6 +5,10 @@ Both players always need the same version.
 
 ## Unreleased
 
+- Plays the partner's evaluated body pose on the avatar timeline during drags and dumps. The
+  container is filled at the visible end of the move and the game's own HUD clears the actor's
+  unconscious icon. Both players need network protocol 32.
+
 - Keeps the partner's equipment visible through draw and holster transitions by sampling model
   transforms with the avatar pose. Picked-up world copies are hidden by their item ID, including
   copies that finish streaming after the pickup. Both players need network protocol 31.

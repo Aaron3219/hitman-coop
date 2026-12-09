@@ -225,6 +225,7 @@ void SdkWorld::TraceSceneLifetime(const char* p_Phase) const {
 }
 
 void SdkWorld::OnSceneCleared(bool p_TraceLifetime) {
+    PoseHook::ClearBodyPoses();
     // The scene does not own the stand-in's helpers: left alive, Restart Mission switched them on
     // again against the torn-down actor (crashes at +0x322f55 and +0x322e91, 3.280.0), and the next
     // clear read their released templates (+0xf196c3, 3.300.0). So they go before the game's clear.
@@ -1608,7 +1609,7 @@ bool ActorDown(ZActor* p_Actor) {
     return p_Actor->IsDead() || Pacified(p_Actor);
 }
 
-bool HeroInPairedCombat(const ZHitman5* p_Hero) {
+uint64_t HeroMovements(const ZHitman5* p_Hero) {
     // Read the active movements tested by ZHeroVictimMovementConditionEntity. This
     // field is separate from the SDK's movement restrictions. Resolve it from the
     // native condition so an unknown game layout cannot freeze bystanders.
@@ -1623,6 +1624,13 @@ bool HeroInPairedCombat(const ZHitman5* p_Hero) {
         BlackBox::Note("victim", "native hero movement mask %s", s_Field ? "available" : "unavailable");
         return s_Field;
     }();
+    uint64_t s_Movements = 0;
+    if (p_Hero && s_Offset)
+        CopyGuarded(reinterpret_cast<const uint8_t*>(p_Hero) + s_Offset, &s_Movements, sizeof(s_Movements));
+    return s_Movements;
+}
+
+bool HeroInPairedCombat(const ZHitman5* p_Hero) {
     constexpr auto s_Bit = [](EBaseMovementType p_Type) { return uint64_t{ 1 } << static_cast<unsigned>(p_Type); };
     using Move = EBaseMovementType;
     constexpr uint64_t c_Paired = s_Bit(Move::eMovementTakeDown) | s_Bit(Move::eMovementSilentTakedown) |
@@ -1630,9 +1638,7 @@ bool HeroInPairedCombat(const ZHitman5* p_Hero) {
         s_Bit(Move::eMovementGrabVictim) | s_Bit(Move::eMovementContextKill) | s_Bit(Move::eMovementSnapNeck) |
         s_Bit(Move::eMovementPullVictimFromWindow) | s_Bit(Move::eMovementPushVictimThroughWindowAndRail) |
         s_Bit(Move::eMovementKickVictimOverLedge) | s_Bit(Move::eMovementCoupDeGrace);
-    uint64_t s_Movements = 0;
-    return p_Hero && s_Offset && CopyGuarded(reinterpret_cast<const uint8_t*>(p_Hero) + s_Offset, &s_Movements, sizeof(s_Movements)) &&
-        (s_Movements & c_Paired) != 0;
+    return (HeroMovements(p_Hero) & c_Paired) != 0;
 }
 }
 
@@ -4674,12 +4680,9 @@ bool ActorTransform(ZActor* p_Actor, coop::Transform& p_Out) {
 }
 
 // ---- Bodies moved to where the partner has theirs ---------------------------------------------
-// A body is a ragdoll, and nothing set on it from outside moves it (its matrix set once or every
-// frame, with its ragdoll off or on, revived and placed: tried in game, 3.290.1, 2026-11-03; it
-// never left the spot). Pushes on its ragdoll do move it, so it is pulled there physically: each
-// frame, a push on its main bones towards where it should be, at walking pace, easing off as it
-// arrives (and against the speed it already has, so it doesn't overshoot or fly). Dragged by the
-// partner it follows their stand-in limp, as a dragged body is.
+// The world matrix alone does not move a live ragdoll. The local physics proxy is guided to
+// the partner's position so the body and its interactions can return to local control on release.
+// While held, the character's rendered skeleton is evaluated from the partner's body stream.
 
 namespace {
 constexpr uint32_t c_PullBones = 12;     // the ragdoll's main bones (pelvis, spine, limbs' roots)
@@ -4778,6 +4781,7 @@ void SdkWorld::HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p
     auto& s_Body = m_MovedBodies[p_Id];
 
     if (s_Body.actor != p_Actor) {
+        PoseHook::ClearBodyPose(s_Body.posedAnimator);
         s_Body = {};
         s_Body.actor = p_Actor;
         s_Body.since = s_Body.progressAt = m_Now;
@@ -4852,6 +4856,7 @@ void SdkWorld::LetGoBody(uint64_t p_Id) {
     if (s_It == m_MovedBodies.end() || s_It->second.stage != MovedBody::Held)
         return;
 
+    PoseHook::ReleaseBodyPose(s_It->second.posedAnimator);
     s_It->second.stage = MovedBody::Settling;
     s_It->second.since = s_It->second.progressAt = m_Now;
     s_It->second.bestOff = 1e9f;
@@ -4929,6 +4934,7 @@ void SdkWorld::ForgetMovedBody(uint64_t p_Id) {
     if (s_It == m_MovedBodies.end())
         return;
 
+    PoseHook::ClearBodyPose(s_It->second.posedAnimator);
     if (m_InScene && s_It->second.actor == FindNpc(p_Id)) {
         if (s_It->second.blockedDrag)
             s_It->second.actor->m_bUnk39 = false;
@@ -5081,14 +5087,8 @@ void SdkWorld::UpdateMovedBodies() {
         s_Done.push_back(s_Id);
     }
 
-    for (const uint64_t s_Id : s_Done) {
-        if (const auto s_It = m_MovedBodies.find(s_Id); s_It != m_MovedBodies.end()) {
-            if (FindNpc(s_Id) != s_It->second.actor)
-                m_MovedBodies.erase(s_It);
-            else
-                ForgetMovedBody(s_Id); // shown again if it was moved out of sight
-        }
-    }
+    for (const uint64_t s_Id : s_Done)
+        ForgetMovedBody(s_Id);
 
     for (const auto& [s_Id, s_Actor] : s_Unseen)
         MakeBodyUnseen(s_Id, s_Actor);
@@ -5136,15 +5136,16 @@ void SdkWorld::ClearBodyUnseen(uint64_t p_Id) {
 
 void SdkWorld::HideBodyForPartner(uint64_t p_Id, ZActor* p_Actor) {
     // Stop physical placement before hiding it, so a finishing pull cannot show it again.
-    m_MovedBodies.erase(p_Id);
+    ForgetMovedBody(p_Id);
     ClearBodyUnseen(p_Id);
     m_Bodies[p_Id].peerHidden = true;
     ZEntityRef s_Ref;
     p_Actor->GetID(s_Ref);
+    const WorldScript::ReplayScope s_Replay;
     p_Actor->m_bBodyHidden = true;
     p_Actor->m_bUnk38 = true;
     p_Actor->m_bUnk39 = true;
-    p_Actor->m_bHasAIIcon = false;
+    BodyStorage::ClearActorIcon(p_Actor);
     p_Actor->m_bBlockDisguisePickup = true;
     s_Ref.SetProperty("m_bVisible", false);
 
@@ -5476,6 +5477,9 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
     m_BodyDisposals.clear();
     coop::Transform s_Local;
     const bool s_HaveLocal = GetLocalAvatar(s_Local);
+    const auto s_Player = SDK()->GetLocalPlayer();
+    ZActor* s_PlayerBody = nullptr;
+    const bool s_HaveNativeTarget = BodyStorage::GetPlayerBody(s_Player.m_pInterfaceRef, HeroMovements(s_Player.m_pInterfaceRef), s_PlayerBody);
 
     for (const auto& [s_Id, s_Actor] : m_NpcsById) {
         if (!s_Id || !s_Actor || !s_Actor->m_bEnabled)
@@ -5507,7 +5511,8 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
             s_Actor->m_bBodyHidden = true;
             s_Actor->m_bUnk38 = true;
             s_Actor->m_bUnk39 = true;
-            s_Actor->m_bHasAIIcon = false;
+            if (s_Actor->m_bHasAIIcon)
+                BodyStorage::ClearActorIcon(s_Actor);
             s_Actor->m_bBlockDisguisePickup = true;
             continue;
         }
@@ -5553,8 +5558,9 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
         const auto& s_Last = s_Body.handling.Latest();
         coop::Transform s_Xf = s_Last.xf;
         const bool s_HaveTransform = ActorTransform(s_Actor, s_Xf);
-        const bool s_InHands = (s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped) &&
-            (s_Last.Held() || (s_HaveTransform && s_HaveLocal && coop::Distance(s_Xf.pos, s_Local.pos) < 4.5f));
+        const bool s_LocalGrip = s_HaveNativeTarget ? s_Actor == s_PlayerBody :
+            s_Last.Held() || (s_HaveTransform && s_HaveLocal && coop::Distance(s_Xf.pos, s_Local.pos) < 4.5f);
+        const bool s_InHands = (s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped) && s_LocalGrip;
         const bool s_Hidden = s_Actor->m_bBodyHidden && !s_InHands;
         auto s_Phase = coop::BodyPhase::Released;
 
@@ -5625,6 +5631,9 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
 
     CollectStoredBodies(p_Changes, p_Held);
 
+    auto* s_AnimatedBody = p_Held.empty() ? nullptr : FindNpc(p_Held.front().id);
+    PoseHook::WatchBody(PoseHook::BodyAnimator(s_AnimatedBody));
+
     for (const auto& s_Change : p_Changes)
         m_WorldBodies.insert_or_assign(s_Change.id, s_Change);
 
@@ -5676,11 +5685,41 @@ void SdkWorld::CollectStoredBodies(std::vector<coop::BodyChange>& p_Changes, std
                 continue;
 
             // The generic BodyHidden notification can arrive in the same frame.
-            std::erase_if(p_Changes, [&](const coop::BodyChange& p_Body) { return p_Body.id == s_Id; });
+            std::erase_if(p_Changes, [&](const coop::BodyChange& p_Body) {
+                return p_Body.id == s_Id && p_Body.phase == coop::BodyPhase::Hidden;
+            });
             std::erase_if(p_Held, [&](const coop::BodyChange& p_Body) { return p_Body.id == s_Id; });
             p_Changes.push_back(s_Body.handling.Latest());
         }
     }
+}
+
+bool SdkWorld::GetLocalBodyPose(uint64_t p_Id, const coop::Transform& p_Xf, coop::Pose& p_Pose) {
+    coop::Transform s_Frame = p_Xf;
+    if (!PoseHook::BodyPose(PoseHook::BodyAnimator(FindNpc(p_Id)), s_Frame, m_BodyPoseScratch) ||
+        m_BodyPoseScratch.size() > coop::kMaxPoseBones)
+        return false;
+
+    BonesToPose(m_BodyPoseScratch, p_Pose);
+    // Skinning and physics need not use the same origin. Express the animated root in the
+    // body's network frame while leaving the body position usable by the ragdoll controller.
+    const auto s_WorldRoot = Rebase({ p_Pose.rootPos, p_Pose.rotations.front() }, {}, s_Frame);
+    const auto s_Root = Rebase(s_WorldRoot, p_Xf, {});
+    p_Pose.rootPos = s_Root.pos;
+    p_Pose.rotations.front() = s_Root.rot;
+
+    for (const auto& s_Pos : { p_Pose.rootPos, p_Pose.pelvisPos }) {
+        if (!std::isfinite(coop::Length(s_Pos)) || coop::Length(s_Pos) > 10.f) {
+            p_Pose = {};
+            return false;
+        }
+    }
+
+    if (std::ranges::any_of(p_Pose.rotations, [](const coop::Quat& p_Quat) { return !std::isfinite(coop::Dot(p_Quat, p_Quat)); })) {
+        p_Pose = {};
+        return false;
+    }
+    return true;
 }
 
 void SdkWorld::ApplyPeerBody(const coop::BodyChange& p_Change) {
@@ -5693,6 +5732,30 @@ void SdkWorld::ApplyPeerBody(const coop::BodyChange& p_Change) {
         m_PendingBodies.insert_or_assign(p_Change.id, PendingBody { p_Change, m_Now + (p_Change.Held() ? 0.75 : 20.0) });
 }
 
+void SdkWorld::ShowPeerBody(const coop::BodyChange& p_Change, const coop::Pose& p_Pose) {
+    ApplyPeerBody(p_Change);
+    const auto s_Moved = m_MovedBodies.find(p_Change.id);
+    if (s_Moved == m_MovedBodies.end() || s_Moved->second.stage != MovedBody::Held)
+        return;
+
+    auto& s_Motion = s_Moved->second;
+    if (p_Pose.rotations.empty() || m_PendingBodies.contains(p_Change.id)) {
+        PoseHook::ClearBodyPose(s_Motion.posedAnimator);
+        s_Motion.posedAnimator = nullptr;
+        return;
+    }
+
+    void* s_Animator = PoseHook::BodyAnimator(s_Motion.actor);
+    if (s_Animator != s_Motion.posedAnimator) {
+        PoseHook::ClearBodyPose(s_Motion.posedAnimator);
+        s_Motion.posedAnimator = s_Animator;
+    }
+    if (s_Animator) {
+        PoseToBones(p_Pose, m_BodyPoseScratch);
+        PoseHook::SetBodyPose(s_Animator, p_Change.xf, m_BodyPoseScratch);
+    }
+}
+
 void SdkWorld::RetryPeerBodies() {
     for (auto s_It = m_PendingBodies.begin(); s_It != m_PendingBodies.end();) {
         if (m_Now >= s_It->second.until || TryApplyPeerBody(s_It->second.change))
@@ -5703,6 +5766,7 @@ void SdkWorld::RetryPeerBodies() {
 }
 
 void SdkWorld::ResetBodySync() {
+    PoseHook::ClearBodyPoses();
     std::erase_if(m_PendingBodies, [](const auto& p_Entry) { return p_Entry.second.change.Held(); });
 
     for (const auto& [s_Id, s_Body] : m_MovedBodies)
@@ -5725,7 +5789,7 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change) {
             s_Actor = s_Disabled->second;
         else {
             auto& s_Body = m_Bodies[p_Change.id];
-            s_Body.peerHidden = true;
+            HideBodyForPartner(p_Change.id, s_Disabled->second);
             s_Body.handling = {};
             m_WorldBodies.insert_or_assign(p_Change.id, p_Change);
             return true;

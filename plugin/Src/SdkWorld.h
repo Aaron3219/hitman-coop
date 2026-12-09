@@ -98,7 +98,9 @@ public:
     void ApplyPeerItem(const coop::ItemChange& p_Change) override;
     void ResetItems() override;
     void CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held) override;
+    bool GetLocalBodyPose(uint64_t p_Id, const coop::Transform& p_Xf, coop::Pose& p_Pose) override;
     void ApplyPeerBody(const coop::BodyChange& p_Change) override;
+    void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Pose& p_Pose) override;
     void ResetBodySync() override;
     void CollectAlerts(std::vector<coop::NpcAlert>& p_Out) override;
     void ApplyPeerAlerts(const std::vector<coop::NpcAlert>& p_Alerts) override;
@@ -373,6 +375,7 @@ public:
         double until;
     };
     std::unordered_map<uint64_t, PendingBody> m_PendingBodies;
+    std::vector<PoseHook::Bone> m_BodyPoseScratch;
     // Bodies we put down for the partner (their kill or knock-out, shown here): where theirs
     // lies is where ours should.
     std::unordered_set<uint64_t> m_DownForPartner;
@@ -383,6 +386,7 @@ public:
     // was being moved out of sight.
     struct MovedBody {
         ZActor* actor = nullptr;
+        void* posedAnimator = nullptr;
         coop::Transform want;
         double since = 0.0;        // when this stage began
         double lastHeld = -100.0;  // the partner's stream last placed it (a drag)

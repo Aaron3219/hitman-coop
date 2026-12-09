@@ -23,7 +23,8 @@ namespace coop {
 // 29: the joining player can identify a previous connection after restarting.
 // 30: a fresh connection ID accompanies each session packet.
 // 31: visible equipment is sampled with the avatar and carries the model's relative transform.
-constexpr uint32_t kProtocolVersion = 31;
+// 32: body transitions and skeleton samples play on the avatar's timeline.
+constexpr uint32_t kProtocolVersion = 32;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -340,8 +341,11 @@ struct BodyChange {
 
 struct MsgBody {
     uint32_t epoch = 0;
-    uint32_t sequence = 0; // orders reliable transitions and unreliable positions for each NPC
+    uint32_t sequence = 0; // each motion frame names its reliable phase transition
     BodyChange change;
+    uint32_t timeMs = 0;
+    enum Update : uint8_t { Transition, Motion, Snapshot } update = Transition;
+    Pose pose; // motion only, from the animator after physics and animation
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

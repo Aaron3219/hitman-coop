@@ -54,6 +54,15 @@ void ClearPoseFor(void* p_Animator);
 // Animators whose own pose is recorded (our NPCs near the partner, sent to them), and the latest.
 void SetWatched(const std::vector<void*>& p_Animators);
 bool WatchedPose(void* p_Animator, std::vector<Bone>& p_Out);
+// The outer animator publishes the blended result, including ragdoll and paired animation.
+// The Morpheme hook alone sees the pose before those systems have run.
+void* BodyAnimator(const void* p_Character);
+void WatchBody(void* p_Animator);
+bool BodyPose(void* p_Animator, coop::Transform& p_Frame, std::vector<Bone>& p_Out);
+void SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose);
+void ReleaseBodyPose(void* p_Animator);
+void ClearBodyPose(void* p_Animator);
+void ClearBodyPoses();
 // Capture the visible root cheaply for actors outside the full-pose budget.
 void SetRootSources(const std::vector<void*>& p_Animators);
 std::optional<coop::Quat> RootInFrame(void* p_Animator, const coop::Transform& p_Frame);

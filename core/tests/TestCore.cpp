@@ -385,21 +385,31 @@ TEST(Protocol_RejectsTrailingBytes) {
 }
 
 TEST(Protocol_BodyRoundTripAndValidation) {
-    MsgBody m { 8, 41, { 15, BodyPhase::Dumping, {} } };
+    MsgBody m { 8, 41, { 15, BodyPhase::Dumping, {} }, 2902, MsgBody::Motion };
     m.change.xf.pos = { 12.f, -5.f, 3.f };
     m.change.dead = true;
+    m.pose.rotations.assign(kMaxPoseBones, Quat {});
+    m.pose.pelvisPos.x = 0.5f;
+    const auto motion = Encode(m);
     MsgBody decoded;
-    REQUIRE(Decode(Encode(m), decoded));
+    CHECK(motion.size() <= kMaxMessageSize);
+    REQUIRE(Decode(motion, decoded));
     CHECK(decoded.epoch == m.epoch && decoded.sequence == m.sequence);
+    CHECK(decoded.timeMs == m.timeMs && decoded.update == MsgBody::Motion);
     CHECK(decoded.change.id == m.change.id && decoded.change.phase == BodyPhase::Dumping);
     CHECK(decoded.change.dead);
     CHECK(Distance(decoded.change.xf.pos, m.change.xf.pos) < 0.001f);
+    CHECK(decoded.pose.rotations.size() == kMaxPoseBones && decoded.pose.pelvisPos.x == 0.5f);
 
     m.change.phase = BodyPhase::Hidden;
     m.change.container = 0xabcd0123456789efull;
+    CHECK(!Decode(Encode(m), decoded)); // an unreliable frame cannot store a body
+
+    m.update = MsgBody::Snapshot;
     auto stored = Encode(m);
     REQUIRE(Decode(stored, decoded));
-    CHECK(decoded.change.container == m.change.container);
+    CHECK(decoded.update == MsgBody::Snapshot && decoded.change.container == m.change.container);
+    CHECK(decoded.pose.rotations.empty());
     stored.pop_back();
     CHECK(!Decode(stored, decoded));
 

@@ -505,10 +505,7 @@ bool MsgNpcPose::Read(ByteReader& r) {
     return true;
 }
 
-void MsgPose::Write(ByteWriter& w) const {
-    w.U32(epoch);
-    w.U32(timeMs);
-
+static void WritePose(ByteWriter& w, const Pose& pose) {
     for (const Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
         w.F32(s_Pos->x);
         w.F32(s_Pos->y);
@@ -522,10 +519,7 @@ void MsgPose::Write(ByteWriter& w) const {
         w.U32(PackQuat(pose.rotations[i]));
 }
 
-bool MsgPose::Read(ByteReader& r) {
-    if (!r.U32(epoch) || !r.U32(timeMs))
-        return false;
-
+static bool ReadPose(ByteReader& r, Pose& pose) {
     for (Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
         if (!r.F32(s_Pos->x) || !r.F32(s_Pos->y) || !r.F32(s_Pos->z))
             return false;
@@ -556,6 +550,16 @@ bool MsgPose::Read(ByteReader& r) {
     }
 
     return true;
+}
+
+void MsgPose::Write(ByteWriter& w) const {
+    w.U32(epoch);
+    w.U32(timeMs);
+    WritePose(w, pose);
+}
+
+bool MsgPose::Read(ByteReader& r) {
+    return r.U32(epoch) && r.U32(timeMs) && ReadPose(r, pose);
 }
 
 void MsgOutfit::Write(ByteWriter& w) const {
@@ -712,6 +716,8 @@ bool MsgItem::Read(ByteReader& r) {
 void MsgBody::Write(ByteWriter& w) const {
     w.U32(epoch);
     w.U32(sequence);
+    w.U32(timeMs);
+    w.U8(update);
     w.U64(change.id);
     w.U8(static_cast<uint8_t>(change.phase));
     WriteTransform(w, change.xf);
@@ -719,17 +725,25 @@ void MsgBody::Write(ByteWriter& w) const {
 
     if (change.phase == BodyPhase::Hidden)
         w.U64(change.container);
+    if (update == Motion)
+        WritePose(w, pose);
 }
 
 bool MsgBody::Read(ByteReader& r) {
-    uint8_t s_Phase;
+    uint8_t s_Update, s_Phase;
 
-    if (!r.U32(epoch) || !r.U32(sequence) || !r.U64(change.id) || !change.id ||
+    if (!r.U32(epoch) || !r.U32(sequence) || !r.U32(timeMs) || !r.U8(s_Update) || s_Update > Snapshot ||
+        !r.U64(change.id) || !change.id ||
         !r.U8(s_Phase) || s_Phase >= static_cast<uint8_t>(BodyPhase::Count) || !ReadTransform(r, change.xf) || !r.Bool(change.dead))
         return false;
 
+    update = static_cast<Update>(s_Update);
     change.phase = static_cast<BodyPhase>(s_Phase);
     change.container = 0;
+    pose = {};
+    if (update == Motion)
+        return change.Held() && ReadPose(r, pose) && pose.rotations.size() != 1;
+
     return change.phase != BodyPhase::Hidden || r.U64(change.container);
 }
 

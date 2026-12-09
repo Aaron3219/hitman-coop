@@ -1,4 +1,5 @@
 #include "PoseHook.h"
+#include "CrashGuards.h"
 #include <unordered_map>
 
 #include <Windows.h>
@@ -23,6 +24,19 @@ constexpr size_t c_UpdateSlot = 1;
 std::mutex g_Mutex;
 void** g_Table = nullptr;
 UpdateFn g_Original = nullptr;
+
+void** g_BodyTable = nullptr;
+UpdateFn g_BodyOriginal = nullptr;
+std::mutex g_BodyMutex;
+std::atomic<void*> g_BodySource { nullptr };
+std::atomic<void*> g_BodyTarget { nullptr };
+std::vector<PoseHook::Bone> g_BodyCaptured;
+float g_BodyWorld[16] {};
+std::atomic<int> g_BodyWorldLayout { 0 };
+uint64_t g_BodyCapturedAt = 0;
+std::vector<PoseHook::Bone> g_BodyPlayback;
+PoseHook::Pin g_BodyPin {};
+uint64_t g_BodyReleasedAt = 0;
 
 constexpr size_t c_Channels = 2;
 constexpr size_t c_Extras = 64;  // the partner's victim and their NPCs near us (puppets)
@@ -128,7 +142,8 @@ bool Rigid(const float p_Rows[4][3]) {
 // that is is found from the data itself, once, and kept: only a matrix that is rigid and within a
 // few metres of where the character was put counts, so a build that passes something else here
 // never moves a bone.
-bool WorldRows(const float* p_Raw, const float* p_Near, float p_Rows[4][3], bool p_CheckLocation) {
+bool WorldRows(const float* p_Raw, const float* p_Near, float p_Rows[4][3], bool p_CheckLocation,
+    std::atomic<int>& p_Layout = g_PinLayout) {
     const auto s_Try = [&](int p_Layout, bool p_RequireNear) {
         const int s_Stride = p_Layout == 1 ? 4 : 3;
 
@@ -143,12 +158,12 @@ bool WorldRows(const float* p_Raw, const float* p_Near, float p_Rows[4][3], bool
         return Rigid(p_Rows) && (!p_RequireNear || s_X * s_X + s_Y * s_Y + s_Z * s_Z < 36.f);
     };
 
-    if (const int s_Known = g_PinLayout.load(std::memory_order_relaxed))
+    if (const int s_Known = p_Layout.load(std::memory_order_relaxed))
         return s_Try(s_Known, p_CheckLocation);
 
     for (const int s_Layout : { 1, 2 }) {
         if (s_Try(s_Layout, true)) {
-            g_PinLayout.store(s_Layout, std::memory_order_relaxed);
+            p_Layout.store(s_Layout, std::memory_order_relaxed);
             return true;
         }
     }
@@ -163,7 +178,8 @@ DirectX::XMMATRIX WorldMatrix(const float p_Rows[4][3]) {
 
 // Moves the root bone so the skeleton stands where the pin says, whatever the character's own
 // transform is this frame: root' = root * wanted * actual^-1 (row vectors, as the engine's).
-void ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_World) {
+bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_World,
+    std::atomic<int>& p_Layout = g_PinLayout) {
     using namespace DirectX;
     float s_Raw[16];
     float s_Rows[4][3];
@@ -174,9 +190,9 @@ void ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_
         WriteRotation(p_Root, s_Rotation);
     }
 
-    if (!p_World || !PeekWorld(p_World, s_Raw) || !WorldRows(s_Raw, p_Pin.pos, s_Rows, false)) {
+    if (!p_World || !PeekWorld(p_World, s_Raw) || !WorldRows(s_Raw, p_Pin.pos, s_Rows, false, p_Layout)) {
         g_PinUnusable.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return false;
     }
 
     const XMMATRIX s_Actual = WorldMatrix(s_Rows);
@@ -191,11 +207,11 @@ void ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_
     const float s_Off = XMVectorGetX(XMVector3Length(s_Fix.r[3]));
 
     if (!std::isfinite(s_Angle) || !std::isfinite(s_Off))
-        return;
+        return false;
 
     if (s_Angle < 0.004f && s_Off < 0.004f) {
         g_PinAligned.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return true;
     }
 
     XMMATRIX s_Bone = XMMatrixRotationQuaternion(XMQuaternionNormalize(XMVectorSet(p_Root.rot[0], p_Root.rot[1], p_Root.rot[2], p_Root.rot[3])));
@@ -216,6 +232,7 @@ void ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_
     uint32_t s_Max = g_PinMaxAngle.load(std::memory_order_relaxed);
 
     while (s_Hundredths > s_Max && !g_PinMaxAngle.compare_exchange_weak(s_Max, s_Hundredths, std::memory_order_relaxed)) {}
+    return true;
 }
 
 bool ReadablePose(const uint8_t* p_Out, PoseHook::Bone*& p_Bones, uint32_t& p_Count) {
@@ -225,6 +242,60 @@ bool ReadablePose(const uint8_t* p_Out, PoseHook::Bone*& p_Bones, uint32_t& p_Co
     std::memcpy(&p_Bones, p_Out + 0x08, sizeof(p_Bones));
     std::memcpy(&p_Count, p_Out + 0x10, sizeof(p_Count));
     return p_Bones && p_Count > 0 && p_Count < 1024;
+}
+
+void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint64_t p_A5, uint64_t p_A6, uint64_t p_A7) {
+    g_BodyOriginal(p_This, p_In, p_Out, p_World, p_A5, p_A6, p_A7);
+
+    if (p_This != g_BodySource.load(std::memory_order_relaxed) && p_This != g_BodyTarget.load(std::memory_order_relaxed))
+        return;
+
+    PoseHook::Bone* s_Bones = nullptr;
+    uint32_t s_Count = 0;
+    if (!ReadablePose(p_Out, s_Bones, s_Count) || s_Count < 2)
+        return;
+
+    std::lock_guard s_Lock(g_BodyMutex);
+    if (p_This == g_BodySource && p_World && PeekWorld(p_World, g_BodyWorld)) {
+        g_BodyCaptured.assign(s_Bones, s_Bones + s_Count);
+        g_BodyCapturedAt = GetTickCount64();
+    }
+
+    if (p_This != g_BodyTarget || s_Count != g_BodyPlayback.size())
+        return;
+
+    float s_Weight = 1.f;
+    if (g_BodyReleasedAt) {
+        constexpr float c_ReleaseBlendMs = 180.f;
+        s_Weight -= static_cast<float>(GetTickCount64() - g_BodyReleasedAt) / c_ReleaseBlendMs;
+        if (s_Weight <= 0.f) {
+            g_BodyTarget = nullptr;
+            return;
+        }
+    }
+
+    // The local ragdoll still supplies the physics and its own bounds. Replace the evaluated
+    // skeleton in the frame it is rendered in, including the offset from its local ragdoll.
+    auto s_Root = g_BodyPlayback.front();
+    if (!ApplyPin(s_Root, g_BodyPin, p_World, g_BodyWorldLayout))
+        return;
+
+    for (uint32_t i = 0; i < s_Count; ++i) {
+        const auto& s_From = i == 0 ? s_Root : g_BodyPlayback[i];
+        auto& s_To = s_Bones[i];
+        if (s_Weight < 1.f) {
+            const auto s_Rot = coop::Nlerp({ s_To.rot[0], s_To.rot[1], s_To.rot[2], s_To.rot[3] },
+                { s_From.rot[0], s_From.rot[1], s_From.rot[2], s_From.rot[3] }, s_Weight);
+            const float s_Components[] { s_Rot.x, s_Rot.y, s_Rot.z, s_Rot.w };
+            WriteRotation(s_To, s_Components);
+        }
+        else
+            WriteRotation(s_To, s_From.rot);
+
+        if (i < 2)
+            for (int j = 0; j < 3; ++j)
+                s_To.pos[j] = s_Weight == 1.f ? s_From.pos[j] : std::lerp(s_To.pos[j], s_From.pos[j], s_Weight);
+    }
 }
 
 void CaptureTarget(const PoseHook::Bone* p_Bones, uint32_t p_Count, const void* p_World);
@@ -391,6 +462,122 @@ bool Patch(void** p_Slot, void* p_Value) {
     VirtualProtect(p_Slot, sizeof(void*), s_Old, &s_Old);
     return true;
 }
+
+void** BodyAnimatorTable(const void* p_Character, uint32_t p_Offset, void*& p_Animator) noexcept {
+    __try {
+        auto* s_CharacterAnimator = *reinterpret_cast<uint8_t* const*>(static_cast<const uint8_t*>(p_Character) + p_Offset);
+        if (!s_CharacterAnimator)
+            return nullptr;
+
+        p_Animator = s_CharacterAnimator + 0x18; // ZHM5Animator's IBoneAnimator subobject
+        return *static_cast<void***>(p_Animator);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+}
+
+void* PoseHook::BodyAnimator(const void* p_Character) {
+    if (!p_Character)
+        return nullptr;
+
+    // ActivateRagdoll calls ZHM5Animator through this field before it activates the
+    // character's ragdoll handler. Verify the animator's final-pose entry before patching it.
+    static const auto s_Character = CrashGuards::FindAll(
+        "48 8B 8D ?? ?? ?? ?? 48 89 BC 24 ?? ?? ?? ?? 33 FF 48 89 BD 30 01 00 00 "
+        "48 89 BD 20 01 00 00 48 89 BD 28 01 00 00 48 8B 01 FF 90 A0 00 00 00 48 8B 4D 68");
+    static const auto s_Update = CrashGuards::FindAll(
+        "4D 85 C0 0F 84 ?? ?? ?? ?? 4C 8B DC 55 56 41 55 41 56 49 8D 6B A8 48 81 EC ?? ?? ?? ?? "
+        "48 8D 41 E8 4D 8B F0 48 89 44 24 ?? 4C 8B EA 48 8B 41 50 48 8B F1 48 89 41 70");
+    if (s_Character.size() != 1 || s_Update.size() != 1)
+        return nullptr;
+
+    uint32_t s_Offset = 0;
+    std::memcpy(&s_Offset, reinterpret_cast<const void*>(s_Character.front() + 3), sizeof(s_Offset));
+    if (s_Offset < 0x58 || s_Offset >= 0x2e0 || s_Offset % alignof(void*) != 0)
+        return nullptr;
+
+    void* s_Animator = nullptr;
+    void** s_Table = BodyAnimatorTable(p_Character, s_Offset, s_Animator);
+    if (!s_Table)
+        return nullptr;
+    if (g_BodyTable)
+        return s_Table == g_BodyTable ? s_Animator : nullptr;
+
+    // Check the table address before reading a slot from an engine pointer.
+    MEMORY_BASIC_INFORMATION s_Info {};
+    if (!VirtualQuery(s_Table, &s_Info, sizeof(s_Info)) || s_Info.State != MEM_COMMIT ||
+        s_Info.Protect != PAGE_READONLY || s_Info.AllocationBase != GetModuleHandleW(nullptr) ||
+        reinterpret_cast<uintptr_t>(s_Table + c_UpdateSlot + 1) >
+            reinterpret_cast<uintptr_t>(s_Info.BaseAddress) + s_Info.RegionSize ||
+        s_Table[c_UpdateSlot] != reinterpret_cast<void*>(s_Update.front()))
+        return nullptr;
+
+    g_BodyOriginal = reinterpret_cast<UpdateFn>(s_Update.front());
+    if (!Patch(&s_Table[c_UpdateSlot], reinterpret_cast<void*>(&UpdateBody)))
+        return nullptr;
+    g_BodyTable = s_Table;
+    return s_Animator;
+}
+
+void PoseHook::WatchBody(void* p_Animator) {
+    if (p_Animator == g_BodySource)
+        return;
+    std::lock_guard s_Lock(g_BodyMutex);
+    g_BodySource = p_Animator;
+    g_BodyCapturedAt = 0;
+}
+
+bool PoseHook::BodyPose(void* p_Animator, coop::Transform& p_Frame, std::vector<Bone>& p_Out) {
+    if (!p_Animator)
+        return false;
+
+    std::lock_guard s_Lock(g_BodyMutex);
+    if (g_BodySource != p_Animator || !g_BodyCapturedAt || GetTickCount64() - g_BodyCapturedAt > 150)
+        return false;
+
+    const float s_Pos[] { p_Frame.pos.x, p_Frame.pos.y, p_Frame.pos.z };
+    float s_Rows[4][3];
+    if (!WorldRows(g_BodyWorld, s_Pos, s_Rows, true, g_BodyWorldLayout))
+        return false;
+
+    DirectX::XMFLOAT4 s_Rot;
+    DirectX::XMStoreFloat4(&s_Rot, DirectX::XMQuaternionRotationMatrix(WorldMatrix(s_Rows)));
+    p_Frame = { { s_Rows[3][0], s_Rows[3][1], s_Rows[3][2] }, { s_Rot.x, s_Rot.y, s_Rot.z, s_Rot.w } };
+    p_Out = g_BodyCaptured;
+    return true;
+}
+
+void PoseHook::SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose) {
+    if (!p_Animator || p_Pose.size() < 2)
+        return;
+
+    std::lock_guard s_Lock(g_BodyMutex);
+    g_BodyPin = { p_Animator, { p_Frame.rot.x, p_Frame.rot.y, p_Frame.rot.z, p_Frame.rot.w },
+        { p_Frame.pos.x, p_Frame.pos.y, p_Frame.pos.z }, {} };
+    g_BodyPlayback = p_Pose;
+    g_BodyReleasedAt = 0;
+    g_BodyTarget = p_Animator;
+}
+
+void PoseHook::ReleaseBodyPose(void* p_Animator) {
+    std::lock_guard s_Lock(g_BodyMutex);
+    if (p_Animator && g_BodyTarget == p_Animator)
+        g_BodyReleasedAt = GetTickCount64();
+}
+
+void PoseHook::ClearBodyPose(void* p_Animator) {
+    std::lock_guard s_Lock(g_BodyMutex);
+    if (g_BodyTarget == p_Animator)
+        g_BodyTarget = nullptr;
+}
+
+void PoseHook::ClearBodyPoses() {
+    std::lock_guard s_Lock(g_BodyMutex);
+    g_BodySource = nullptr;
+    g_BodyCapturedAt = 0;
+    g_BodyTarget = nullptr;
 }
 
 bool PoseHook::Install(void* p_AnyMorphemeAnimator) {
@@ -421,6 +608,12 @@ void PoseHook::Uninstall() {
 
     if (g_Table && g_Original)
         Patch(&g_Table[c_UpdateSlot], reinterpret_cast<void*>(g_Original));
+
+    ClearBodyPoses();
+    if (g_BodyTable && g_BodyOriginal)
+        Patch(&g_BodyTable[c_UpdateSlot], reinterpret_cast<void*>(g_BodyOriginal));
+    g_BodyTable = nullptr;
+    g_BodyWorldLayout = 0;
 
     g_Table = nullptr;
 

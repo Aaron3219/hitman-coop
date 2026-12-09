@@ -5,6 +5,7 @@
 #include <Glacier/ZEntity.h>
 
 class ZActor;
+class ZHitman5;
 
 namespace BodyStorage {
 
@@ -18,5 +19,8 @@ struct Contents {
 bool Available();
 bool Read(const void* p_Container, Contents& p_Out);
 bool Store(const TEntityRef<ZActor>& p_Body, const ZEntityRef& p_Ref, void* p_Container, bool& p_BecameFull);
+// The target owned by the active player movement. Dumping takes it over from dragging.
+bool GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body);
+void ClearActorIcon(ZActor* p_Body);
 
 }

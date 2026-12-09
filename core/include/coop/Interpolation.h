@@ -10,6 +10,11 @@
 
 namespace coop {
 
+inline double UnwrapSenderTime(double p_Time, double p_Reference) {
+    constexpr double c_ClockSpan = 4294967296.0 / 1000.0;
+    return p_Time + std::round((p_Reference - p_Time) / c_ClockSpan) * c_ClockSpan;
+}
+
 // Buffers timestamped values (transforms, poses) and plays them back a delay behind real time, so
 // the remote avatar moves smoothly between 30 Hz snapshots and through small gaps. The delay can
 // follow the link (Retarget with Wanted()): just over the send interval plus the lateness seen
@@ -124,8 +129,7 @@ public:
             return false;
 
         // A sparse track may start on the other side of the sender's 32-bit clock wrap.
-        constexpr double c_ClockSpan = 4294967296.0 / 1000.0;
-        const double s_Target = p_SenderTime + std::round((m_LastSenderTime - p_SenderTime) / c_ClockSpan) * c_ClockSpan;
+        const double s_Target = UnwrapSenderTime(p_SenderTime, m_LastSenderTime);
 
         if (s_Target <= m_Snapshots.front().senderTime) {
             p_Out = m_Snapshots.front().value;
