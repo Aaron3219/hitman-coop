@@ -23,15 +23,9 @@ namespace {
         NullGuard,  // a call whose result is read through: return instead when it is null
         NullSlot,   // at a function's entry (the actor manager in rcx, a runtime id in edx): return when that slot has no actor
         NpcCandidate, // in the player's NPC scan: advance past an empty actor slot
-        DecalNode,    // in the decal processor: skip a command for a freed render node
     };
 
     constexpr const char* c_NpcCandidateSite = "4D 8B 34 C1 41 0F B6 86 78 11 00 00 24 03 3C 03 0F 85 ?? ?? ?? ??";
-    // The decal processor's read of a render node's decal count (BuildDecalNodeGuard): movzx
-    // edx,word ptr [rbx+62h]; test dx,dx; je next; mov rcx,rsi. Installed with what follows it
-    // (call ..; mov [rbx+62h],r12w), which makes it unique.
-    constexpr const char* c_DecalNodeSite = "0F B7 53 62 66 85 D2 0F 84 ?? ?? ?? ?? 48 8B CE";
-    constexpr const char* c_DecalNodeInstall = "0F B7 53 62 66 85 D2 0F 84 ?? ?? ?? ?? 48 8B CE E8 ?? ?? ?? ?? 66 44 89 63 62";
 
     // Each code pattern (IDA style, ?? any byte) must match exactly once. Wildcards let the
     // patch read build-specific offsets and branch targets from the matched instructions.
@@ -91,14 +85,6 @@ namespace {
         // player update still had an NPC candidate whose actor slot had already been cleared.
         // Keep the game moving until the native list's reset and publication order can be verified.
         { "restart NPC scan", c_NpcCandidateSite, CrashGuards::c_NpcCandidatePatchLength, Kind::NpcCandidate },
-        // MITIGATION for RC-E (docs/rc-e-standin-render-node.md): the render thread's decal processor
-        // read a render node the scene clear had freed, on loading a mission again after leaving it
-        // to the menu (+0x13009e1 reading 0x62 on 3.300.0, +0x12f6ab1 on Epic). The stand-in, which
-        // the mod spawns and the clear does not delete, asked for it. PARTIAL: the reload still
-        // crashes next in the actor manager on the same stand-in (+0x16dc48, 3.300.0). Removing the
-        // cause needs the stand-in deleted before the clear, which needs the game's own way of
-        // taking an actor off the actor manager first.
-        { "reload decal guard", c_DecalNodeInstall, CrashGuards::c_DecalNodePatchLength, Kind::DecalNode },
     };
 
     // Where the reasoning's per-actor AI records are: the actor manager passes their table to the
@@ -153,7 +139,6 @@ namespace {
     std::atomic<uint32_t> g_SkippedThinks = 0;
     std::atomic<uint32_t> g_EmptySlots = 0;   // restart guard 4: calls for an id with no actor, skipped
     std::atomic<uint32_t> g_EmptyNpcCandidates = 0;
-    std::atomic<uint32_t> g_FreedDecalNodes = 0; // decal commands for a freed render node, skipped
     std::atomic<uint32_t> g_MutedLines = 0;   // counted by the stub
     std::atomic<uint32_t> g_AllLines = 0;     // every actor's, for comparison
     std::atomic<uint32_t> g_Calmed = 0;
@@ -548,8 +533,6 @@ bool CrashGuards::RetiredCheckOn() {
 uint32_t CrashGuards::EmptySlots() { return g_EmptySlots; }
 uint32_t CrashGuards::EmptyNpcCandidates() { return g_EmptyNpcCandidates; }
 
-uint32_t CrashGuards::FreedDecalNodes() { return g_FreedDecalNodes; }
-
 bool CrashGuards::IsStandInKnowledge(const void* p_Knowledge) {
     return p_Knowledge && p_Knowledge == g_Knowledge.load(std::memory_order_relaxed);
 }
@@ -655,40 +638,6 @@ std::vector<uint8_t> CrashGuards::BuildNpcCandidateGuard(std::span<const uint8_t
     // The game's own flag test and branch still decide what to do with a live actor.
     s_Stub.insert(s_Stub.end(), s_Lookup.begin() + c_LookupLength, s_Lookup.begin() + c_NpcCandidatePatchLength);
     EmitJump(s_Stub, s_At + c_NpcCandidatePatchLength);
-    return s_Stub;
-}
-
-std::vector<uint8_t> CrashGuards::BuildDecalNodeGuard(std::span<const uint8_t> p_Code, std::atomic<uint32_t>& p_Skipped) {
-    static_assert(std::atomic<uint32_t>::is_always_lock_free && sizeof(p_Skipped) == sizeof(uint32_t));
-    constexpr size_t c_ReadLength = 7; // movzx edx,word ptr [rbx+62h]; test dx,dx
-    constexpr size_t c_BranchEnd = c_ReadLength + 6;
-    constexpr uint8_t c_NextCommand[] = { 0xFF, 0xC5, 0x48, 0x81, 0xC7, 0x40, 0x01, 0, 0 }; // inc ebp; add rdi,140h
-
-    const auto s_At = reinterpret_cast<uintptr_t>(p_Code.data());
-    const auto s_End = s_At + p_Code.size();
-    if (p_Code.size() < c_DecalNodePatchLength || FindFirst(c_DecalNodeSite, s_At, s_At + c_DecalNodePatchLength) != s_At)
-        return {};
-
-    // Only a branch to the processor's next command: the null path goes there too.
-    const auto s_Next = RelTarget(s_At + c_ReadLength + 2);
-    if (s_Next < s_At + c_DecalNodePatchLength || s_Next >= s_End || s_End - s_Next < sizeof(c_NextCommand) ||
-        std::memcmp(reinterpret_cast<const void*>(s_Next), c_NextCommand, sizeof(c_NextCommand)) != 0)
-        return {};
-
-    std::vector<uint8_t> s_Stub;
-    Emit(s_Stub, { 0x48, 0x85, 0xDB }); // test rbx,rbx
-    Emit(s_Stub, { 0x75, 0x1B });       // jnz original (10 + 3 + 14 bytes on)
-    Emit(s_Stub, { 0x48, 0xB8 });       // mov rax,&p_Skipped
-    Emit64(s_Stub, reinterpret_cast<uintptr_t>(&p_Skipped));
-    Emit(s_Stub, { 0xF0, 0xFF, 0x00 }); // lock inc dword ptr [rax]
-    EmitJump(s_Stub, s_Next);
-
-    // original: the game's read and test; its je, made a jne over an absolute jump.
-    s_Stub.insert(s_Stub.end(), p_Code.begin(), p_Code.begin() + c_ReadLength);
-    Emit(s_Stub, { 0x75, 0x0E }); // jnz past the jump
-    EmitJump(s_Stub, s_Next);
-    s_Stub.insert(s_Stub.end(), p_Code.begin() + c_BranchEnd, p_Code.begin() + c_DecalNodePatchLength); // mov rcx,rsi
-    EmitJump(s_Stub, s_At + c_DecalNodePatchLength);
     return s_Stub;
 }
 
@@ -942,12 +891,6 @@ int CrashGuards::Install() {
 
             const auto s_Loop = s_At - c_NpcCandidateLookupOffset;
             s_Stub = BuildNpcCandidateGuard({ reinterpret_cast<const uint8_t*>(s_Loop), s_To - s_Loop }, g_EmptyNpcCandidates);
-
-            if (s_Stub.empty())
-                continue;
-        }
-        else if (s_Patch.kind == Kind::DecalNode) {
-            s_Stub = BuildDecalNodeGuard({ reinterpret_cast<const uint8_t*>(s_At), s_To - s_At }, g_FreedDecalNodes);
 
             if (s_Stub.empty())
                 continue;

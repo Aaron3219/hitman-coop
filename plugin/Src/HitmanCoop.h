@@ -71,7 +71,7 @@ private:
         uint32_t logged = 0;
         double loggedAt = -1.0;
     };
-    GuardHit m_EmptySlotHits, m_EmptyCandidateHits, m_BlockedActivateHits, m_FreedDecalNodeHits;
+    GuardHit m_EmptySlotHits, m_EmptyCandidateHits, m_BlockedActivateHits;
     // The bug report (CO-OP > About): logs, crash reports, settings and diagnostics in one zip.
     void SaveBugReport(const std::string& p_Diagnostics);
     std::string BugReportResult() const;
