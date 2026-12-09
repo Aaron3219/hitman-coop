@@ -98,12 +98,10 @@ public:
             m_SearchAll = false;
         }
 
-        // A manager-only entry can be replaced without a brick changing. Search the
-        // manager once after losing a cached entry, and retry an empty cache when
-        // the manager grows or shrinks, without walking the scene again.
-        const bool s_EmptyListChanged = m_Found.empty() && p_ManagerSize && p_ManagerSize != m_LastManagerSize &&
-            p_Now >= m_NextManagerProbe;
-        s_Plan.searchManager |= std::exchange(m_ManagerEntryLost, false) || s_EmptyListChanged;
+        // The entity list can gain render settings while the scene's bricks stay loaded.
+        // Recheck the list on membership changes at most once per recolour interval.
+        const bool s_ManagerChanged = p_ManagerSize && p_ManagerSize != m_LastManagerSize && p_Now >= m_NextManagerProbe;
+        s_Plan.searchManager |= std::exchange(m_ManagerEntryLost, false) || s_ManagerChanged;
         s_Plan.apply = s_Plan.Searches() || s_Plan.removed || m_ApplyNow || p_Now - m_AppliedAt >= c_ApplyEvery;
 
         if (s_Plan.apply) {

@@ -166,6 +166,21 @@ TEST(GlowSettings_LateManagerChangesCanFillAnEmptyCache) {
     CHECK(!s_Cache.Update(202.0, { c_A }, 102).Searches());
 }
 
+TEST(GlowSettings_LateManagerChangesAreFoundAlongsideAPartEntry) {
+    GlowSettings::Cache s_Cache;
+    s_Cache.Update(0.0, { c_A }, 100);
+    s_Cache.Add({ Entity(10), 0x10, c_A, false });
+
+    CHECK(!s_Cache.Update(19.0, { c_A }, 101).Searches());
+    const auto s_Plan = s_Cache.Update(20.0, { c_A }, 101);
+    CHECK(s_Plan.search.empty() && s_Plan.searchManager && s_Plan.apply);
+    REQUIRE(s_Cache.Entries().size() == 1);
+    CHECK(s_Cache.Entries()[0].entity == Entity(10));
+
+    s_Cache.Add({ Entity(12), 0x1012, {}, true });
+    CHECK(!s_Cache.Update(21.0, { c_A }, 102).Searches());
+}
+
 TEST(GlowSettings_OneEntryPerEntity) {
     GlowSettings::Cache s_Cache = Settled(10.0);
     CHECK(!s_Cache.Add({ Entity(10), 0x9999, {}, true }));
