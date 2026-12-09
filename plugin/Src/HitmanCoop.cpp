@@ -13,6 +13,7 @@
 #include "TypeDump.h"
 
 #include <Windows.h>
+#include <bcrypt.h>
 
 #include <algorithm>
 #include <cctype>
@@ -614,6 +615,26 @@ void HitmanCoop::LoadSettings() {
     strncpy_s(m_NameBuffer, s_Name.c_str(), _TRUNCATE);
     strncpy_s(m_AddressBuffer, s_Address.c_str(), _TRUNCATE);
     strncpy_s(m_RelayBuffer, s_Relay.c_str(), _TRUNCATE);
+
+    m_ReconnectKey = GetSetting("general", "reconnect_key", "").c_str();
+
+    if (m_ReconnectKey.size() != coop::kReconnectKeyLength ||
+        m_ReconnectKey.find_first_not_of("0123456789abcdef") != std::string::npos) {
+        m_ReconnectKey.clear();
+        unsigned char s_Bytes[coop::kReconnectKeyLength / 2];
+
+        if (BCryptGenRandom(nullptr, s_Bytes, sizeof(s_Bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
+            constexpr char c_Hex[] = "0123456789abcdef";
+            m_ReconnectKey.reserve(coop::kReconnectKeyLength);
+
+            for (const unsigned char s_Byte : s_Bytes) {
+                m_ReconnectKey += c_Hex[s_Byte >> 4];
+                m_ReconnectKey += c_Hex[s_Byte & 0x0F];
+            }
+
+            SetSetting("general", "reconnect_key", ZString(m_ReconnectKey));
+        }
+    }
 
     m_Port = static_cast<int>(GetSettingInt("general", "port", coop::kDefaultPort));
     m_FollowHost = GetSettingBool("general", "follow_host_mission", true);
@@ -1479,6 +1500,7 @@ void HitmanCoop::ProcessCommands(double p_Now) {
         s_Config.playerName = s_Command.name.empty() ? "Agent" : s_Command.name;
         s_Config.modVersion = c_ModVersion;
         s_Config.gameVersion = m_GameVersion;
+        s_Config.reconnectKey = m_ReconnectKey;
 
         m_Session = std::make_unique<coop::Session>(m_World, s_Config);
         m_Relay.reset();

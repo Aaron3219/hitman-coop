@@ -387,6 +387,7 @@ private:
     // UI state (render thread).
     bool m_ShowWindow = false;
     char m_NameBuffer[64] = "Agent";
+    std::string m_ReconnectKey;
     char m_AddressBuffer[128] = "";
     char m_RelayBuffer[128] = "";
     int m_Port = coop::kDefaultPort;

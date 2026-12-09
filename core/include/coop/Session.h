@@ -120,6 +120,7 @@ struct SessionConfig {
     std::string playerName = "Agent";
     std::string modVersion = "0.15.0";
     std::string gameVersion = "unknown";
+    std::string reconnectKey;
 
     double connectTimeout = 10.0;
     double timeout = 10.0;
@@ -300,6 +301,8 @@ public:
 private:
     void ReceivePackets(double p_Now);
     void HandleMessage(const Message& p_Msg, double p_Now);
+    std::string HelloRejection(const MsgHello& p_Hello) const;
+    bool IsReturningPartner(const MsgHello& p_Hello, const Endpoint& p_From) const;
     void HandleHello(const MsgHello& p_Hello, double p_Now);
     void RejectStranger(const Endpoint& p_From, const std::string& p_Reason);
 
@@ -476,10 +479,10 @@ private:
     SessionState m_State = SessionState::Idle;
     std::string m_Message;
     std::string m_PeerName;
+    std::string m_PeerReconnectKey;
     std::string m_PeerGameVersion;
     std::string m_PeerModVersion;
     double m_ConnectStart = 0.0;
-    double m_PeerAcceptedAt = 0.0;
     bool m_PeerHandshaken = false;
 
     // Scene. The host owns the epoch counter; every mission load gets a new epoch so

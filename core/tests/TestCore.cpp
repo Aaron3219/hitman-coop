@@ -75,9 +75,13 @@ TEST(Bytes_RejectsNonFiniteFloats) {
 
 TEST(Protocol_RoundTripAll) {
     {
-        MsgHello m { kProtocolVersion, "0.1.0", "3.240.1", "Alice" }, o;
+        MsgHello m { kProtocolVersion, "0.1.0", "3.240.1", "Alice", "825e69af287bf73bb352fb3af2741d1b" }, o;
         CHECK(Decode(Encode(m), o) && o.protocol == m.protocol && o.modVersion == "0.1.0" && o.gameVersion == "3.240.1" &&
-            o.playerName == "Alice");
+            o.playerName == "Alice" && o.reconnectKey == m.reconnectKey);
+
+        m.protocol = 28;
+        m.reconnectKey.clear();
+        CHECK(Decode(Encode(m), o) && o.protocol == 28 && o.reconnectKey.empty());
     }
     {
         MsgSceneInfo m, o;
@@ -823,6 +827,182 @@ TEST(Connection_UnreliableBurstSpreadsOverFlushes) {
     s_Sender.Flush(1.0, s_Out);
     s_Sender.Flush(1.0 + Connection::kUnreliableHold + 0.05, s_Out);
     CHECK(s_Sender.Stats().unreliableDropped > 0);
+}
+
+// What p_From has to send now, into p_To. How many datagrams p_To took.
+static int Deliver(Connection& p_From, Connection& p_To, double p_Now) {
+    std::vector<std::vector<uint8_t>> s_Out;
+    p_From.Flush(p_Now, s_Out);
+    int s_Taken = 0;
+
+    for (const auto& d : s_Out)
+        s_Taken += p_To.Receive(d.data(), d.size(), p_Now) ? 1 : 0;
+
+    return s_Taken;
+}
+
+// A host's connection to a partner that has been playing a while (both heard each other), with
+// reliable messages still waiting for the partner's ack.
+struct PlayedConnection {
+    PlayedConnection() {
+        partner.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+
+        for (int i = 0; i < 10; ++i) {
+            host.SendReliable(MsgType::MissionEvent, std::vector<uint8_t>(4, static_cast<uint8_t>(i)));
+            Deliver(partner, host, i * 0.1);
+            Deliver(host, partner, i * 0.1);
+        }
+
+        Message m;
+        while (host.PopMessage(m)) {}
+        while (partner.PopMessage(m)) {}
+
+        host.SendReliable(MsgType::MissionEvent, std::vector<uint8_t>(4, 99)); // the partner's game is gone before this
+    }
+
+    // Numbers far from a new connection's, as after minutes of play (both start the reliable ids
+    // at the same number, as a connection's two ends do).
+    Connection host { { 1, 1 }, 20000, 500 };
+    Connection partner { { 2, 2 }, 40000, 500 };
+};
+
+// The partner's game restarts at the same address (over Steam the address is the Steam ID). The
+// new game's packets ack nothing of ours, though the partner had heard us: they aren't this
+// connection's, so they neither keep it alive nor move its sequence numbers.
+TEST(Connection_IgnoresARestartedRemote) {
+    PlayedConnection p;
+    REQUIRE(p.host.HasReceived());
+    const double s_Heard = p.host.LastReceiveTime();
+
+    Connection s_Restarted({ 1, 1 });
+    s_Restarted.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+    CHECK(Deliver(s_Restarted, p.host, 60.0) == 0);
+    CHECK(p.host.LastReceiveTime() == s_Heard);
+
+    Message m;
+    CHECK(!p.host.PopMessage(m));
+
+    // The old partner, had it been only stalled, is still heard.
+    p.partner.SendReliable(MsgType::MissionEvent, std::vector<uint8_t>(4, 1));
+    CHECK(Deliver(p.partner, p.host, 61.0) > 0);
+    CHECK(p.host.PopMessage(m) && m.type == MsgType::MissionEvent);
+}
+
+// But a packet the partner sent before it had heard us, overtaken on the way by a newer one that
+// acks us, is this connection's: still taken.
+TEST(Connection_TakesAnEarlyPacketThatCameLate) {
+    Connection s_Host({ 1, 1 });
+    Connection s_Partner({ 2, 2 });
+    s_Partner.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+    std::vector<std::vector<uint8_t>> s_Early;
+    s_Partner.Flush(0.0, s_Early); // acks nothing: it has heard nothing yet
+    REQUIRE(!s_Early.empty());
+
+    CHECK(Deliver(s_Host, s_Partner, 0.0) == 1);
+    s_Partner.SendUnreliable(MsgType::AvatarState, Encode(MsgAvatarState {}));
+    CHECK(Deliver(s_Partner, s_Host, 0.1) > 0); // acks the host's packet (before the Hello is due again)
+
+    CHECK(s_Host.Receive(s_Early[0].data(), s_Early[0].size(), 0.11));
+    Message m;
+    CHECK(s_Host.PopMessage(m) && m.type == MsgType::AvatarState);
+    CHECK(s_Host.PopMessage(m) && m.type == MsgType::Hello);
+}
+
+// The other way round: the new game at that address gets what the host still sent the earlier
+// one (Steam restarts a broken session and delivers it). Those packets ack packets this game never
+// sent; taken, they would set its sequence numbers and reliable stream wrong, and the host's answer
+// to its Hello would never be read.
+TEST(Connection_IgnoresPacketsMeantForAnEarlierGame) {
+    PlayedConnection p;
+    Connection s_Game({ 1, 1 });
+    s_Game.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+    std::vector<std::vector<uint8_t>> s_Hello;
+    s_Game.Flush(60.0, s_Hello);
+
+    CHECK(Deliver(p.host, s_Game, 60.0) == 0);
+    CHECK(!s_Game.HasReceived());
+
+    // The host's new connection answers the Hello, and that is read.
+    Connection s_Answer({ 2, 2 });
+
+    for (const auto& d : s_Hello)
+        s_Answer.Receive(d.data(), d.size(), 60.0);
+
+    s_Answer.SendReliable(MsgType::Welcome, Encode(MsgWelcome {}));
+    s_Answer.SendReliable(MsgType::MissionEvent, std::vector<uint8_t>(4, 7));
+    CHECK(Deliver(s_Answer, s_Game, 60.1) > 0);
+
+    Message m;
+    CHECK(s_Game.PopMessage(m) && m.type == MsgType::Welcome);
+    CHECK(s_Game.PopMessage(m) && m.type == MsgType::MissionEvent && m.payload[0] == 7);
+
+    // A straggler for the earlier game, after the answer: still not taken.
+    CHECK(Deliver(p.host, s_Game, 60.2) == 0);
+    s_Answer.SendReliable(MsgType::MissionEvent, std::vector<uint8_t>(4, 8));
+    CHECK(Deliver(s_Answer, s_Game, 60.3) > 0);
+    CHECK(s_Game.PopMessage(m) && m.type == MsgType::MissionEvent && m.payload[0] == 8);
+}
+
+// A restarted game's numbers come close to the crashed one's when that had sent only a few packets
+// (it crashed in its first load). Its packets are no late ones of the crashed game's all the same:
+// that one has been silent for as long as the restart took.
+TEST(Connection_IgnoresARestartedRemoteThatHadSentLittle) {
+    Connection s_Host({ 1, 1 });
+    Connection s_Partner({ 2, 2 });
+    s_Partner.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+
+    for (int i = 0; i < 10; ++i) {
+        Deliver(s_Partner, s_Host, i * 0.1);
+        Deliver(s_Host, s_Partner, i * 0.1);
+    }
+
+    Connection s_Restarted({ 1, 1 });
+    s_Restarted.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+    CHECK(Deliver(s_Restarted, s_Host, 30.0) == 0);
+    CHECK(s_Host.Stats().packetsForeign == 1);
+}
+
+// A partner that has acked only our first packet has heard us. When packet numbers began at 0,
+// that ack read the same as "none yet", and a restarted game at that address passed for the
+// partner.
+TEST(Connection_AnAckOfTheFirstPacketIsHeard) {
+    Connection s_Host({ 1, 1 });
+    Connection s_Partner({ 2, 2 });
+
+    // The partner sends a while before it hears the host (further back than a late packet).
+    for (int i = 0; i < 40; ++i)
+        CHECK(Deliver(s_Partner, s_Host, i * 0.2) == 1);
+
+    CHECK(Deliver(s_Host, s_Partner, 8.0) == 1);
+    CHECK(Deliver(s_Partner, s_Host, 8.1) == 1); // acks the host's first packet
+
+    Connection s_Restarted({ 1, 1 });
+    s_Restarted.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+    CHECK(Deliver(s_Restarted, s_Host, 8.2) == 0);
+    CHECK(s_Host.Stats().packetsForeign == 1);
+}
+
+// Nor is "none yet" an ack of our first packet. Read as one, it counted the reliable messages in
+// that packet as delivered: a host whose Welcome was lost never sent it again, because the client,
+// still waiting, had sent a packet meanwhile.
+TEST(Connection_NoAckYetLeavesTheFirstPacketUnacked) {
+    Connection s_Host({ 1, 1 });
+    Connection s_Client({ 2, 2 });
+    s_Client.SendReliable(MsgType::Hello, Encode(MsgHello {}));
+    CHECK(Deliver(s_Client, s_Host, 0.0) == 1);
+
+    Message m;
+    CHECK(s_Host.PopMessage(m) && m.type == MsgType::Hello);
+    s_Host.SendReliable(MsgType::Welcome, Encode(MsgWelcome {}));
+    std::vector<std::vector<uint8_t>> s_Lost;
+    s_Host.Flush(0.0, s_Lost);
+    REQUIRE(s_Lost.size() == 1);
+
+    CHECK(Deliver(s_Client, s_Host, 0.1) == 1); // has heard nothing yet
+    CHECK(s_Host.Stats().reliablePending == 1);
+
+    CHECK(Deliver(s_Host, s_Client, 0.5) == 1);
+    CHECK(s_Client.PopMessage(m) && m.type == MsgType::Welcome);
 }
 
 TEST(Fuzz_ConnectionReceive) {

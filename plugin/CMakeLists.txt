@@ -76,6 +76,7 @@ if (COOP_BUILD_TESTS)
             tests/TestActorRegistry.cpp
             tests/TestFactoryLifetime.cpp
             tests/TestInteractionWatch.cpp
+            tests/TestGlowSettings.cpp
             Src/WorldScript.cpp
             Src/BlackBox.cpp
             Src/CrashGuards.cpp

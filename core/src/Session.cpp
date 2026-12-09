@@ -18,7 +18,6 @@ constexpr uint8_t c_ChasingTension = 6;
 static constexpr double c_NpcRefreshInterval = 2.0;
 static constexpr float c_NpcMoveThreshold = 0.05f;
 static constexpr float c_NpcTurnThreshold = 0.035f; // about 2 degrees
-static constexpr double c_HandshakeTimeout = 5.0;
 // A newcomer may take the place of a partner silent this long (they are likely the same player
 // reconnecting, whose old address the host still holds).
 static constexpr double c_ReplaceSilence = 2.5;
@@ -103,6 +102,7 @@ void Session::Join(std::unique_ptr<IDatagramSocket> p_Socket, const Endpoint& p_
     s_Hello.modVersion = m_Config.modVersion;
     s_Hello.gameVersion = m_Config.gameVersion;
     s_Hello.playerName = m_Config.playerName;
+    s_Hello.reconnectKey = m_Config.reconnectKey;
     m_Conn->SendReliable(MsgType::Hello, Encode(s_Hello));
 
     FlushTo(p_Now);
@@ -126,6 +126,7 @@ void Session::Leave(const std::string& p_Reason, double p_Now) {
     m_LostConnection = false;
     m_PeerStateAt = -1.0;
     m_PeerName.clear();
+    m_PeerReconnectKey.clear();
     m_PeerGameVersion.clear();
     m_PeerHandshaken = false;
     m_Epoch = 0;
@@ -167,6 +168,7 @@ void Session::DropPeer(const std::string& p_Reason) {
     m_PeerStateAt = -1.0;
     m_PeerBusyUntil = 0.0;
     m_PeerName.clear();
+    m_PeerReconnectKey.clear();
     m_PeerGameVersion.clear();
     m_PeerHandshaken = false;
     m_PeerReadyEpoch = 0;
@@ -474,13 +476,9 @@ void Session::Tick(double p_Now, float p_Dt) {
     }
 
     if (m_Conn) {
-        const bool s_Handshaken = m_Role == SessionRole::Client || m_PeerHandshaken;
         const double s_Silence = p_Now - m_Conn->LastReceiveTime();
 
-        if (m_Role == SessionRole::Host && !m_PeerHandshaken && p_Now - m_PeerAcceptedAt > c_HandshakeTimeout) {
-            DropPeer("A connection attempt did not complete.");
-        }
-        else if (m_Conn->Overflowed()) {
+        if (m_Conn->Overflowed()) {
             if (m_Role == SessionRole::Host)
                 DropPeer("Connection to your friend was overloaded.");
             else {
@@ -490,7 +488,7 @@ void Session::Tick(double p_Now, float p_Dt) {
 
             return;
         }
-        else if (s_Handshaken && m_State == SessionState::Connected && m_Conn->HasReceived() &&
+        else if (m_State == SessionState::Connected && m_Conn->HasReceived() &&
             s_Silence > m_Config.timeout && p_Now >= m_StallGraceUntil && p_Now >= m_PeerBusyUntil) {
             if (m_Role == SessionRole::Host)
                 DropPeer(m_PeerName + " timed out.");
@@ -562,20 +560,49 @@ void Session::ReceivePackets(double p_Now) {
         if (!Connection::IsPacket(s_Buffer, static_cast<size_t>(s_Size)))
             continue;
 
-        if (m_Role == SessionRole::Host && (!m_Conn || s_From != m_Conn->Remote())) {
+        // The partner's packets go to the connection. The rest only matters to a host, as a handshake:
+        // a newcomer, or the partner's own address with packets their connection doesn't take
+        // (their game restarted: over Steam the address is the Steam ID, so it comes back the same).
+        const bool s_Ours = m_Conn && s_From == m_Conn->Remote() && m_Conn->Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now);
+
+        if (!s_Ours && m_Role != SessionRole::Host)
+            continue;
+
+        if (!s_Ours) {
             // A delayed sample from the previous peer can arrive after Disconnect.
             // Admit a new endpoint only when it actually starts a handshake.
             Connection s_Offer(s_From);
-            Message s_Hello;
+            Message s_Handshake;
+            MsgHello s_Hello;
+
             if (!s_Offer.Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now) ||
-                !s_Offer.PopMessage(s_Hello) || s_Hello.type != MsgType::Hello)
+                !s_Offer.PopMessage(s_Handshake) || s_Handshake.type != MsgType::Hello || !Decode(s_Handshake.payload, s_Hello))
                 continue;
 
+            if (const std::string s_Reason = HelloRejection(s_Hello); !s_Reason.empty()) {
+                Log(LogLevel::Warn, "net", "refused '%s' (mod %s, protocol %u, game %s): %s", s_Hello.playerName.c_str(),
+                    s_Hello.modVersion.c_str(), s_Hello.protocol, s_Hello.gameVersion.c_str(), s_Reason.c_str());
+                RejectStranger(s_From, s_Reason);
+                continue;
+            }
+
             if (m_Conn) {
-                // Our partner, silent a while, is most likely this newcomer reconnecting from a new
-                // address: make room (a partner who said they are loading keeps their place).
-                if (p_Now - m_Conn->LastReceiveTime() > c_ReplaceSilence && p_Now >= m_PeerBusyUntil) {
+                const double s_QuietFor = p_Now - m_Conn->LastReceiveTime();
+                const bool s_Silent = s_QuietFor > c_ReplaceSilence;
+                const bool s_Busy = p_Now < m_PeerBusyUntil;
+                const bool s_PartnerBack = m_PeerHandshaken && IsReturningPartner(s_Hello, s_From);
+
+                if (s_Silent && (!s_Busy || s_PartnerBack)) {
+                    if (s_Busy)
+                        Log(LogLevel::Info, "net", "'%s' is back from %s (silent %.0f s while their game loaded): taking them back",
+                            m_PeerName.c_str(), s_From.ToString().c_str(), s_QuietFor);
+
                     DropPeer((m_PeerName.empty() ? std::string("Your friend") : m_PeerName) + " lost connection.");
+                }
+                else if (s_PartnerBack || s_From == m_Conn->Remote()) {
+                    // Wait for a brief silence before replacing a connection. A returning partner
+                    // retries this Hello even if restarting changed their port or relay peer ID.
+                    continue;
                 }
                 else {
                     RejectStranger(s_From, "This session already has two players.");
@@ -584,14 +611,7 @@ void Session::ReceivePackets(double p_Now) {
             }
 
             m_Conn = std::make_unique<Connection>(std::move(s_Offer));
-            m_PeerAcceptedAt = p_Now;
-            m_PeerHandshaken = false;
-            HandleMessage(s_Hello, p_Now);
-        }
-        else {
-            if (!m_Conn || s_From != m_Conn->Remote() ||
-                !m_Conn->Receive(s_Buffer, static_cast<size_t>(s_Size), p_Now))
-                continue;
+            HandleHello(s_Hello, p_Now);
         }
 
         Message s_Msg;
@@ -613,10 +633,6 @@ void Session::RejectStranger(const Endpoint& p_From, const std::string& p_Reason
 }
 
 void Session::HandleMessage(const Message& p_Msg, double p_Now) {
-    // Until the handshake is done, only handshake messages count.
-    if (m_Role == SessionRole::Host && !m_PeerHandshaken && p_Msg.type != MsgType::Hello)
-        return;
-
     if (m_Role == SessionRole::Client && m_State == SessionState::Connecting && p_Msg.type != MsgType::Welcome &&
         p_Msg.type != MsgType::Reject)
         return;
@@ -629,15 +645,6 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         return;
 
     switch (p_Msg.type) {
-        case MsgType::Hello: {
-            MsgHello s_Hello;
-
-            if (m_Role == SessionRole::Host && Decode(p_Msg.payload, s_Hello))
-                HandleHello(s_Hello, p_Now);
-
-            break;
-        }
-
         case MsgType::Welcome: {
             MsgWelcome s_Welcome;
 
@@ -1140,32 +1147,32 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
     }
 }
 
-void Session::HandleHello(const MsgHello& p_Hello, double p_Now) {
-    if (m_PeerHandshaken)
-        return;
-
-    std::string s_Reason;
-
+std::string Session::HelloRejection(const MsgHello& p_Hello) const {
     if (p_Hello.protocol != kProtocolVersion) {
-        // The player's words first (versions as they see them), the protocol numbers after.
-        s_Reason = "Different HITMAN Co-op versions: the host has " + m_Config.modVersion + ", you have " +
+        return "Different HITMAN Co-op versions: the host has " + m_Config.modVersion + ", you have " +
             (p_Hello.modVersion.empty() ? std::string("an older one") : p_Hello.modVersion) +
             ". Both players need the same version: get it from the HITMAN Co-op Discord or GitHub page and run its setup (mod protocol " +
             std::to_string(kProtocolVersion) + " vs " + std::to_string(p_Hello.protocol) + ").";
     }
-    else if (!m_Config.allowGameVersionMismatch && p_Hello.gameVersion != m_Config.gameVersion) {
-        s_Reason = "Game version mismatch (host " + m_Config.gameVersion + ", you " + p_Hello.gameVersion + ").";
-    }
 
-    if (!s_Reason.empty()) {
-        Log(LogLevel::Warn, "net", "refused '%s' (mod %s, protocol %u, game %s): %s", p_Hello.playerName.c_str(),
-            p_Hello.modVersion.c_str(), p_Hello.protocol, p_Hello.gameVersion.c_str(), s_Reason.c_str());
-        m_Conn->SendReliable(MsgType::Reject, Encode(MsgReject { s_Reason }));
-        FlushTo(p_Now);
-        DropPeer("Refused " + p_Hello.playerName + ": " + s_Reason);
-        return;
-    }
+    if (!m_Config.allowGameVersionMismatch && p_Hello.gameVersion != m_Config.gameVersion)
+        return "Game version mismatch (host " + m_Config.gameVersion + ", you " + p_Hello.gameVersion + ").";
 
+    return {};
+}
+
+bool Session::IsReturningPartner(const MsgHello& p_Hello, const Endpoint& p_From) const {
+    const Endpoint& s_Partner = m_Conn->Remote();
+
+    if (p_From.IsSteam() || s_Partner.IsSteam())
+        return p_From.IsSteam() && s_Partner.IsSteam() && p_From.steamId == s_Partner.steamId;
+
+    // Relay peer numbers and UDP ports can change when a game restarts.
+    return p_From.IsRelay() == s_Partner.IsRelay() && !m_PeerReconnectKey.empty() &&
+        p_Hello.reconnectKey == m_PeerReconnectKey;
+}
+
+void Session::HandleHello(const MsgHello& p_Hello, double p_Now) {
     MsgWelcome s_Welcome;
     s_Welcome.hostName = m_Config.playerName;
     s_Welcome.gameVersion = m_Config.gameVersion;
@@ -1174,6 +1181,7 @@ void Session::HandleHello(const MsgHello& p_Hello, double p_Now) {
 
     m_PeerHandshaken = true;
     m_PeerName = p_Hello.playerName.empty() ? "Your friend" : p_Hello.playerName;
+    m_PeerReconnectKey = p_Hello.reconnectKey;
     m_PeerGameVersion = p_Hello.gameVersion;
     m_PeerModVersion = p_Hello.modVersion;
     m_PeerReadyEpoch = 0;
@@ -2322,9 +2330,10 @@ std::string Session::LinkSummary() const {
 
     const ConnectionStats s_Stats = m_Conn->Stats();
     char s_Text[256];
-    std::snprintf(s_Text, sizeof(s_Text), " (rtt %.0f ms, loss %.1f%%, jitter %.0f ms, %llu packets out, %llu in, %llu resent, %zu waiting for an ack%s)",
+    std::snprintf(s_Text, sizeof(s_Text), " (rtt %.0f ms, loss %.1f%%, jitter %.0f ms, %llu packets out, %llu in, %llu resent, %zu waiting for an ack%s%s)",
         s_Stats.rttMs, s_Stats.lossPercent, s_Stats.jitterMs, static_cast<unsigned long long>(s_Stats.packetsSent),
         static_cast<unsigned long long>(s_Stats.packetsReceived), static_cast<unsigned long long>(s_Stats.resends), s_Stats.reliablePending,
+        s_Stats.packetsForeign ? (", " + std::to_string(s_Stats.packetsForeign) + " from another game at that address").c_str() : "",
         m_ConnectedAt >= 0.0 ? (", connected " + std::to_string(static_cast<int>(m_TickNow - m_ConnectedAt)) + " s").c_str() : "");
     return s_Text;
 }
