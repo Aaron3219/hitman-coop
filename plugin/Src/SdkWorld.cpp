@@ -117,7 +117,7 @@ void SdkWorld::OnSceneLoading(const coop::SceneDesc& p_Scene) {
     m_SceneLoading = IsMissionScene(p_Scene.scene);
     m_InScene = false;
     m_GlowColoured = 0;
-    m_GlowColouredAt = -100.0;
+    m_GlowSettings.Clear();
 }
 
 void SdkWorld::OnSceneCleared() {
@@ -278,7 +278,7 @@ void SdkWorld::OnSceneCleared() {
     m_CivilianNoneTold = false;
     m_InScene = false;
     m_GlowColoured = 0;
-    m_GlowColouredAt = -100.0;
+    m_GlowSettings.Clear();
     m_NpcsById.clear();
     // m_Scene and m_SceneLoading stay: the next scene's LoadScene may already have run.
 }
@@ -568,75 +568,186 @@ std::string SdkWorld::DescribeGlowSettings() const {
         }
     });
 
-    s_Out += " total " + std::to_string(s_Count);
+    s_Out += " total " + std::to_string(s_Count) + "; remembered " + std::to_string(m_GlowSettings.Entries().size()) + " of " +
+        std::to_string(m_GlowSettings.Parts()) + " scene parts" + (m_GlowSettings.ManagerCheckable() ? "" : ", entity list not looked up");
     return s_Out;
 }
 
-int SdkWorld::ApplyPartnerGlowColour() {
+// The allies type of one render settings entity made the partner colour, seen as far as the
+// targets. True if anything was set.
+static bool RecolourAllies(const ZEntityRef& p_Ref, const float (&p_Colour)[3]) {
+    const float r = p_Colour[0], g = p_Colour[1], b = p_Colour[2];
+    ZEntityRef s_Ref = p_Ref;
+    bool s_Any = false;
+
+    // Fill and outline, awake and unconscious (a knocked-out partner glows the same).
+    for (const char* s_Name : { "m_GlowAlliesColor", "m_GlowAlliesOutlineColor", "m_GlowAlliesUnconsciousColor", "m_GlowAlliesUnconsciousOutlineColor" }) {
+        const SPropertyData* s_Prop = FindPropertyData(p_Ref, s_Name);
+
+        if (!s_Prop)
+            continue;
+
+        const std::string s_TypeName = TypeOfProperty(s_Prop);
+        const bool s_Outline = std::strstr(s_Name, "Outline") != nullptr;
+        // The fill is the soft body colour, the outline the bright rim (as the game's targets).
+        // The game's own fills are faint (alpha 0.2 to 0.4), the outlines solid: the same here.
+        const float k = s_Outline ? 1.0f : 0.8f;
+        const float s_Alpha = s_Outline ? 1.0f : 0.3f;
+
+        if (s_TypeName.rfind("SColorRGBA", 0) == 0)
+            s_Any |= s_Ref.SetProperty(Hash::Crc32(s_Name, std::strlen(s_Name)), SColorRGBA { r * k, g * k, b * k, s_Alpha });
+        else if (s_TypeName.rfind("SColorRGB", 0) == 0)
+            s_Any |= s_Ref.SetProperty(Hash::Crc32(s_Name, std::strlen(s_Name)), SColorRGB { r * k, g * k, b * k });
+    }
+
+    // Seen as far, and through as much, as the game's targets: their fade distances, screen-edge
+    // vignette, fade speed and outline width (the allies type's own fade it out at range).
+    static constexpr const char* c_Copy[][2] = {
+        { "m_vGlowContractFadeNearFar", "m_vGlowAlliesFadeNearFar" },
+        { "m_vGlowContractVignetteRadii", "m_vGlowAlliesVignetteRadii" },
+        { "m_nGlowContractFadeSpeed", "m_nGlowAlliesFadeSpeed" },
+        { "m_fGlowContractTargetOutlineWidth", "m_fGlowAlliesOutlineWidth" },
+    };
+
+    for (const auto& s_Pair : c_Copy) {
+        const SPropertyData* s_From = FindPropertyData(p_Ref, s_Pair[0]);
+        const SPropertyData* s_To = FindPropertyData(p_Ref, s_Pair[1]);
+
+        if (!s_From || !s_To || s_From->m_nPropertyOffset == s_To->m_nPropertyOffset)
+            continue;
+
+        const std::string s_Type = TypeOfProperty(s_From);
+        const size_t s_Slash = s_Type.rfind('/');
+        const size_t s_Size = s_Slash == std::string::npos ? 0 : static_cast<size_t>(std::atoi(s_Type.c_str() + s_Slash + 1));
+
+        if (s_Type == "?" || s_Type != TypeOfProperty(s_To) || s_Size == 0 || s_Size > 16 ||
+            (s_From->GetPropertyInfo() && (s_From->GetPropertyInfo()->m_propertyInfo.m_Flags & EPropertyInfoFlags::E_HAS_GETTER_SETTER)) ||
+            (s_To->GetPropertyInfo() && (s_To->GetPropertyInfo()->m_propertyInfo.m_Flags & EPropertyInfoFlags::E_HAS_GETTER_SETTER)))
+            continue;
+
+        uint8_t* s_Base = reinterpret_cast<uint8_t*>(p_Ref.m_pObj);
+        uint8_t s_Bytes[16];
+
+        if (CopyGuarded(s_Base + s_From->m_nPropertyOffset, s_Bytes, s_Size))
+            s_Any |= CopyGuarded(s_Bytes, s_Base + s_To->m_nPropertyOffset, s_Size);
+    }
+
+    return s_Any;
+}
+
+static ZEntityRef EntityAt(const void* p_Entity) {
+    return ZEntityRef(static_cast<ZEntityType**>(const_cast<void*>(p_Entity)));
+}
+
+// The entity manager's list has this entity under this id (it leaves the list when deleted).
+static bool ListedByManager(uint64_t p_Id, const void* p_Entity) {
+    if (!Globals::EntityManager)
+        return false;
+
+    const auto& s_Entities = Globals::EntityManager->m_Entities;
+    const auto s_It = s_Entities.find(p_Id);
+    return s_It != s_Entities.end() && s_It->second.m_pObj == p_Entity;
+}
+
+void SdkWorld::SearchGlowSettings(const GlowSettings::Plan& p_Plan) {
+    // Whether an entity carries the colours is a search of its type's properties: asked once per
+    // type (the entities of one template share theirs), not once per entity.
+    static const uint32_t s_ColourId = Hash::Crc32("m_GlowAlliesColor", std::strlen("m_GlowAlliesColor"));
+    GlowSettings::TypeMemo s_Types;
+    const auto s_Carries = [&](const ZEntityRef& p_Ref) {
+        const ZEntityImpl* s_Entity = p_Ref.GetEntity();
+        const ZEntityType* s_Type = s_Entity ? s_Entity->GetType() : nullptr;
+        return s_Types.Carries(s_Type, [&] { return s_Type->FindProperty(s_ColourId) != nullptr; });
+    };
+
+    for (const GlowSettings::Part& s_Part : p_Plan.search) {
+        ForEachEntityInPart(EntityAt(s_Part.entity), s_Part.key, [&](uint64_t p_Key, const ZEntityRef& p_Ref, const ScenePlacement&) {
+            if (p_Ref.m_pObj && s_Carries(p_Ref))
+                m_GlowSettings.Add({ p_Ref.m_pObj, p_Key, s_Part, false });
+        });
+    }
+
+    if (!p_Plan.searchManager || !Globals::EntityManager)
+        return;
+
+    for (const auto& s_Pair : Globals::EntityManager->m_Entities) {
+        if (!s_Pair.second.m_pObj || !s_Carries(s_Pair.second) || !m_GlowSettings.Add({ s_Pair.second.m_pObj, s_Pair.first, {}, true }))
+            continue;
+
+        // Looked up by its id before each use (RecolourGlowSettings): only if the list finds its own.
+        if (m_GlowSettings.ManagerCheckable() && !ListedByManager(s_Pair.first, s_Pair.second.m_pObj)) {
+            m_GlowSettings.ManagerUncheckable();
+            BlackBox::Note("glow", "render settings %016llx not found by id in the entity manager's list: listed again before each recolour",
+                static_cast<unsigned long long>(s_Pair.first));
+        }
+    }
+}
+
+int SdkWorld::RecolourGlowSettings() {
     int s_Changed = 0;
-    const float r = m_GlowColour[0], g = m_GlowColour[1], b = m_GlowColour[2];
+    std::vector<const void*> s_Gone;
 
-    ForEachGlowSettings(*this, [&](uint64_t, const ZEntityRef& p_Ref) {
-        ZEntityRef s_Ref = p_Ref;
-        bool s_Any = false;
-
-        // Fill and outline, awake and unconscious (a knocked-out partner glows the same).
-        for (const char* s_Name : { "m_GlowAlliesColor", "m_GlowAlliesOutlineColor", "m_GlowAlliesUnconsciousColor", "m_GlowAlliesUnconsciousOutlineColor" }) {
-            const SPropertyData* s_Prop = FindPropertyData(p_Ref, s_Name);
-
-            if (!s_Prop)
-                continue;
-
-            const std::string s_TypeName = TypeOfProperty(s_Prop);
-            const bool s_Outline = std::strstr(s_Name, "Outline") != nullptr;
-            // The fill is the soft body colour, the outline the bright rim (as the game's targets).
-            // The game's own fills are faint (alpha 0.2 to 0.4), the outlines solid: the same here.
-            const float k = s_Outline ? 1.0f : 0.8f;
-            const float s_Alpha = s_Outline ? 1.0f : 0.3f;
-
-            if (s_TypeName.rfind("SColorRGBA", 0) == 0)
-                s_Any |= s_Ref.SetProperty(Hash::Crc32(s_Name, std::strlen(s_Name)), SColorRGBA { r * k, g * k, b * k, s_Alpha });
-            else if (s_TypeName.rfind("SColorRGB", 0) == 0)
-                s_Any |= s_Ref.SetProperty(Hash::Crc32(s_Name, std::strlen(s_Name)), SColorRGB { r * k, g * k, b * k });
+    for (const GlowSettings::Found& s_Found : m_GlowSettings.Entries()) {
+        // One from a scene part lives as long as its part is loaded (GlowSettings::Cache::Update
+        // drops it with its part). One from the entity manager's list is used only while it is
+        // listed there under its id; when it can't be looked up, it was found again just now.
+        if (s_Found.fromManager && m_GlowSettings.ManagerCheckable() && !ListedByManager(s_Found.id, s_Found.entity)) {
+            s_Gone.push_back(s_Found.entity);
+            continue;
         }
 
-        // Seen as far, and through as much, as the game's targets: their fade distances, screen-edge
-        // vignette, fade speed and outline width (the allies type's own fade it out at range).
-        static constexpr const char* c_Copy[][2] = {
-            { "m_vGlowContractFadeNearFar", "m_vGlowAlliesFadeNearFar" },
-            { "m_vGlowContractVignetteRadii", "m_vGlowAlliesVignetteRadii" },
-            { "m_nGlowContractFadeSpeed", "m_nGlowAlliesFadeSpeed" },
-            { "m_fGlowContractTargetOutlineWidth", "m_fGlowAlliesOutlineWidth" },
-        };
+        s_Changed += RecolourAllies(EntityAt(s_Found.entity), m_GlowColour);
+    }
 
-        for (const auto& s_Pair : c_Copy) {
-            const SPropertyData* s_From = FindPropertyData(p_Ref, s_Pair[0]);
-            const SPropertyData* s_To = FindPropertyData(p_Ref, s_Pair[1]);
-
-            if (!s_From || !s_To || s_From->m_nPropertyOffset == s_To->m_nPropertyOffset)
-                continue;
-
-            const std::string s_Type = TypeOfProperty(s_From);
-            const size_t s_Slash = s_Type.rfind('/');
-            const size_t s_Size = s_Slash == std::string::npos ? 0 : static_cast<size_t>(std::atoi(s_Type.c_str() + s_Slash + 1));
-
-            if (s_Type == "?" || s_Type != TypeOfProperty(s_To) || s_Size == 0 || s_Size > 16 ||
-                (s_From->GetPropertyInfo() && (s_From->GetPropertyInfo()->m_propertyInfo.m_Flags & EPropertyInfoFlags::E_HAS_GETTER_SETTER)) ||
-                (s_To->GetPropertyInfo() && (s_To->GetPropertyInfo()->m_propertyInfo.m_Flags & EPropertyInfoFlags::E_HAS_GETTER_SETTER)))
-                continue;
-
-            uint8_t* s_Base = reinterpret_cast<uint8_t*>(p_Ref.m_pObj);
-            uint8_t s_Bytes[16];
-
-            if (CopyGuarded(s_Base + s_From->m_nPropertyOffset, s_Bytes, s_Size))
-                s_Any |= CopyGuarded(s_Bytes, s_Base + s_To->m_nPropertyOffset, s_Size);
-        }
-
-        if (s_Any)
-            ++s_Changed;
-    });
+    for (const void* s_Entity : s_Gone)
+        m_GlowSettings.Drop(s_Entity);
 
     return s_Changed;
+}
+
+int SdkWorld::ApplyPartnerGlowColour() {
+    // Test channel: the whole scene searched again, then recoloured. Through the same check as
+    // every frame's, so what went with a part unloaded since the last one is forgotten first.
+    m_GlowSettings.SearchAll();
+    CheckGlowSettings();
+    return m_GlowColoured;
+}
+
+void SdkWorld::UpdateGlowSettings() {
+    if (m_InScene && m_GlowSettings.Due(m_Now))
+        CheckGlowSettings();
+}
+
+void SdkWorld::CheckGlowSettings() {
+    // A few pointers compared once a second; searches only when the scene starts or a part loads.
+    // The only way to the entries: Update forgets the unloaded parts' before they are used.
+    std::vector<GlowSettings::Part> s_Loaded;
+    ForEachScenePart([&](const ZEntityRef& p_Part, uint64_t p_Key) { s_Loaded.push_back({ p_Part.m_pObj, p_Key }); });
+    const auto s_ManagerSize = Globals::EntityManager ? std::optional(Globals::EntityManager->m_Entities.size()) : std::nullopt;
+    const GlowSettings::Plan s_Plan = m_GlowSettings.Update(m_Now, s_Loaded, s_ManagerSize);
+
+    if (s_Plan.Searches()) {
+        LARGE_INTEGER s_Start, s_End, s_Freq;
+        const size_t s_Before = m_GlowSettings.Entries().size();
+        QueryPerformanceCounter(&s_Start);
+        SearchGlowSettings(s_Plan);
+        QueryPerformanceCounter(&s_End);
+        QueryPerformanceFrequency(&s_Freq);
+        const double s_Ms = static_cast<double>(s_End.QuadPart - s_Start.QuadPart) * 1000.0 / static_cast<double>(s_Freq.QuadPart);
+        CoopLog::Fmt(coop::LogLevel::Debug, "partner", "instinct colours: searched %zu of %zu scene parts%s in %.1f ms (%zu parts gone): %zu render settings, %zu new",
+            s_Plan.search.size(), s_Loaded.size(), s_Plan.searchManager ? " and the entity list" : "", s_Ms, s_Plan.removed,
+            m_GlowSettings.Entries().size(), m_GlowSettings.Entries().size() - s_Before);
+    }
+
+    if (!s_Plan.apply)
+        return;
+
+    const int s_Count = RecolourGlowSettings();
+
+    if (s_Count != m_GlowColoured && m_Trace)
+        m_Trace("instinct colours: " + std::to_string(s_Count) + " render settings recoloured");
+
+    m_GlowColoured = s_Count;
 }
 
 
@@ -691,17 +802,9 @@ void SdkWorld::UpdatePartnerGlow(bool p_Show) {
         m_Trace("partner silhouette: " + m_SilhouetteWhy);
     }
 
-    // The game's own Instinct colours: the allies type made the partner colour, once per scene (and
-    // again now and then: a scene part streamed in may bring its own settings).
-    if (m_InScene && m_Now - m_GlowColouredAt > (m_GlowColoured ? 20.0 : 3.0)) {
-        m_GlowColouredAt = m_Now;
-        const int s_Count = ApplyPartnerGlowColour();
-
-        if (s_Count != m_GlowColoured && m_Trace)
-            m_Trace("instinct colours: " + std::to_string(s_Count) + " render settings recoloured");
-
-        m_GlowColoured = s_Count;
-    }
+    // The game's own Instinct colours: the allies type made the partner colour in the render
+    // settings found when the scene starts, and in those of scene parts that stream in later.
+    UpdateGlowSettings();
 
     if (!m_PartnerActor || m_PartnerHidden)
         return;
@@ -6001,9 +6104,11 @@ std::string SdkWorld::StandInItemTest(const std::string& p_Arg) {
 }
 
 void SdkWorld::ForEachSceneEntity(const std::function<void(uint64_t, const ZEntityRef&, const ScenePlacement&)>& p_Do) const {
-    if (!Globals::Hitman5Module || !Globals::Hitman5Module->m_pEntitySceneContext)
-        return;
+    ForEachScenePart([&](const ZEntityRef& p_Part, uint64_t p_Key) { ForEachEntityInPart(p_Part, p_Key, p_Do); });
+}
 
+void SdkWorld::ForEachEntityInPart(const ZEntityRef& p_Part, uint64_t p_Key,
+    const std::function<void(uint64_t, const ZEntityRef&, const ScenePlacement&)>& p_Do) const {
     // Each entity's key is the chain of sub-entity ids down from its brick: the same on both
     // machines for the same scene, and unique, where an entity's own id repeats per template copy.
     std::function<void(ZEntityType**, ZEntityBlueprintFactoryBase*, uint64_t, int, bool)> s_Walk =
@@ -6029,6 +6134,15 @@ void SdkWorld::ForEachSceneEntity(const std::function<void(uint64_t, const ZEnti
             }
         };
 
+    auto* s_Blueprint = p_Part.GetBlueprintFactory();
+    p_Do(p_Key, p_Part, { s_Blueprint });
+    s_Walk(p_Part.m_pObj, s_Blueprint, p_Key, 0, false);
+}
+
+void SdkWorld::ForEachScenePart(const std::function<void(const ZEntityRef&, uint64_t)>& p_Do) const {
+    if (!Globals::Hitman5Module || !Globals::Hitman5Module->m_pEntitySceneContext)
+        return;
+
     const auto* s_Context = Globals::Hitman5Module->m_pEntitySceneContext;
     const ZEntityRef& s_Root = s_Context->m_pScene.m_entityRef;
     bool s_RootInBricks = false;
@@ -6037,19 +6151,12 @@ void SdkWorld::ForEachSceneEntity(const std::function<void(uint64_t, const ZEnti
         if (!s_Brick.m_EntityRef)
             continue;
 
-        const uint64_t s_BrickKey = (static_cast<uint64_t>(s_Brick.m_RuntimeResourceID.GetID()) * 0x9E3779B97F4A7C15ull) | 1;
         s_RootInBricks |= s_Brick.m_EntityRef == s_Root;
-        auto* s_Blueprint = s_Brick.m_EntityRef.GetBlueprintFactory();
-        p_Do(s_BrickKey, s_Brick.m_EntityRef, { s_Blueprint });
-        s_Walk(s_Brick.m_EntityRef.m_pObj, s_Blueprint, s_BrickKey, 0, false);
+        p_Do(s_Brick.m_EntityRef, (static_cast<uint64_t>(s_Brick.m_RuntimeResourceID.GetID()) * 0x9E3779B97F4A7C15ull) | 1);
     }
 
-    if (s_Root && !s_RootInBricks) {
-        const uint64_t s_RootKey = Mix(s_Context->m_SceneConfig.m_ridSceneFactory.GetID(), 0x5CE0E) | 1;
-        auto* s_Blueprint = s_Root.GetBlueprintFactory();
-        p_Do(s_RootKey, s_Root, { s_Blueprint });
-        s_Walk(s_Root.m_pObj, s_Blueprint, s_RootKey, 0, false);
-    }
+    if (s_Root && !s_RootInBricks)
+        p_Do(s_Root, Mix(s_Context->m_SceneConfig.m_ridSceneFactory.GetID(), 0x5CE0E) | 1);
 }
 
 namespace {
