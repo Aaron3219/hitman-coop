@@ -18,7 +18,6 @@ constexpr uint8_t c_ChasingTension = 6;
 static constexpr double c_NpcRefreshInterval = 2.0;
 static constexpr float c_NpcMoveThreshold = 0.05f;
 static constexpr float c_NpcTurnThreshold = 0.035f; // about 2 degrees
-static constexpr double c_HandshakeTimeout = 5.0;
 // A newcomer may take the place of a partner silent this long (they are likely the same player
 // reconnecting, whose old address the host still holds).
 static constexpr double c_ReplaceSilence = 2.5;
@@ -477,13 +476,9 @@ void Session::Tick(double p_Now, float p_Dt) {
     }
 
     if (m_Conn) {
-        const bool s_Handshaken = m_Role == SessionRole::Client || m_PeerHandshaken;
         const double s_Silence = p_Now - m_Conn->LastReceiveTime();
 
-        if (m_Role == SessionRole::Host && !m_PeerHandshaken && p_Now - m_PeerAcceptedAt > c_HandshakeTimeout) {
-            DropPeer("A connection attempt did not complete.");
-        }
-        else if (m_Conn->Overflowed()) {
+        if (m_Conn->Overflowed()) {
             if (m_Role == SessionRole::Host)
                 DropPeer("Connection to your friend was overloaded.");
             else {
@@ -493,7 +488,7 @@ void Session::Tick(double p_Now, float p_Dt) {
 
             return;
         }
-        else if (s_Handshaken && m_State == SessionState::Connected && m_Conn->HasReceived() &&
+        else if (m_State == SessionState::Connected && m_Conn->HasReceived() &&
             s_Silence > m_Config.timeout && p_Now >= m_StallGraceUntil && p_Now >= m_PeerBusyUntil) {
             if (m_Role == SessionRole::Host)
                 DropPeer(m_PeerName + " timed out.");
@@ -616,7 +611,6 @@ void Session::ReceivePackets(double p_Now) {
             }
 
             m_Conn = std::make_unique<Connection>(std::move(s_Offer));
-            m_PeerAcceptedAt = p_Now;
             HandleHello(s_Hello, p_Now);
         }
 

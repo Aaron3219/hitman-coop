@@ -483,7 +483,6 @@ private:
     std::string m_PeerGameVersion;
     std::string m_PeerModVersion;
     double m_ConnectStart = 0.0;
-    double m_PeerAcceptedAt = 0.0;
     bool m_PeerHandshaken = false;
 
     // Scene. The host owns the epoch counter; every mission load gets a new epoch so
