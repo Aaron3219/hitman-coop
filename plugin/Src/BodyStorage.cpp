@@ -77,22 +77,24 @@ bool InsertBody(const TEntityRef<ZActor>& p_Body, const ContainerRef& p_Containe
 
 using PlayerBody = TEntityRef<ZActor>* (*)(ZHitman5*, TEntityRef<ZActor>*);
 using ActorIcon = void (*)(ZActor*, EActorAIDot, float, float, const float4*);
+using SetBodyHidden = void (*)(ZActor*, bool);
 
-struct DumpMovement {
+struct VictimMovement {
     uint32_t playerOffset = 0;
     EBaseMovementType type;
+    uint32_t victimOffset = 0;
 };
 
-DumpMovement FindDumpMovement(const char* p_Pattern, size_t p_Offset, EBaseMovementType p_Type) {
+VictimMovement FindVictimMovement(const char* p_Pattern, size_t p_Offset, EBaseMovementType p_Type, uint32_t p_VictimOffset = 0x50) {
     const auto s_Sites = CrashGuards::FindAll(p_Pattern);
     uint32_t s_Field = 0;
     if (s_Sites.size() == 1)
         std::memcpy(&s_Field, reinterpret_cast<const void*>(s_Sites.front() + p_Offset), sizeof(s_Field));
 
-    return { s_Field, p_Type };
+    return { s_Field, p_Type, p_VictimOffset };
 }
 
-bool ReadDumpBody(ZHitman5* p_Player, DumpMovement p_Movement, ZActor*& p_Body) noexcept {
+bool ReadVictim(ZHitman5* p_Player, const VictimMovement& p_Movement, ZActor*& p_Body) noexcept {
     if (!p_Movement.playerOffset || p_Movement.playerOffset >= 0x1238 || p_Movement.playerOffset % alignof(void*) != 0)
         return false;
 
@@ -102,7 +104,7 @@ bool ReadDumpBody(ZHitman5* p_Player, DumpMovement p_Movement, ZActor*& p_Body) 
             *reinterpret_cast<const EBaseMovementType*>(s_Move + 0x28) != p_Movement.type)
             return false;
 
-        p_Body = *reinterpret_cast<ZActor* const*>(s_Move + 0x50);
+        p_Body = *reinterpret_cast<ZActor* const*>(s_Move + p_Movement.victimOffset);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -128,6 +130,16 @@ void RemoveIcon(ActorIcon p_SetIcon, ZActor* p_Actor) noexcept {
         p_SetIcon(p_Actor, EActorAIDot::eAAID_None, -1.f, -1.f, nullptr);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+bool Hide(SetBodyHidden p_Hide, ZActor* p_Actor) noexcept {
+    __try {
+        p_Hide(p_Actor, true);
+        return p_Actor->m_bBodyHidden;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 }
@@ -178,8 +190,9 @@ bool BodyStorage::Store(const TEntityRef<ZActor>& p_Body, const ZEntityRef& p_Re
     return true;
 }
 
-bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body) {
+bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body, bool& p_Dumping) {
     p_Body = nullptr;
+    p_Dumping = false;
     if (!p_Player)
         return false;
 
@@ -187,18 +200,20 @@ bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, 
     // The drag target can already have been cleared while the dump animation is playing.
     using Move = EBaseMovementType;
     static const std::array s_Dumps {
-        FindDumpMovement("48 89 0F 4C 89 BF C8 06 00 00 81 67 20 F0 EB FF FF 4C 89 BF D0 06 00 00 "
+        FindVictimMovement("48 89 0F 4C 89 BF C8 06 00 00 81 67 20 F0 EB FF FF 4C 89 BF D0 06 00 00 "
             "EB ?? 49 8B FF 48 89 BB ?? ?? ?? ??", 32, Move::eMovementDumpBody),
-        FindDumpMovement("48 89 07 4C 89 BF C0 06 00 00 4C 89 BF C8 06 00 00 EB ?? 49 8B FF "
+        FindVictimMovement("48 89 07 4C 89 BF C0 06 00 00 4C 89 BF C8 06 00 00 EB ?? 49 8B FF "
             "48 89 BB ?? ?? ?? ?? 66 44 89 7D ?? E8 ?? ?? ?? ?? 45 33 C9 4C 8D 45 ?? BA E0 0A 00 00", 25,
             Move::eMovementThrowBodyOverRail),
-        FindDumpMovement("48 89 07 4C 89 BF C0 06 00 00 4C 89 BF C8 06 00 00 EB ?? 49 8B FF "
+        FindVictimMovement("48 89 07 4C 89 BF C0 06 00 00 4C 89 BF C8 06 00 00 EB ?? 49 8B FF "
             "48 89 BB ?? ?? ?? ?? 66 44 89 7D ?? E8 ?? ?? ?? ?? 45 33 C9 4C 8D 45 ?? BA 00 04 00 00", 25,
             Move::eMovementDumpBodyOverLedge),
     };
     for (const auto& s_Dump : s_Dumps)
-        if ((p_ActiveMovements & (uint64_t { 1 } << static_cast<unsigned>(s_Dump.type))) != 0)
-            return ReadDumpBody(p_Player, s_Dump, p_Body) && p_Body;
+        if ((p_ActiveMovements & (uint64_t { 1 } << static_cast<unsigned>(s_Dump.type))) != 0) {
+            p_Dumping = ReadVictim(p_Player, s_Dump, p_Body);
+            return p_Dumping;
+        }
 
     static const auto s_Read = []() -> PlayerBody {
         const auto s_Sites = CrashGuards::FindAll(
@@ -215,6 +230,61 @@ bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, 
         return nullptr;
     }();
     return s_Read && ReadPlayerBody(s_Read, p_Player, p_Body) && (p_ActiveMovements || p_Body);
+}
+
+ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMovements) {
+    if (!p_Player || !p_ActiveMovements)
+        return nullptr;
+
+    // Identify the hero's movement objects by their construction sites. VictimBaseMovement
+    // stores the actor at +0x50. Silent takedown and snap neck have their own actor ref at +0x60.
+    using Move = EBaseMovementType;
+    static const std::array s_Movements {
+        FindVictimMovement("0F 11 87 C0 00 00 00 0F 11 87 D0 00 00 00 0F 11 87 E0 00 00 00 81 67 20 F9 EB FF FF "
+            "4C 89 BF F0 00 00 00 48 89 BB ?? ?? ?? ??", 38, Move::eMovementSnapNeck, 0x60),
+        FindVictimMovement("44 88 BF 50 03 00 00 4C 89 BF F4 03 00 00 44 88 BF FC 03 00 00 C7 87 00 04 00 00 00 FF 00 FF "
+            "81 67 20 F9 EB FF FF EB ?? 49 8B FF 48 89 BB ?? ?? ?? ??", 46, Move::eMovementSilentTakedown, 0x60),
+        FindVictimMovement("4C 89 BF 34 04 00 00 44 88 BF 3C 04 00 00 C7 87 40 04 00 00 00 FF 00 FF 81 67 20 F9 EB FF FF "
+            "EB ?? 49 8B FF 48 89 BB ?? ?? ?? ??", 39, Move::eMovementFiberWireKill),
+        FindVictimMovement("4C 89 BF 28 07 00 00 44 89 BF 30 07 00 00 81 67 20 D1 EE FF FF EB ?? 49 8B FF "
+            "48 89 BB ?? ?? ?? ??", 29, Move::eMovementPullVictimFromWindow),
+        FindVictimMovement("44 89 BF 10 07 00 00 81 67 20 DF EF FF FF 44 88 BF 54 07 00 00 EB ?? 49 8B FF "
+            "48 89 BB ?? ?? ?? ??", 29, Move::eMovementGrabVictim),
+        FindVictimMovement("4C 89 BF E0 06 00 00 81 67 20 DF EF FF FF 44 88 BF C0 06 00 00 EB ?? 49 8B FF "
+            "48 89 BB ?? ?? ?? ??", 29, Move::eMovementPushVictimThroughWindowAndRail),
+        FindVictimMovement("44 88 7F 70 C6 87 6B 02 00 00 01 44 89 BF C1 06 00 00 EB ?? 49 8B FF "
+            "48 89 BB ?? ?? ?? ??", 26, Move::eMovementContextKill),
+        FindVictimMovement("4C 89 BF C8 06 00 00 4C 89 BF D0 06 00 00 81 67 20 DF EF FF FF 44 88 7F 70 EB ?? 49 8B FF "
+            "48 89 BB ?? ?? ?? ??", 33, Move::eMovementKickVictimOverLedge),
+    };
+    for (const auto& s_Move : s_Movements) {
+        ZActor* s_Victim = nullptr;
+        if ((p_ActiveMovements & (uint64_t { 1 } << static_cast<unsigned>(s_Move.type))) &&
+            ReadVictim(p_Player, s_Move, s_Victim) && s_Victim)
+            return s_Victim;
+    }
+    return nullptr;
+}
+
+void BodyStorage::MarkHidden(ZActor* p_Body) {
+    if (!p_Body)
+        return;
+
+    // Dump completion also updates the actor manager and the HUD's unconscious-body marker.
+    static const auto s_Hide = []() -> SetBodyHidden {
+        const auto s_Sites = CrashGuards::FindAll(
+            "49 8B 4D 08 48 81 C1 58 03 00 00 48 8B 01 FF 50 48 84 C0 0F 85 ?? ?? ?? ?? "
+            "49 8B 4D 08 B2 01 E8 ?? ?? ?? ?? 48 8D 1D ?? ?? ?? ?? BA 19 00 00 00");
+        const auto s_Entries = CrashGuards::FindAll(
+            "40 53 48 83 EC 40 48 89 74 24 38 0F B6 DA 48 89 7C 24 30 48 8B F9 48 81 C1 E8 02 00 00 "
+            "48 8B 01 FF 50 60 33 F6 84 C0 0F 84 ?? ?? ?? ?? F6 87 7C 11 00 00 20");
+        if (s_Sites.size() == 1 && s_Entries.size() == 1 && CallTarget(s_Sites.front() + 31) == s_Entries.front())
+            return reinterpret_cast<SetBodyHidden>(s_Entries.front());
+        return nullptr;
+    }();
+    if (!s_Hide || !Hide(s_Hide, p_Body))
+        p_Body->m_bBodyHidden = true;
+    ClearActorIcon(p_Body);
 }
 
 void BodyStorage::ClearActorIcon(ZActor* p_Body) {

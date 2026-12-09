@@ -24,7 +24,7 @@ namespace coop {
 // 30: a fresh connection ID accompanies each session packet.
 // 31: visible equipment is sampled with the avatar and carries the model's relative transform.
 // 32: body transitions and skeleton samples play on the avatar's timeline.
-constexpr uint32_t kProtocolVersion = 32;
+constexpr uint32_t kProtocolVersion = 33;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -201,6 +201,7 @@ struct EquipmentItem {
     uint64_t id = 0;
     std::string repositoryId;
     Transform relative; // the displayed model relative to the avatar root
+    bool attachmentPivot = false;
 };
 
 using Equipment = std::array<EquipmentItem, Equipment_Count>;
@@ -250,6 +251,7 @@ struct MsgNpcPose {
     uint64_t id = 0;
     uint32_t authority = 0;
     uint32_t baseTimeMs = 0;
+    Transform xf; // the actor frame used to encode this pose's root
     bool full = true;
     uint16_t boneCount = 0;         // the whole skeleton's
     Vec3 rootPos, pelvisPos;        // sent to the millimetre
@@ -285,6 +287,7 @@ struct MsgNpcSnapshot {
 struct MsgNpcDied {
     uint32_t epoch = 0;
     uint64_t id = 0;
+    uint32_t timeMs = 0;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

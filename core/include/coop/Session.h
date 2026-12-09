@@ -51,7 +51,7 @@ public:
 
     // Skeleton pose of the local 47 / for the partner's stand-in. Optional: a world without
     // skeletons (the connection test) keeps the defaults.
-    virtual bool GetLocalPose(Pose& /*p_Out*/) { return false; }
+    virtual bool GetLocalPose(const Transform& /*p_Frame*/, Pose& /*p_Out*/) { return false; }
     // Our 47's skeleton (each bone's parent), the layout GetLocalPose is in; false if not known.
     virtual bool GetLocalSkeleton(std::vector<int16_t>& /*p_Out*/) { return false; }
     // The partner's, whenever it changes (empty: not known).
@@ -80,7 +80,7 @@ public:
     // NPCs we own whose skeleton poses we send (near the partner): recorded from now on, and
     // their latest pose read back. Optional.
     virtual void WatchNpcPoses(const std::vector<uint64_t>& /*p_Ids*/) {}
-    virtual bool GetNpcPose(uint64_t /*p_Id*/, Pose& /*p_Out*/) { return false; }
+    virtual bool GetNpcPose(uint64_t /*p_Id*/, const Transform& /*p_Frame*/, Pose& /*p_Out*/) { return false; }
 
     virtual void OnPeerMissionEvent(const std::string& p_Name, const std::string& p_Json) = 0;
     virtual void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) { OnPeerMissionEvent(p_Name, p_Data); }
@@ -313,6 +313,9 @@ private:
 
     void UpdateScene();
     void UpdateAvatar(double p_Now);
+    void QueueNpcOutcome(const MsgNpcDied& p_Outcome, bool p_Dead, double p_Now);
+    void UpdateNpcOutcomes(double p_Now);
+    void ReportNpcKnockout(const NpcState& p_Npc, uint32_t p_TimeMs);
     void UpdateOutfit();
     void UpdateSkeleton(double p_Now);
     void UpdateNpcsHost(double p_Now);
@@ -512,14 +515,20 @@ private:
     std::optional<double> m_RemotePlaybackTime;
     Pose m_PoseScratch;
     uint64_t m_PosesReceived = 0;
-    SnapshotBuffer m_VictimXf;
-    PoseBuffer m_VictimPose;
+    struct VictimMotion {
+        Transform xf;
+        Pose pose;
+        uint8_t flags = 0;
+
+        friend VictimMotion Lerp(const VictimMotion& a, const VictimMotion& b, float t) {
+            return { coop::Lerp(a.xf, b.xf, t), coop::Lerp(a.pose, b.pose, t), t < 1.f ? a.flags : b.flags };
+        }
+    };
+    TimedBuffer<VictimMotion> m_VictimMotion;
     uint64_t m_VictimId = 0;
-    uint8_t m_VictimFlags = 0;
     double m_VictimLastReceive = -100.0;
     bool m_VictimShown = false;
-    Transform m_VictimXfScratch;
-    Pose m_VictimPoseScratch;
+    VictimMotion m_VictimScratch;
     MsgVictimPose m_VictimSend;
 
     void ResetVictim();
@@ -540,6 +549,8 @@ private:
     std::unordered_map<uint64_t, bool> m_HostNpcAlive;      // host: last seen alive state
     std::unordered_map<uint64_t, NpcState> m_HostNpcs;      // client: latest host state
     std::unordered_set<uint64_t> m_HostDead;                // client: deaths announced by the host
+    struct NpcOutcome { uint32_t timeMs; double received; bool dead; };
+    std::unordered_map<uint64_t, NpcOutcome> m_NpcOutcomes;
     std::unordered_map<uint64_t, bool> m_ClientNpcAlive;    // client: last seen local alive state
     std::unordered_map<uint64_t, double> m_DeadSince;      // NPCs reading as dead here, not told yet: since when
     // Whether this game may tell the partner an NPC died (see deathConfirm); false = not yet.

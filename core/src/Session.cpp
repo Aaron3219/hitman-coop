@@ -51,8 +51,7 @@ Session::Session(IGameWorld& p_World, SessionConfig p_Config) :
     m_Config(std::move(p_Config)),
     m_RemoteAvatar(m_Config.interpolationDelay),
     m_RemotePose(m_Config.interpolationDelay, 16),
-    m_VictimXf(m_Config.interpolationDelay),
-    m_VictimPose(m_Config.interpolationDelay, 16) {}
+    m_VictimMotion(m_Config.interpolationDelay, 16) {}
 
 void Session::ResetVictim() {
     if (m_VictimShown)
@@ -60,8 +59,7 @@ void Session::ResetVictim() {
 
     m_VictimShown = false;
     m_VictimId = 0;
-    m_VictimXf.Clear();
-    m_VictimPose.Clear();
+    m_VictimMotion.Clear();
 }
 
 Session::~Session() = default;
@@ -217,6 +215,7 @@ void Session::ResetSceneState() {
     m_DeadSince.clear();
     m_HostNpcs.clear();
     m_HostDead.clear();
+    m_NpcOutcomes.clear();
     m_ClientNpcAlive.clear();
     m_KillRequested.clear();
     m_KillApplied.clear();
@@ -537,6 +536,7 @@ void Session::Tick(double p_Now, float p_Dt) {
         UpdateOutfit();
         UpdateSkeleton(p_Now);
         UpdateAvatar(p_Now);
+        UpdateNpcOutcomes(p_Now);
         UpdateItems();
         UpdateAlerts(p_Now);
         UpdateSharedNpcs(p_Now);
@@ -842,11 +842,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                     m_VictimId = s_Victim.id;
                 }
 
-                m_VictimXf.Push(p_Now, s_Victim.body.timeMs, s_Victim.xf);
-                m_VictimPose.Push(p_Now, s_Victim.body.timeMs, s_Victim.body.pose);
-
-                if (!p_Msg.late)
-                    m_VictimFlags = s_Victim.flags;
+                m_VictimMotion.Push(p_Now, s_Victim.body.timeMs, { s_Victim.xf, std::move(s_Victim.body.pose), s_Victim.flags });
                 m_VictimLastReceive = p_Now;
 
                 // The client's 47 on a standing NPC: the client's game runs it (unless our 47 is
@@ -969,17 +965,10 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::NpcKnockedOut: {
             MsgNpcDied s_Down;
 
-            if (!Decode(p_Msg.payload, s_Down) || s_Down.epoch != m_Epoch || !IsSynced() || !m_KnownDown.insert(s_Down.id).second)
+            if (!Decode(p_Msg.payload, s_Down) || s_Down.epoch != m_Epoch || !IsSynced() || m_KnownDown.contains(s_Down.id))
                 break;
 
-            // The body goes back to local physics. Body messages handle any later drag.
-            if (m_Puppeted.erase(s_Down.id)) {
-                m_World.ClearNpcPose(s_Down.id);
-                m_World.SetNpcPuppet(s_Down.id, false);
-                m_Puppets.erase(s_Down.id);
-            }
-
-            m_World.KnockOutNpc(s_Down.id);
+            QueueNpcOutcome(s_Down, false, p_Now);
             break;
         }
 
@@ -1045,6 +1034,13 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             s_Puppet.hasPoseTime = true;
             s_Puppet.pose.Push(p_Now, s_Pose.timeMs, s_Decoded);
             s_Puppet.lastPose = p_Now;
+            if (!s_Puppet.hasMotionTime || static_cast<int32_t>(s_Pose.timeMs - s_Puppet.motionTimeMs) > 0) {
+                s_Puppet.latest = { s_Pose.xf, s_Decoded.rotations.empty() ? std::nullopt : std::optional(s_Decoded.rotations.front()) };
+                s_Puppet.motion.Push(p_Now, s_Pose.timeMs, s_Puppet.latest);
+                s_Puppet.motionTimeMs = s_Pose.timeMs;
+                s_Puppet.hasMotionTime = true;
+                s_Puppet.present = true;
+            }
             ++m_LogCount.posesIn;
             break;
         }
@@ -1052,8 +1048,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::NpcDied: {
             MsgNpcDied s_Died;
 
-            if (m_Role == SessionRole::Client && Decode(p_Msg.payload, s_Died) && s_Died.epoch == m_Epoch) {
-                m_HostDead.insert(s_Died.id);
+            if (m_Role == SessionRole::Client && IsSynced() && Decode(p_Msg.payload, s_Died) && s_Died.epoch == m_Epoch) {
+                QueueNpcOutcome(s_Died, true, p_Now);
                 Log(LogLevel::Debug, "npc", "host says %016llx is dead", static_cast<unsigned long long>(s_Died.id));
             }
 
@@ -1070,7 +1066,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             // Only kill NPCs we know are alive; the death is then announced back by UpdateNpcsHost.
             if (const auto s_It = m_HostNpcAlive.find(s_Request.id); s_It != m_HostNpcAlive.end() && s_It->second) {
                 Log(LogLevel::Debug, "npc", "client killed %016llx: killed here too", static_cast<unsigned long long>(s_Request.id));
-                m_World.KillNpc(s_Request.id);
+                QueueNpcOutcome(s_Request, true, p_Now);
             }
             else
                 Log(LogLevel::Debug, "npc", "client asked to kill %016llx, which isn't alive here", static_cast<unsigned long long>(s_Request.id));
@@ -1346,6 +1342,7 @@ void Session::OnSyncChanged(bool p_Synced) {
     m_RemotePlaybackTime.reset();
     m_RemotePose.Clear();
     ResetVictim();
+    m_NpcOutcomes.clear();
     m_HostNpcs.clear();
     m_NpcSent.clear();
     m_CheckIn = {};
@@ -1422,7 +1419,7 @@ void Session::UpdateAvatar(double p_Now) {
             s_Pose.epoch = m_Epoch;
             s_Pose.timeMs = s_State.timeMs;
 
-            if (m_World.GetLocalPose(s_Pose.pose))
+            if (m_World.GetLocalPose(s_State.xf, s_Pose.pose))
                 m_Conn->SendUnreliable(MsgType::Pose, Encode(s_Pose));
 
             m_VictimSend.body.epoch = m_Epoch;
@@ -1472,10 +1469,46 @@ void Session::UpdateAvatar(double p_Now) {
     // The partner's takedown victim, played back on the same delay as the partner.
     if (m_VictimId != 0 && p_Now - m_VictimLastReceive > 0.6)
         ResetVictim();
-    else if (m_VictimId != 0 && m_RemotePlaybackTime && m_VictimXf.SampleAt(*m_RemotePlaybackTime, m_VictimXfScratch) &&
-             m_VictimPose.SampleAt(*m_RemotePlaybackTime, m_VictimPoseScratch)) {
-        m_World.ShowRemoteVictim(m_VictimId, m_VictimXfScratch, m_VictimPoseScratch, m_VictimFlags);
+    else if (m_VictimId != 0 && m_RemotePlaybackTime && m_VictimMotion.SampleAt(*m_RemotePlaybackTime, m_VictimScratch)) {
+        m_World.ShowRemoteVictim(m_VictimId, m_VictimScratch.xf, m_VictimScratch.pose, m_VictimScratch.flags);
         m_VictimShown = true;
+    }
+}
+
+void Session::QueueNpcOutcome(const MsgNpcDied& p_Outcome, bool p_Dead, double p_Now) {
+    const auto [s_It, s_New] = m_NpcOutcomes.try_emplace(p_Outcome.id, NpcOutcome { p_Outcome.timeMs, p_Now, p_Dead });
+    if (!s_New && p_Dead && !s_It->second.dead)
+        s_It->second = { p_Outcome.timeMs, p_Now, true };
+}
+
+void Session::UpdateNpcOutcomes(double p_Now) {
+    for (auto s_It = m_NpcOutcomes.begin(); s_It != m_NpcOutcomes.end();) {
+        const auto [s_Time, s_Received, s_Dead] = s_It->second;
+        const bool s_Ready = m_RemotePlaybackTime && *m_RemotePlaybackTime >= UnwrapSenderTime(s_Time / 1000.0, *m_RemotePlaybackTime);
+        const bool s_PairedHere = s_It->first == m_ContactId && p_Now < m_ContactUntil;
+        if ((!s_Ready && p_Now - s_Received < m_Config.interpolationMax + 0.15) || s_PairedHere) {
+            ++s_It;
+            continue;
+        }
+
+        const uint64_t s_Id = s_It->first;
+        s_It = m_NpcOutcomes.erase(s_It);
+        if (m_VictimId == s_Id)
+            ResetVictim();
+        m_World.ClearNpcPose(s_Id);
+        if (m_Puppeted.erase(s_Id))
+            m_World.SetNpcPuppet(s_Id, false);
+        m_Puppets.erase(s_Id);
+
+        if (s_Dead) {
+            if (m_Role == SessionRole::Client)
+                m_HostDead.insert(s_Id);
+            else
+                m_World.KillNpc(s_Id);
+        }
+        else if (m_KnownDown.insert(s_Id).second)
+            m_World.KnockOutNpc(s_Id);
+        m_NpcCacheValid = false;
     }
 }
 
@@ -1672,6 +1705,7 @@ void Session::UpdateNpcsHost(double p_Now) {
     if (!IsSynced())
         return;
 
+    const auto s_Time = static_cast<uint32_t>(static_cast<uint64_t>(p_Now * 1000.0));
     for (const auto& s_Npc : Npcs()) {
         const bool s_Alive = s_Npc.Alive();
         // Alive until a death is told (or settled as not ours to tell); one dead at first sight too.
@@ -1685,14 +1719,13 @@ void Session::UpdateNpcsHost(double p_Now) {
             bool s_Decided = false;
 
             if (MayTellDeath(s_Npc.id, s_Inserted, p_Now, NpcOwner_Host, s_Decided))
-                m_Conn->SendReliable(MsgType::NpcDied, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+                m_Conn->SendReliable(MsgType::NpcDied, Encode(MsgNpcDied { m_Epoch, s_Npc.id, s_Time }));
 
             if (s_Decided)
                 s_It->second = false;
         }
 
-        if (KnockedOut(s_Npc) && m_KnownDown.insert(s_Npc.id).second)
-            m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+        ReportNpcKnockout(s_Npc, s_Time);
     }
 }
 
@@ -1702,6 +1735,7 @@ void Session::UpdateNpcsClient(float p_Dt) {
 
     (void)p_Dt;
 
+    const auto s_Time = static_cast<uint32_t>(static_cast<uint64_t>(m_TickNow * 1000.0));
     for (const auto& s_Npc : Npcs()) {
         const bool s_Alive = s_Npc.Alive();
         const bool s_HostDead = m_HostDead.count(s_Npc.id) != 0;
@@ -1719,7 +1753,7 @@ void Session::UpdateNpcsClient(float p_Dt) {
                 bool s_Decided = false;
 
                 if (MayTellDeath(s_Npc.id, false, m_TickNow, NpcOwner_Client, s_Decided) && m_KillRequested.insert(s_Npc.id).second)
-                    m_Conn->SendReliable(MsgType::NpcKillRequest, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+                    m_Conn->SendReliable(MsgType::NpcKillRequest, Encode(MsgNpcDied { m_Epoch, s_Npc.id, s_Time }));
 
                 if (!s_Decided)
                     continue; // still alive to us until settled
@@ -1731,9 +1765,19 @@ void Session::UpdateNpcsClient(float p_Dt) {
 
         m_ClientNpcAlive[s_Npc.id] = s_Alive;
 
-        if (KnockedOut(s_Npc) && m_KnownDown.insert(s_Npc.id).second)
-            m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MsgNpcDied { m_Epoch, s_Npc.id }));
+        ReportNpcKnockout(s_Npc, s_Time);
     }
+}
+
+void Session::ReportNpcKnockout(const NpcState& p_Npc, uint32_t p_TimeMs) {
+    if (!p_Npc.Alive())
+        return;
+    if (!KnockedOut(p_Npc)) {
+        m_KnownDown.erase(p_Npc.id);
+        return;
+    }
+    if (m_KnownDown.insert(p_Npc.id).second)
+        m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MsgNpcDied { m_Epoch, p_Npc.id, p_TimeMs }));
 }
 
 void Session::UpdateLink(double p_Now) {
@@ -1830,7 +1874,10 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
 
         // Both games start from the outgoing driver's location. A player already
         // in a paired interaction keeps the game's own alignment for that action.
-        if (!InContact(s_Id))
+        const auto& s_Npcs = Npcs();
+        const auto s_Npc = std::ranges::find(s_Npcs, s_Id, &NpcState::id);
+        const bool s_RunningScene = s_Change.owner == MyOwner() && s_Npc != s_Npcs.end() && (s_Npc->flags & NpcFlag_StoryScene);
+        if (!InContact(s_Id) && !s_RunningScene)
             m_World.SetNpcTransform(s_Id, s_Change.xf);
         if (s_Change.owner == MyOwner()) {
             m_NpcSent.emplace(s_Id, SentNpc { s_Change.xf, -100.0, 0, {}, m_NpcTick });
@@ -2141,10 +2188,12 @@ void Session::UpdateSharedNpcs(double p_Now) {
     if (p_Now >= m_NextNpcPoseSend && m_HaveRemoteAvatar) {
         m_NextNpcPoseSend = p_Now + m_Config.npcPoseInterval * RateScale();
         ++m_PoseRound;
-        std::vector<std::pair<float, uint64_t>> s_Near;
+        std::vector<std::pair<float, size_t>> s_Near;
         const std::unordered_set<uint64_t> s_Before(m_PoseIds.begin(), m_PoseIds.end());
+        const auto& s_Npcs = Npcs();
 
-        for (const auto& s_Npc : Npcs()) {
+        for (size_t i = 0; i < s_Npcs.size(); ++i) {
+            const auto& s_Npc = s_Npcs[i];
             if (!s_Npc.Alive() || KnockedOut(s_Npc) || OwnerOf(s_Npc.id) != MyOwner())
                 continue;
 
@@ -2152,7 +2201,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
             const float s_D = Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos);
 
             if (s_D < m_Config.npcPoseRange + (s_Had ? 5.f : 0.f))
-                s_Near.emplace_back(s_Had ? std::max(0.f, s_D - 3.f) : s_D, s_Npc.id);
+                s_Near.emplace_back(s_Had ? std::max(0.f, s_D - 3.f) : s_D, i);
         }
 
         std::sort(s_Near.begin(), s_Near.end());
@@ -2163,8 +2212,8 @@ void Session::UpdateSharedNpcs(double p_Now) {
 
         m_PoseIds.clear();
 
-        for (const auto& [s_D, s_Id] : s_Near)
-            m_PoseIds.push_back(s_Id);
+        for (const auto& [s_D, s_Index] : s_Near)
+            m_PoseIds.push_back(s_Npcs[s_Index].id);
 
         m_World.WatchNpcPoses(m_PoseIds);
         m_NpcPoseSend.epoch = m_Epoch;
@@ -2172,7 +2221,9 @@ void Session::UpdateSharedNpcs(double p_Now) {
         int s_FullBudget = m_Congested ? 2 : 5;
 
         for (size_t i = 0; i < s_Near.size(); ++i) {
-            const auto [s_D, s_Id] = s_Near[i];
+            const auto [s_D, s_Index] = s_Near[i];
+            const auto& s_Npc = s_Npcs[s_Index];
+            const auto s_Id = s_Npc.id;
             uint32_t s_Every = s_D < m_Config.npcPoseNear && i < m_Config.npcPoseFullRate ? 1 : s_D < m_Config.npcPoseMid ? 2 : 3;
 
             if (m_Congested)
@@ -2181,7 +2232,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
             if ((m_PoseRound + static_cast<uint32_t>(s_Id)) % s_Every != 0)
                 continue;
 
-            if (!m_World.GetNpcPose(s_Id, m_NpcPoseRead) || m_NpcPoseRead.rotations.empty() ||
+            if (!m_World.GetNpcPose(s_Id, s_Npc.xf, m_NpcPoseRead) || m_NpcPoseRead.rotations.empty() ||
                 m_NpcPoseRead.rotations.size() > kMaxPoseBones)
                 continue;
 
@@ -2201,6 +2252,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
 
             m_NpcPoseSend.id = s_Id;
             m_NpcPoseSend.authority = AuthorityOf(s_Id);
+            m_NpcPoseSend.xf = s_Npc.xf;
             m_NpcPoseSend.full = s_Full;
             m_NpcPoseSend.boneCount = static_cast<uint16_t>(s_Count);
             m_NpcPoseSend.rootPos = m_NpcPoseRead.rootPos;

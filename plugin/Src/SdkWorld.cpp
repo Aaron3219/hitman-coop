@@ -275,6 +275,7 @@ void SdkWorld::OnSceneCleared(bool p_TraceLifetime) {
     m_PeerQuestItems.clear();
     m_QuestInventoryScanned = false;
     m_NpcPins.clear();
+    m_NpcPoseAnimators.clear();
     m_NoiseSpots.clear();
 
     if (m_Trace)
@@ -304,6 +305,7 @@ void SdkWorld::OnSceneCleared(bool p_TraceLifetime) {
     m_TakedownVictim = nullptr;
     PoseHook::SetSource(nullptr);
     PoseHook::SetTarget(nullptr);
+    PoseHook::SetFinalTarget(nullptr);
     PoseHook::ClearTargetPose();
     PoseHook::SetSource(nullptr, 1);
     PoseHook::ClearExtraPoses();
@@ -1404,13 +1406,17 @@ void SdkWorld::UpdatePoses() {
             m_Trace("npc: " + std::to_string(s_Changed) + " puppet AI switches pointed again (an NPC's runtime id changed, or it left)");
 
         for (const auto s_Id : m_SessionPuppets)
-            if (auto* s_Actor = FindNpc(s_Id); s_Actor && !CrashGuards::IsPuppet(s_Actor))
+            if (auto* s_Actor = FindNpc(s_Id); CanDriveNpc(s_Actor) && !CrashGuards::IsPuppet(s_Actor))
                 CrashGuards::SetPuppet(s_Actor, true);
     }
 
+    void* s_AvatarAnimator = nullptr;
     if (m_InScene) {
-        if (auto s_Player = SDK()->GetLocalPlayer())
+        if (auto s_Player = SDK()->GetLocalPlayer()) {
             s_Source = s_Player.m_pInterfaceRef->m_pMorphemeEntity.m_entityRef.QueryInterface<IBoneAnimator>();
+            if (s_Source)
+                s_AvatarAnimator = PoseHook::BodyAnimator(s_Player.m_pInterfaceRef);
+        }
 
         if (m_PartnerActor && !m_PartnerHidden && m_PartnerActor->m_pAnimatedActor)
             s_Target = m_PartnerActor->m_pMorphemeEntity.m_entityRef.QueryInterface<IBoneAnimator>();
@@ -1424,6 +1430,7 @@ void SdkWorld::UpdatePoses() {
     }
 
     PoseHook::SetSource(s_Source);
+    PoseHook::WatchAvatar(s_AvatarAnimator);
 
     if (m_Mirror && s_Target) {
         // Test: the stand-in copies our own 47.
@@ -1477,11 +1484,11 @@ void SdkWorld::UpdatePoses() {
     }
 
     PoseHook::SetTarget(s_Target);
+    PoseHook::SetFinalTarget(s_Target ? PoseHook::BodyAnimator(m_PartnerActor) : nullptr);
 
     if (m_PartnerActor && m_HasPartnerOutfit && m_NextPartnerOutfitTry >= 0.0 && m_Now >= m_NextPartnerOutfitTry)
         ApplyPartnerOutfit();
 
-    PickLocalVictim();
     ApplyPendingPuppets();
     UpdateBodyDragTest();
     RetryPeerBodies();
@@ -1489,9 +1496,24 @@ void SdkWorld::UpdatePoses() {
     UpdateBodyProbe();
 }
 
+void SdkWorld::RefreshNpcControl() {
+    if (m_InScene) {
+        PickLocalVictim();
+        UpdateStoryActors();
+    }
+}
+
 namespace {
+bool ActorTransform(ZActor* p_Actor, coop::Transform& p_Out);
+
 void* AnimatorOf(ZActor* p_Actor) {
     return p_Actor ? p_Actor->m_pMorphemeEntity.m_entityRef.QueryInterface<IBoneAnimator>() : nullptr;
+}
+
+void* NpcAnimatorOf(ZActor* p_Actor) {
+    if (auto* s_Final = PoseHook::BodyAnimator(p_Actor))
+        return s_Final;
+    return AnimatorOf(p_Actor);
 }
 
 void BonesToPose(const std::vector<PoseHook::Bone>& p_Bones, coop::Pose& p_Out) {
@@ -1630,71 +1652,38 @@ uint64_t HeroMovements(const ZHitman5* p_Hero) {
     return s_Movements;
 }
 
-bool HeroInPairedCombat(const ZHitman5* p_Hero) {
-    constexpr auto s_Bit = [](EBaseMovementType p_Type) { return uint64_t{ 1 } << static_cast<unsigned>(p_Type); };
-    using Move = EBaseMovementType;
-    constexpr uint64_t c_Paired = s_Bit(Move::eMovementTakeDown) | s_Bit(Move::eMovementSilentTakedown) |
-        s_Bit(Move::eMovementCloseCombat) | s_Bit(Move::eMovementRecoveryFinisher) | s_Bit(Move::eMovementFiberWireKill) |
-        s_Bit(Move::eMovementGrabVictim) | s_Bit(Move::eMovementContextKill) | s_Bit(Move::eMovementSnapNeck) |
-        s_Bit(Move::eMovementPullVictimFromWindow) | s_Bit(Move::eMovementPushVictimThroughWindowAndRail) |
-        s_Bit(Move::eMovementKickVictimOverLedge) | s_Bit(Move::eMovementCoupDeGrace);
-    return (HeroMovements(p_Hero) & c_Paired) != 0;
-}
 }
 
 void SdkWorld::PickLocalVictim() {
-    coop::Transform s_Local;
-    ZActor* s_Best = nullptr;
-    uint64_t s_BestId = 0;
-    float s_BestScore = 1e9f;
-
+    if (!m_InScene)
+        return;
     const auto s_Player = SDK()->GetLocalPlayer();
-    const bool s_Combat = m_InScene && s_Player && HeroInPairedCombat(s_Player.m_pInterfaceRef);
-    // Keep the last victim for the transition to the separate body stream.
-    if ((s_Combat || m_LocalVictim) && GetLocalAvatar(s_Local)) {
-        for (const auto& [s_Id, s_Actor] : m_NpcsById) {
-            if (!s_Actor || !s_Actor->m_bEnabled || m_HeldDown.count(s_Id) || s_Actor == m_RemoteVictim)
-                continue;
-
-            ZEntityRef s_Ref;
-            s_Actor->GetID(s_Ref);
-            const auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>();
-
-            if (!s_Spatial)
-                continue;
-
-            const float s_Distance = coop::Distance(ToTransform(s_Spatial->GetObjectToWorldMatrix()).pos, s_Local.pos);
-            const bool s_Down = ActorDown(s_Actor);
-            float s_Score;
-
-            if (s_Actor == m_LocalVictim && s_Down && (m_LocalVictimDownAt < 0.0 || m_Now - m_LocalVictimDownAt < 0.5) &&
-                     s_Distance < 3.f)
-                s_Score = s_Distance - 5.f;
-            else if (s_Combat && !s_Down && s_Distance < 1.25f)
-                s_Score = s_Distance - (s_Actor == m_LocalVictim ? 2.f : 0.f);
-            else
-                continue;
-
-            if (s_Score < s_BestScore) {
-                s_Best = s_Actor;
-                s_BestId = s_Id;
-                s_BestScore = s_Score;
-            }
-        }
+    auto* s_Victim = BodyStorage::GetPairedVictim(s_Player.m_pInterfaceRef, HeroMovements(s_Player.m_pInterfaceRef));
+    if (m_LocalVictim && FindNpc(m_LocalVictimId) == m_LocalVictim && ActorDown(m_LocalVictim)) {
+        if (m_LocalVictimDownAt < 0.0)
+            m_LocalVictimDownAt = m_Now;
+        if (!s_Victim && m_Now - m_LocalVictimDownAt < 0.25)
+            s_Victim = m_LocalVictim;
     }
 
-    if (s_Best != m_LocalVictim) {
-        m_LocalVictim = s_Best;
-        m_LocalVictimId = s_BestId;
-        m_LocalVictimDownAt = -1.0;
-        m_VictimBones.clear();
-        PoseHook::SetSource(AnimatorOf(s_Best), 1);
-        std::vector<PoseHook::Bone> s_Stale;
-        PoseHook::TakeSourcePose(s_Stale, 1);
-    }
+    if (s_Victim == m_LocalVictim)
+        return;
 
-    if (m_LocalVictim && m_LocalVictimDownAt < 0.0 && ActorDown(m_LocalVictim))
-        m_LocalVictimDownAt = m_Now;
+    m_LocalVictimId = 0;
+    if (s_Victim) {
+        const auto s_It = std::ranges::find_if(m_NpcsById, [s_Victim](const auto& p_Entry) { return p_Entry.second == s_Victim; });
+        if (s_It != m_NpcsById.end())
+            m_LocalVictimId = s_It->first;
+    }
+    m_LocalVictim = m_LocalVictimId ? s_Victim : nullptr;
+    m_LocalVictimDownAt = -1.0;
+    if (m_LocalVictim) {
+        if (m_LocalVictim == m_RemoteVictim)
+            ReleaseRemoteVictim();
+        ClearNpcMotion(m_LocalVictimId);
+        CrashGuards::SetPuppet(m_LocalVictim, false);
+    }
+    PoseHook::SetSource(NpcAnimatorOf(m_LocalVictim), 1);
 }
 
 bool SdkWorld::GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) {
@@ -1704,23 +1693,11 @@ bool SdkWorld::GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose&
     if (!m_InScene || !m_LocalVictim)
         return false;
 
-    std::vector<PoseHook::Bone> s_Fresh;
-
-    if (PoseHook::TakeSourcePose(s_Fresh, 1))
-        m_VictimBones = std::move(s_Fresh);
-
-    if (m_VictimBones.size() < 2)
-        return false;
-
-    ZEntityRef s_Ref;
-    m_LocalVictim->GetID(s_Ref);
-    const auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>();
-
-    if (!s_Spatial)
+    if (FindNpc(m_LocalVictimId) != m_LocalVictim || !ActorTransform(m_LocalVictim, p_Xf) ||
+        !PoseHook::SourcePoseInFrame(p_Xf, m_VictimBones, 1))
         return false;
 
     p_Id = m_LocalVictimId;
-    p_Xf = ToTransform(s_Spatial->GetObjectToWorldMatrix());
     p_Flags = (Dead(m_LocalVictim) ? 0 : coop::NpcFlag_Alive) |
         (Pacified(m_LocalVictim) ? coop::NpcFlag_Pacified : 0);
     BonesToPose(m_VictimBones, p_Pose);
@@ -1763,15 +1740,23 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
     if (!s_Actor || s_Actor == m_LocalVictim)
         return;
 
-    if (s_Actor != m_RemoteVictim && ActorDown(s_Actor))
+    // The reliable outcome owns the transition to local physics. A delayed or
+    // duplicated animation frame can never knock out, kill or move the rigid body.
+    m_RemoteVictimFlags = p_Flags;
+    if (ActorDown(s_Actor)) {
+        if (s_Actor == m_RemoteVictim)
+            ReleaseRemoteVictim();
+        return;
+    }
+    if (!(p_Flags & coop::NpcFlag_Alive) || (p_Flags & coop::NpcFlag_Pacified))
         return;
 
     if (s_Actor != m_RemoteVictim) {
         ReleaseRemoteVictim();
+        ClearNpcMotion(p_Id);
         m_RemoteVictim = s_Actor;
         m_RemoteVictimId = p_Id;
         m_RemoteVictimRig = 0;
-        m_RemoteVictimDowned = m_HeldDown.count(p_Id) != 0;
         m_RemoteVictimStilled = false;
 
         // In the partner's hands, it reacts to nothing here: a guard both players take down at
@@ -1786,43 +1771,19 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
         }
     }
 
-    m_RemoteVictimFlags = p_Flags;
-
-    // The animation pose stops at the knock-out or death. The ragdoll takes over from here.
-    if (!(p_Flags & coop::NpcFlag_Alive) || (p_Flags & coop::NpcFlag_Pacified)) {
-        if (!m_RemoteVictimDowned) {
-            PoseHook::ClearPoseFor(AnimatorOf(s_Actor));
-            PutDown(s_Actor, p_Id, p_Flags);
-            m_RemoteVictimDowned = true;
-        }
-
-        return;
-    }
-
-    if (m_RemoteVictimDowned || ActorDown(s_Actor))
-        return;
-
-    ZEntityRef s_Ref;
-    s_Actor->GetID(s_Ref);
-
-    // Held by the partner during a takedown: placed against where the stand-in actually is, which
-    // trails the partner a little while it walks, or the victim floated beside its arms.
-    coop::Transform s_Xf = p_Xf;
-
-    if (m_Partner && !m_PartnerHidden && m_HasPartnerSentXf && coop::Distance(p_Xf.pos, m_PartnerSentXf.pos) < 3.f) {
-        if (const auto* s_Partner = m_Partner.QueryInterface<ZSpatialEntity>())
-            s_Xf = Rebase(p_Xf, m_PartnerSentXf, ToTransform(s_Partner->GetObjectToWorldMatrix()));
-    }
-
-    if (auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>(); s_Spatial && m_VictimTestApply != 1)
-        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Xf));
-
     PoseToBones(p_Pose, m_RemoteVictimBones);
-    void* s_Animator = AnimatorOf(s_Actor);
+    void* s_Animator = NpcAnimatorOf(s_Actor);
+    if (s_Animator != m_RemoteVictimAnimator) {
+        PoseHook::ClearPin(m_RemoteVictimAnimator);
+        PoseHook::ClearPoseFor(m_RemoteVictimAnimator);
+        m_RemoteVictimAnimator = s_Animator;
+        m_RemoteVictimRig = 0;
+    }
+    m_RemoteVictimFrame = p_Xf;
 
     // The pose only goes on a skeleton laid out like the one it came from: the same NPC on both
-    // machines should be, but on another layout it came out upside down. Until the NPC's own pose
-    // has been seen (registering it with an empty pose records it), it is only moved.
+    // machines should be, but on another layout it came out upside down. Registering it with an
+    // empty pose waits for the NPC's animation thread to report the native bone count.
     if (m_RemoteVictimRig == 0) {
         std::vector<PoseHook::Bone> s_Native;
 
@@ -1851,8 +1812,7 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
 
         if (m_RemoteVictimRig < 0 && m_VictimTest) {
             m_RigRejected.insert(s_Actor);
-            PoseHook::ClearPoseFor(s_Animator);
-            m_RemoteVictim = nullptr;
+            ReleaseRemoteVictim();
             return;
         }
     }
@@ -1872,9 +1832,6 @@ void SdkWorld::ReleaseRemoteVictim() {
     if (!s_Actor || !m_InScene)
         return;
 
-    const bool s_Alive = (m_RemoteVictimFlags & coop::NpcFlag_Alive) != 0;
-    const bool s_Down = !s_Alive || (m_RemoteVictimFlags & coop::NpcFlag_Pacified) != 0;
-
     if (m_Trace)
         m_Trace("victim: released " + std::string(s_Actor->m_sActorName.c_str()) + " flags " + std::to_string(m_RemoteVictimFlags));
 
@@ -1882,14 +1839,16 @@ void SdkWorld::ReleaseRemoteVictim() {
         CrashGuards::SetPuppet(s_Actor, false);
 
     m_RemoteVictimStilled = false;
-    PoseHook::ClearPoseFor(AnimatorOf(s_Actor));
-
-    if (s_Down && !m_RemoteVictimDowned)
-        PutDown(s_Actor, m_RemoteVictimId, m_RemoteVictimFlags);
+    PoseHook::ClearPin(m_RemoteVictimAnimator);
+    PoseHook::ClearPoseFor(m_RemoteVictimAnimator);
+    m_RemoteVictimAnimator = nullptr;
 }
 
 void SdkWorld::PutDown(ZActor* p_Actor, uint64_t p_Id, uint8_t p_Flags) {
     const bool s_Alive = (p_Flags & coop::NpcFlag_Alive) != 0;
+    if (p_Actor == m_RemoteVictim)
+        ReleaseRemoteVictim();
+    ClearNpcMotion(p_Id);
     m_DownForPartner.insert(p_Id);
 
     if (!ActorDown(p_Actor)) {
@@ -2028,7 +1987,7 @@ std::string SdkWorld::DescribeVictims() const {
 
     if (m_RemoteVictim) {
         std::vector<PoseHook::Bone> s_Native;
-        const uint32_t s_Count = PoseHook::NativePoseOf(AnimatorOf(m_RemoteVictim), s_Native);
+        const uint32_t s_Count = PoseHook::NativePoseOf(m_RemoteVictimAnimator, s_Native);
         s_Bones("native", s_Native);
         s_Out += " | native count " + std::to_string(s_Count);
 
@@ -2037,32 +1996,11 @@ std::string SdkWorld::DescribeVictims() const {
     return s_Out;
 }
 
-bool SdkWorld::GetLocalPose(coop::Pose& p_Out) {
-    if (!m_InScene)
+bool SdkWorld::GetLocalPose(const coop::Transform& p_Frame, coop::Pose& p_Out) {
+    if (!m_InScene || !PoseHook::SourcePoseInFrame(p_Frame, m_LocalBones))
         return false;
 
-    std::vector<PoseHook::Bone> s_Fresh;
-
-    if (PoseHook::TakeSourcePose(s_Fresh))
-        m_LocalBones = std::move(s_Fresh);
-
-    if (m_LocalBones.size() < 2)
-        return false;
-
-    p_Out.rotations.resize(m_LocalBones.size());
-
-    for (size_t i = 0; i < m_LocalBones.size(); ++i) {
-        const auto& s_R = m_LocalBones[i].rot;
-        p_Out.rotations[i] = { s_R[0], s_R[1], s_R[2], s_R[3] };
-    }
-
-    p_Out.rootPos = { m_LocalBones[0].pos[0], m_LocalBones[0].pos[1], m_LocalBones[0].pos[2] };
-    p_Out.pelvisPos = { m_LocalBones[1].pos[0], m_LocalBones[1].pos[1], m_LocalBones[1].pos[2] };
-    const auto s_Player = SDK()->GetLocalPlayer();
-    coop::Transform s_Frame;
-    if (s_Player && GetLocalAvatar(s_Frame))
-        if (const auto s_Root = PoseHook::RootInFrame(s_Player.m_pInterfaceRef->m_pMorphemeEntity.m_entityRef.QueryInterface<IBoneAnimator>(), s_Frame))
-            p_Out.rotations.front() = *s_Root;
+    BonesToPose(m_LocalBones, p_Out);
     return true;
 }
 
@@ -2924,6 +2862,7 @@ void SdkWorld::HideRemoteAvatar() {
     // Stop posing it first: a restart tears the actor down (m_pAnimatedActor goes null) and the
     // game then crashed reading through it (HITMAN3+0x16acc2 / +0x177ad0, 3.280.0).
     PoseHook::SetTarget(nullptr);
+    PoseHook::SetFinalTarget(nullptr);
     PoseHook::ClearTargetPose();
     m_PartnerHidden = true;
     m_StandInChangedAt = m_Now;
@@ -3186,13 +3125,8 @@ void SdkWorld::ListNpcs(std::vector<coop::NpcState>& p_Out) const {
 
     const bool s_RefreshRoots = m_PresenceSynced && m_Now >= m_NextRootSources;
     std::vector<void*> s_RootSources;
-    if (s_RefreshRoots) {
+    if (s_RefreshRoots)
         m_NextRootSources = m_Now + 0.25;
-        const auto s_Player = SDK()->GetLocalPlayer();
-        if (s_Player)
-            if (void* s_Animator = s_Player.m_pInterfaceRef->m_pMorphemeEntity.m_entityRef.QueryInterface<IBoneAnimator>())
-                s_RootSources.push_back(s_Animator);
-    }
 
     // Entity ids come from the mission's templates, so the same NPC has the same id on both machines.
     // An id shared by two actors (one template instanced twice) can't be matched up reliably
@@ -3250,7 +3184,7 @@ void SdkWorld::ListNpcs(std::vector<coop::NpcState>& p_Out) const {
             s_State.flags |= coop::NpcFlag_StoryScene;
 
         if (m_PresenceSynced && s_State.Alive() && !(s_State.flags & coop::NpcFlag_Pacified)) {
-            if (void* s_Animator = AnimatorOf(s_Actor)) {
+            if (void* s_Animator = NpcAnimatorOf(s_Actor)) {
                 if (s_RefreshRoots)
                     s_RootSources.push_back(s_Animator);
                 if (const auto s_Root = PoseHook::RootInFrame(s_Animator, s_State.xf)) {
@@ -3398,33 +3332,46 @@ ZActor* SdkWorld::FindNpc(uint64_t p_Id) const {
     return s_It == m_NpcsById.end() ? nullptr : s_It->second;
 }
 
+bool SdkWorld::CanDriveNpc(ZActor* p_Actor) const {
+    return p_Actor && p_Actor->m_bEnabled && p_Actor != m_LocalVictim && p_Actor != m_RemoteVictim &&
+        !ActorDown(p_Actor) && !p_Actor->m_bIsBeingDragged && !p_Actor->m_bIsBeingDumped;
+}
+
+void SdkWorld::ClearNpcMotion(uint64_t p_Id) {
+    ClearNpcPose(p_Id);
+    if (const auto s_Pin = m_NpcPins.find(p_Id); s_Pin != m_NpcPins.end()) {
+        PoseHook::ClearPin(s_Pin->second.animator);
+        m_NpcPins.erase(s_Pin);
+    }
+}
+
 void SdkWorld::SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root) {
     ZActor* s_Actor = FindNpc(p_Id);
 
-    // The partner's victim is placed by their stream, not the host's snapshot; ours by our 47.
-    if (!s_Actor || s_Actor == m_RemoteVictim || s_Actor == m_LocalVictim)
+    if (!CanDriveNpc(s_Actor)) {
+        ClearNpcMotion(p_Id);
         return;
+    }
 
     ZEntityRef s_Ref;
     s_Actor->GetID(s_Ref);
 
     // Pinned there too (PoseHook.h): the game's own movement code may turn or shift the body
-    // after this, on the NPC's last orders. Not a body: a ragdoll lies as the physics leaves it.
-    if (!s_Actor->IsDead() && !Pacified(s_Actor) && m_SessionPuppets.contains(p_Id)) {
+    // after this, on the NPC's last orders.
+    if (m_SessionPuppets.contains(p_Id)) {
         NpcPin& s_Pin = m_NpcPins[p_Id];
 
-        if (!s_Pin.animator || m_Now - s_Pin.lookedUpAt > 2.0) {
-            s_Pin.animator = AnimatorOf(s_Actor);
-            s_Pin.lookedUpAt = m_Now;
-        }
+        void* s_Animator = NpcAnimatorOf(s_Actor);
+        if (s_Pin.animator != s_Animator)
+            PoseHook::ClearPin(s_Pin.animator);
+        s_Pin.animator = s_Animator;
 
         s_Pin.xf = p_Xf;
         s_Pin.animatedRoot = p_Root;
         s_Pin.at = m_Now;
     }
-    else {
-        m_NpcPins.erase(p_Id);
-    }
+    else
+        ClearNpcMotion(p_Id);
 
     if (auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>()) {
         // Test (pintest): the body is put down turned, the pin stays true. Drawn right all the same.
@@ -3441,7 +3388,9 @@ void SdkWorld::SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::
             return;
         }
 
-        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Xf));
+        const auto s_Actual = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+        if (coop::Distance(s_Actual.pos, p_Xf.pos) > 0.015f || coop::AngleBetween(s_Actual.rot, p_Xf.rot) > 0.01f)
+            s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Xf));
     }
 }
 
@@ -3449,8 +3398,9 @@ void SdkWorld::FlushNpcPins() {
     m_PinScratch.clear();
 
     for (auto s_It = m_NpcPins.begin(); s_It != m_NpcPins.end();) {
-        // Not placed for half a second: released, dead, or run by its own AI again.
-        if (m_Now - s_It->second.at > 0.5 || !m_InScene) {
+        if (!m_InScene || !CanDriveNpc(FindNpc(s_It->first)) || !m_SessionPuppets.contains(s_It->first) ||
+            m_Now - s_It->second.at > 0.5) {
+            ClearNpcPose(s_It->first);
             s_It = m_NpcPins.erase(s_It);
             continue;
         }
@@ -3464,8 +3414,17 @@ void SdkWorld::FlushNpcPins() {
         ++s_It;
     }
 
+    if (m_RemoteVictimAnimator && m_RemoteVictimRig > 0 && m_VictimTestApply == 0 &&
+        FindNpc(m_RemoteVictimId) == m_RemoteVictim && !ActorDown(m_RemoteVictim)) {
+        const auto& s_Xf = m_RemoteVictimFrame;
+        m_PinScratch.push_back({ m_RemoteVictimAnimator, { s_Xf.rot.x, s_Xf.rot.y, s_Xf.rot.z, s_Xf.rot.w },
+            { s_Xf.pos.x, s_Xf.pos.y, s_Xf.pos.z } });
+    }
+
     if (m_HasPartnerSentXf && !m_PartnerHidden && PartnerPosed()) {
-        if (void* s_Animator = AnimatorOf(m_PartnerActor)) {
+        for (void* s_Animator : { AnimatorOf(m_PartnerActor), PoseHook::BodyAnimator(m_PartnerActor) }) {
+            if (!s_Animator)
+                continue;
             const auto& s_Xf = m_PartnerSentXf;
             m_PinScratch.push_back({ s_Animator, { s_Xf.rot.x, s_Xf.rot.y, s_Xf.rot.z, s_Xf.rot.w }, { s_Xf.pos.x, s_Xf.pos.y, s_Xf.pos.z } });
         }
@@ -3559,11 +3518,11 @@ void SdkWorld::SetNpcPuppet(uint64_t p_Id, bool p_Puppet) {
         m_SessionPuppets.insert(p_Id);
     else {
         m_SessionPuppets.erase(p_Id);
-        m_NpcPins.erase(p_Id);
+        ClearNpcMotion(p_Id);
     }
 
     if (ZActor* s_Actor = FindNpc(p_Id))
-        CrashGuards::SetPuppet(s_Actor, p_Puppet || (s_Actor == m_RemoteVictim && m_RemoteVictimStilled));
+        CrashGuards::SetPuppet(s_Actor, (p_Puppet && CanDriveNpc(s_Actor)) || (s_Actor == m_RemoteVictim && m_RemoteVictimStilled));
 }
 
 void SdkWorld::ApplyPendingPuppets() {
@@ -3573,11 +3532,13 @@ void SdkWorld::ApplyPendingPuppets() {
     for (const auto& [s_Id, s_Puppet] : m_PendingPuppets) {
         if (s_Puppet)
             m_SessionPuppets.insert(s_Id);
-        else
+        else {
             m_SessionPuppets.erase(s_Id);
+            ClearNpcMotion(s_Id);
+        }
 
         if (ZActor* s_Actor = FindNpc(s_Id))
-            CrashGuards::SetPuppet(s_Actor, s_Puppet || (s_Actor == m_RemoteVictim && m_RemoteVictimStilled));
+            CrashGuards::SetPuppet(s_Actor, (s_Puppet && CanDriveNpc(s_Actor)) || (s_Actor == m_RemoteVictim && m_RemoteVictimStilled));
     }
 
     if (m_Trace)
@@ -3589,19 +3550,26 @@ void SdkWorld::ApplyPendingPuppets() {
 void SdkWorld::ShowNpcPose(uint64_t p_Id, const coop::Pose& p_Pose) {
     ZActor* s_Actor = FindNpc(p_Id);
 
-    // Our own takedown victim moves with our 47.
-    if (!s_Actor || s_Actor == m_LocalVictim || s_Actor == m_RemoteVictim)
+    if (!CanDriveNpc(s_Actor) || !m_SessionPuppets.contains(p_Id)) {
+        ClearNpcMotion(p_Id);
         return;
+    }
 
-    if (void* s_Animator = AnimatorOf(s_Actor)) {
+    void* s_Animator = NpcAnimatorOf(s_Actor);
+    if (const auto s_Old = m_NpcPoseAnimators.find(p_Id); s_Old != m_NpcPoseAnimators.end() && s_Old->second != s_Animator)
+        ClearNpcPose(p_Id);
+    if (s_Animator) {
         PoseToBones(p_Pose, m_NpcPoseBones);
-        PoseHook::SetPoseFor(s_Animator, m_NpcPoseBones);
+        if (PoseHook::SetPoseFor(s_Animator, m_NpcPoseBones))
+            m_NpcPoseAnimators.insert_or_assign(p_Id, s_Animator);
     }
 }
 
 void SdkWorld::ClearNpcPose(uint64_t p_Id) {
-    if (ZActor* s_Actor = FindNpc(p_Id); s_Actor && s_Actor != m_RemoteVictim)
-        PoseHook::ClearPoseFor(AnimatorOf(s_Actor));
+    if (const auto s_Pose = m_NpcPoseAnimators.find(p_Id); s_Pose != m_NpcPoseAnimators.end()) {
+        PoseHook::ClearPoseFor(s_Pose->second);
+        m_NpcPoseAnimators.erase(s_Pose);
+    }
 }
 
 void SdkWorld::WatchNpcPoses(const std::vector<uint64_t>& p_Ids) {
@@ -3609,16 +3577,16 @@ void SdkWorld::WatchNpcPoses(const std::vector<uint64_t>& p_Ids) {
 
     for (const uint64_t s_Id : p_Ids)
         if (ZActor* s_Actor = FindNpc(s_Id))
-            if (void* s_Animator = AnimatorOf(s_Actor))
+            if (void* s_Animator = NpcAnimatorOf(s_Actor))
                 s_Animators.push_back(s_Animator);
 
     PoseHook::SetWatched(s_Animators);
 }
 
-bool SdkWorld::GetNpcPose(uint64_t p_Id, coop::Pose& p_Out) {
+bool SdkWorld::GetNpcPose(uint64_t p_Id, const coop::Transform& p_Frame, coop::Pose& p_Out) {
     ZActor* s_Actor = FindNpc(p_Id);
 
-    if (!s_Actor || !PoseHook::WatchedPose(AnimatorOf(s_Actor), m_NpcPoseBones) || m_NpcPoseBones.size() < 2)
+    if (!CanDriveNpc(s_Actor) || !PoseHook::WatchedPose(NpcAnimatorOf(s_Actor), p_Frame, m_NpcPoseBones))
         return false;
 
     BonesToPose(m_NpcPoseBones, p_Out);
@@ -3627,10 +3595,16 @@ bool SdkWorld::GetNpcPose(uint64_t p_Id, coop::Pose& p_Out) {
 
 void SdkWorld::KillNpc(uint64_t p_Id) {
     ZActor* s_Actor = FindNpc(p_Id);
+    if (!s_Actor || (s_Actor == m_LocalVictim && !ActorDown(s_Actor)))
+        return;
+
+    if (s_Actor == m_RemoteVictim)
+        ReleaseRemoteVictim();
+    ClearNpcMotion(p_Id);
 
     // Knocked out here and killed in the partner's game: dead here too, by our word (see
     // g_KilledDown). It stayed knocked out, and could be woken up.
-    if (s_Actor && !s_Actor->IsAlive() && Pacified(s_Actor)) {
+    if (!s_Actor->IsAlive() && Pacified(s_Actor)) {
         g_KilledDown.insert(s_Actor);
         CrashGuards::SetPuppet(s_Actor, true);
         m_DownForPartner.insert(p_Id);
@@ -3641,7 +3615,7 @@ void SdkWorld::KillNpc(uint64_t p_Id) {
         return;
     }
 
-    if (!s_Actor || !s_Actor->IsAlive())
+    if (!s_Actor->IsAlive())
         return;
 
     if (m_Trace) {
@@ -4628,6 +4602,7 @@ void SdkWorld::ForgetItemEntity(const ZEntityRef& p_Entity) {
         return;
 
     m_ItemKeys.erase(p_Entity.m_pObj);
+    std::erase(m_EquipmentFallback, p_Entity);
     if (const auto s_Copy = m_CopyByItem.find(p_Entity.m_pObj); s_Copy != m_CopyByItem.end()) {
         if (const auto s_Model = m_Copies.find(s_Copy->second); s_Model != m_Copies.end()) {
             s_Model->second.item = {};
@@ -4774,7 +4749,7 @@ float SdkWorld::PullBody(MovedBody& p_Body, float p_Dt) {
     return s_Off;
 }
 
-void SdkWorld::HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf) {
+void SdkWorld::HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf, bool p_Dumping) {
     if (!p_Actor || !m_InScene || !CanMoveBodies())
         return;
 
@@ -4810,13 +4785,19 @@ void SdkWorld::HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p
         s_Body.wantVel = {};
     }
 
+    s_Body.dumping = p_Dumping;
+    if (p_Dumping) {
+        s_Body.hopUntil = -1.0;
+        s_Body.path.clear();
+    }
+
     if (!p_Actor->m_bUnk39) {
         p_Actor->m_bUnk39 = true; // drag prompt
         s_Body.blockedDrag = true;
     }
 
     // Keep the partner's route around doorways and corners when the local ragdoll falls behind.
-    if (s_Body.wantAt >= 0.0 && (s_Body.path.empty() || coop::Distance(s_Body.path.back(), s_Body.want.pos) > 0.45f)) {
+    if (!p_Dumping && s_Body.wantAt >= 0.0 && (s_Body.path.empty() || coop::Distance(s_Body.path.back(), s_Body.want.pos) > 0.45f)) {
         constexpr size_t c_MaxWaypoints = 64;
 
         if (s_Body.path.size() >= c_MaxWaypoints)
@@ -4990,6 +4971,11 @@ void SdkWorld::UpdateMovedBodies() {
         if (s_Body.blockedDrag)
             s_Actor->m_bUnk39 = true;
 
+        // The container animation owns the trajectory during a dump. The physics
+        // controller resumes if the partner releases the body without stowing it.
+        if (s_Body.stage == MovedBody::Held && s_Body.dumping)
+            continue;
+
         // A retry's wait over: pulled again.
         if (s_Body.stage == MovedBody::Waiting && m_Now >= s_Body.since) {
             s_Body.stage = MovedBody::Settling;
@@ -5142,21 +5128,19 @@ void SdkWorld::HideBodyForPartner(uint64_t p_Id, ZActor* p_Actor) {
     ZEntityRef s_Ref;
     p_Actor->GetID(s_Ref);
     const WorldScript::ReplayScope s_Replay;
-    p_Actor->m_bBodyHidden = true;
+    m_ApplyingPeerBodyHide = true;
+    BodyStorage::MarkHidden(p_Actor);
     p_Actor->m_bUnk38 = true;
     p_Actor->m_bUnk39 = true;
-    BodyStorage::ClearActorIcon(p_Actor);
     p_Actor->m_bBlockDisguisePickup = true;
     s_Ref.SetProperty("m_bVisible", false);
 
     if (m_Trace)
         m_Trace(std::string("body: ") + p_Actor->m_sActorName.c_str() + " put away by the partner, hidden here");
 
-    if (p_Actor->m_bEnabled) {
-        m_ApplyingPeerBodyHide = true;
+    if (p_Actor->m_bEnabled)
         p_Actor->RequestDisable();
-        m_ApplyingPeerBodyHide = false;
-    }
+    m_ApplyingPeerBodyHide = false;
 }
 
 std::string SdkWorld::DescribeMovedBodies() const {
@@ -5479,7 +5463,9 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
     const bool s_HaveLocal = GetLocalAvatar(s_Local);
     const auto s_Player = SDK()->GetLocalPlayer();
     ZActor* s_PlayerBody = nullptr;
-    const bool s_HaveNativeTarget = BodyStorage::GetPlayerBody(s_Player.m_pInterfaceRef, HeroMovements(s_Player.m_pInterfaceRef), s_PlayerBody);
+    bool s_PlayerDumping = false;
+    const bool s_HaveNativeTarget = BodyStorage::GetPlayerBody(s_Player.m_pInterfaceRef, HeroMovements(s_Player.m_pInterfaceRef),
+        s_PlayerBody, s_PlayerDumping);
 
     for (const auto& [s_Id, s_Actor] : m_NpcsById) {
         if (!s_Id || !s_Actor || !s_Actor->m_bEnabled)
@@ -5508,7 +5494,10 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
         s_Body.actor = s_Actor;
 
         if (s_Body.peerHidden) {
-            s_Actor->m_bBodyHidden = true;
+            if (!s_Actor->m_bBodyHidden) {
+                const WorldScript::ReplayScope s_Replay;
+                BodyStorage::MarkHidden(s_Actor);
+            }
             s_Actor->m_bUnk38 = true;
             s_Actor->m_bUnk39 = true;
             if (s_Actor->m_bHasAIIcon)
@@ -5560,15 +5549,16 @@ void SdkWorld::CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std:
         const bool s_HaveTransform = ActorTransform(s_Actor, s_Xf);
         const bool s_LocalGrip = s_HaveNativeTarget ? s_Actor == s_PlayerBody :
             s_Last.Held() || (s_HaveTransform && s_HaveLocal && coop::Distance(s_Xf.pos, s_Local.pos) < 4.5f);
-        const bool s_InHands = (s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped) && s_LocalGrip;
+        const bool s_Dumping = s_Actor->m_bIsBeingDumped || (s_Actor == s_PlayerBody && s_PlayerDumping);
+        const bool s_InHands = (s_Actor->m_bIsBeingDragged || s_Dumping) && s_LocalGrip;
         const bool s_Hidden = s_Actor->m_bBodyHidden && !s_InHands;
         auto s_Phase = coop::BodyPhase::Released;
 
         if (s_InHands) {
-            s_Phase = s_Actor->m_bIsBeingDumped ? coop::BodyPhase::Dumping : coop::BodyPhase::Dragging;
+            s_Phase = s_Dumping ? coop::BodyPhase::Dumping : coop::BodyPhase::Dragging;
 
             if (!s_Last.Held()) {
-                m_NpcPins.erase(s_Id);
+                ClearNpcMotion(s_Id);
                 ClearBodyUnseen(s_Id);
             }
         }
@@ -5821,7 +5811,7 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change) {
     if (s_Actor == m_RemoteVictim)
         ReleaseRemoteVictim();
 
-    m_NpcPins.erase(p_Change.id);
+    ClearNpcMotion(p_Change.id);
 
     if (s_Hiding) {
         if (s_Store) {
@@ -5864,7 +5854,7 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change) {
     m_WorldBodies.insert_or_assign(p_Change.id, p_Change);
 
     if (p_Change.Held()) {
-        HoldBody(p_Change.id, s_Actor, p_Change.xf);
+        HoldBody(p_Change.id, s_Actor, p_Change.xf, p_Change.phase == coop::BodyPhase::Dumping);
         return true;
     }
 
@@ -6119,6 +6109,40 @@ bool ReadEquipmentAttachments(const ZHitman5* p_Player, std::array<ZEntityRef, c
     }
 }
 
+using GetAttachmentPivot = void (*)(const IItem*, TEntityRef<ZSpatialEntity>*);
+
+ZSpatialEntity* ReadAttachmentPivot(const IItem* p_Item, GetAttachmentPivot p_Get) noexcept {
+    __try {
+        // The attachment handler calls the item's GetSpatial virtual before assigning a bone.
+        constexpr size_t c_PivotSlot = 0x2a0 / sizeof(void*);
+        if (!p_Item || (*reinterpret_cast<GetAttachmentPivot const* const*>(p_Item))[c_PivotSlot] != p_Get)
+            return nullptr;
+        TEntityRef<ZSpatialEntity> s_Pivot;
+        p_Get(p_Item, &s_Pivot);
+        return s_Pivot.m_pInterfaceRef;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+ZSpatialEntity* AttachmentPivot(const ZEntityRef& p_Item) {
+    static const auto s_Get = []() -> GetAttachmentPivot {
+        const auto s_Found = CrashGuards::FindAll(
+            "40 53 48 83 EC 20 48 8B DA 33 D2 48 89 13 48 8B 81 08 03 00 00 48 89 03 "
+            "48 8B 89 08 03 00 00 48 85 C9 75 ?? 48 89 53 08 48 8B C3 48 83 C4 20 5B C3");
+        return s_Found.size() == 1 ? reinterpret_cast<GetAttachmentPivot>(s_Found.front()) : nullptr;
+    }();
+    return s_Get ? ReadAttachmentPivot(p_Item.QueryInterface<IItem>(), s_Get) : nullptr;
+}
+
+bool BelowPivot(const ZSpatialEntity* p_Model, const ZSpatialEntity* p_Pivot) {
+    for (int i = 0; p_Model && i < 16; ++i, p_Model = p_Model->m_pTransformParent)
+        if (p_Model == p_Pivot)
+            return true;
+    return false;
+}
+
 }
 
 std::string SdkWorld::ItemRepository(const ZHM5Item* p_Item) const {
@@ -6136,12 +6160,17 @@ coop::Equipment SdkWorld::GetLocalEquipment(const coop::Transform& p_Avatar) con
     if (!m_InScene || !s_Player)
         return s_Equipment;
 
-    const auto s_Sample = [&](const ZEntityRef& p_Ref, const ZHM5Item& p_Item) -> coop::EquipmentItem {
+    const auto s_Sample = [&](const ZEntityRef& p_Ref, const ZHM5Item& p_Item, bool p_Back) -> coop::EquipmentItem {
         const auto* s_Model = ItemModel(p_Item);
-        if (!ItemModelVisible(s_Model))
+        const auto* s_Pivot = AttachmentPivot(p_Ref);
+        const bool s_HasPivot = s_Pivot && BelowPivot(s_Model, s_Pivot);
+        const auto& s_Visible = p_Item.m_rItemVisible.m_entityRef;
+        const bool s_ShowHolster = p_Back && s_HasPivot && s_Model->m_bVisible && s_Visible &&
+            s_Visible.GetProperty<bool>("m_bValue").Get() && !ItemInPhysicsWorld(p_Item);
+        if (!ItemModelVisible(s_Model) && !s_ShowHolster)
             return {};
 
-        const auto s_World = ToTransform(s_Model->GetObjectToWorldMatrix());
+        const auto s_World = ToTransform((s_HasPivot ? s_Pivot : s_Model)->GetObjectToWorldMatrix());
         const auto s_Relative = Rebase(s_World, p_Avatar, {});
         if (!(coop::Length(s_Relative.pos) < 4.f))
             return {};
@@ -6150,49 +6179,50 @@ coop::Equipment SdkWorld::GetLocalEquipment(const coop::Transform& p_Avatar) con
         if (s_Repo.empty())
             return {};
 
-        return { WorldItemId(p_Ref), std::move(s_Repo), s_Relative };
+        return { WorldItemId(p_Ref), std::move(s_Repo), s_Relative, s_HasPivot };
     };
 
     std::array<ZEntityRef, coop::Equipment_Count> s_Items {};
     if (ReadEquipmentAttachments(s_Player.m_pInterfaceRef, s_Items)) {
-        for (size_t i = 0; i < s_Items.size(); ++i) {
-            if (!s_Items[i] || std::find(s_Items.begin(), s_Items.begin() + i, s_Items[i]) != s_Items.begin() + i)
-                continue;
-
-            if (const auto* s_Item = s_Items[i].QueryInterface<ZHM5Item>())
-                s_Equipment[i] = s_Sample(s_Items[i], *s_Item);
-        }
+        constexpr coop::EquipmentSlot c_Slots[] {
+            coop::Equipment_Back, coop::Equipment_Rifle, coop::Equipment_RightHand, coop::Equipment_LeftHand, coop::Equipment_FreeBone
+        };
+        for (const auto s_Slot : c_Slots)
+            if (const auto* s_Item = s_Items[s_Slot].QueryInterface<ZHM5Item>()) {
+                auto s_SampleItem = s_Sample(s_Items[s_Slot], *s_Item, s_Slot == coop::Equipment_Back || s_Slot == coop::Equipment_Rifle);
+                if (s_SampleItem.id && std::ranges::find(s_Equipment, s_SampleItem.id, &coop::EquipmentItem::id) == s_Equipment.end())
+                    s_Equipment[s_Slot] = std::move(s_SampleItem);
+            }
     }
 
     // Some holsters attach the geometry through the character's inventory. Pick up visible
     // owned models there too, using the model's actual placement.
+    const Owner47 s_Owner;
     if (m_Now >= m_NextEquipmentRead) {
         m_NextEquipmentRead = m_Now + 0.1;
-        m_EquipmentFallback = {};
-        const Owner47 s_Owner;
-        size_t s_Index = 0;
+        m_EquipmentFallback.clear();
         const ItemList s_List = WorldItems();
-        for (auto* s_Entry = s_List.begin; s_Entry != s_List.end && s_Index < m_EquipmentFallback.size(); ++s_Entry) {
+        for (auto* s_Entry = s_List.begin; s_Entry != s_List.end; ++s_Entry) {
             if (m_StandInItemRefs.contains(s_Entry->m_entityRef.m_pObj) || !ItemUsable(*s_Entry))
                 continue;
 
             const auto* s_Item = s_Entry->m_entityRef.QueryInterface<ZHM5Item>();
-            if (!s_Item || !s_Owner.Has(s_Item->m_pOwner) || ItemInPhysicsWorld(*s_Item))
-                continue;
-
-            auto s_Fallback = s_Sample(s_Entry->m_entityRef, *s_Item);
-            if (s_Fallback.id)
-                m_EquipmentFallback[s_Index++] = std::move(s_Fallback);
+            if (s_Item && s_Owner.Has(s_Item->m_pOwner))
+                m_EquipmentFallback.push_back(s_Entry->m_entityRef);
         }
     }
 
-    for (const auto& s_Model : m_EquipmentFallback) {
+    for (const auto& s_Ref : m_EquipmentFallback) {
+        const auto* s_Item = s_Ref.QueryInterface<ZHM5Item>();
+        if (!s_Item || !s_Owner.Has(s_Item->m_pOwner) || ItemInPhysicsWorld(*s_Item))
+            continue;
+        auto s_Model = s_Sample(s_Ref, *s_Item, false);
         if (!s_Model.id || std::ranges::find(s_Equipment, s_Model.id, &coop::EquipmentItem::id) != s_Equipment.end())
             continue;
 
         const auto s_Free = std::ranges::find(s_Equipment, uint64_t { 0 }, &coop::EquipmentItem::id);
         if (s_Free != s_Equipment.end())
-            *s_Free = s_Model;
+            *s_Free = std::move(s_Model);
     }
 
     return s_Equipment;
@@ -6405,7 +6435,8 @@ void SdkWorld::UpdateStandInItems() {
             continue;
 
         const auto s_Pose = Rebase(s_Want.relative, {}, m_EquipmentAvatar);
-        s_Geometry->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Pose));
+        auto* s_Pivot = s_Want.attachmentPivot ? AttachmentPivot(s_Model->entity) : nullptr;
+        (s_Pivot ? s_Pivot : s_Geometry)->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Pose));
         if (!s_Model->shown || !ItemModelVisible(s_Geometry)) {
             SetItemPresentation(*s_Item, s_Model->entity, true);
             SetItemPickup(*s_Item, s_Model->entity, false);
@@ -6617,6 +6648,23 @@ std::optional<bool> ReadScriptBool(const ZEntityRef& p_Ref, const char* p_Name) 
     return std::nullopt;
 }
 
+ZEntityRef ReadScriptEntity(const ZEntityRef& p_Ref, const char* p_Name) {
+    std::string_view s_Type;
+    if (const auto* s_Data = PropertyAddress(p_Ref, p_Name, &s_Type)) {
+        if (s_Type == "ZEntityRef" || s_Type.starts_with("TEntityRef<"))
+            return *reinterpret_cast<const ZEntityRef*>(s_Data);
+        return {};
+    }
+    const auto s_Resolved = p_Ref.GetProperty<ZEntityRef>(WorldScript::PinId(p_Name));
+    const auto* s_Id = s_Resolved.GetTypeID();
+    const auto* s_Info = s_Id ? s_Id->GetTypeInfo() : nullptr;
+    if (!s_Info || !s_Info->pszTypeName || !s_Resolved.GetData())
+        return {};
+    s_Type = s_Info->pszTypeName;
+    return s_Type == "ZEntityRef" || s_Type.starts_with("TEntityRef<") ?
+        *static_cast<const ZEntityRef*>(s_Resolved.GetData()) : ZEntityRef();
+}
+
 using SpeechBinding = TEntityRef<ICharacterSpeakController>;
 
 SpeechBinding* LineBinding(const ZEntityRef& p_Line) {
@@ -6640,8 +6688,7 @@ ZActor* ResolvedSpeaker(const ZEntityRef& p_Line) {
 
     // Screenplay roles forward speech to their current actor. Only the game
     // running the drama is guaranteed to have made that assignment.
-    const auto* s_RoleActor = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_Binding->m_entityRef, "m_rActor"));
-    return s_RoleActor ? s_RoleActor->QueryInterface<ZActor>() : nullptr;
+    return ReadScriptEntity(s_Binding->m_entityRef, "m_rActor").QueryInterface<ZActor>();
 }
 
 // Native Start records the handle returned by the speaking controller and tests it for -1.
@@ -6801,6 +6848,9 @@ void SdkWorld::FindDoors() {
     const STypeID* s_ActionType = s_Type("ZHM5Action");
     const STypeID* s_Condition = s_Type("IBoolCondition");
     const STypeID* s_Volume = s_Type("ZVolumeTriggerListenerEntity");
+    const STypeID* s_DelayedValue = s_Type("ZValueBoolDelayed");
+    const STypeID* s_HeroKeyword = s_Type("ZHeroKeywordCondition");
+    const STypeID* s_StoryGate = s_Type("ZValueBool_Operation_Signal");
     const STypeID* s_Poll = s_Type("ZValueBool_Poll");
     const STypeID* s_Value = s_Type("ZValueBoolBasic");
     const STypeID* s_ValueSet = s_Type("ZValueBool_Set");
@@ -6833,6 +6883,7 @@ void SdkWorld::FindDoors() {
         bool stage;
     };
     std::unordered_map<const void*, NativeValue> s_Values;
+    std::unordered_map<const void*, uint64_t> s_ConditionKeys;
     std::vector<std::pair<ZEntityRef, ZEntityRef>> s_StoryConditions; // consumer, predicate
     std::unordered_map<const void*, std::pair<uint64_t, ZEntityRef>> s_Sequences;
     std::vector<std::pair<uint64_t, ZEntityRef>> s_Directors;
@@ -7038,9 +7089,12 @@ void SdkWorld::FindDoors() {
             }
         }
 
-        if (s_Condition && s_HasType(p_Ref, s_Volume))
-            if (void* s_Test = p_Ref.QueryInterface(s_Condition))
+        if (s_Condition) {
+            if (void* s_Test = p_Ref.QueryInterface(s_Condition); s_Test && s_HasType(p_Ref, s_Volume))
                 s_Volumes.try_emplace(s_Test, p_Key);
+            if (s_HasType(p_Ref, s_HeroKeyword) || s_HasType(p_Ref, s_DelayedValue) || s_HasType(p_Ref, s_StoryGate))
+                s_ConditionKeys.try_emplace(p_Ref.m_pObj, p_Key);
+        }
 
         if (s_Condition && (s_HasType(p_Ref, s_Condition) || s_HasType(p_Ref, s_Poll))) {
             const auto s_UseVolume = [&](const ZEntityRef& p_Source) {
@@ -7114,7 +7168,9 @@ void SdkWorld::FindDoors() {
 
         const uint64_t s_Blueprint = p_Placement.blueprint ? p_Placement.blueprint->m_ridResource.GetID() : 0;
 
-        if (s_Blueprint == MissionGraph::c_OpportunityStep || s_Blueprint == MissionGraph::c_TalkTo || s_Blueprint == MissionGraph::c_TalkToLambic) {
+        const bool s_StoryDrama = s_Blueprint == MissionGraph::c_DramaSituation && ReadScriptEntity(p_Ref, "m_rHeroRole");
+        if (s_Blueprint == MissionGraph::c_OpportunityStep || s_Blueprint == MissionGraph::c_TalkTo ||
+            s_Blueprint == MissionGraph::c_TalkToLambic || s_StoryDrama) {
             const auto s_Dependency = [&](const ZEntityRef& p_Condition) {
                 if (p_Condition)
                     s_StoryConditions.emplace_back(p_Ref, p_Condition);
@@ -7147,10 +7203,8 @@ void SdkWorld::FindDoors() {
         if (s_Blueprint == MissionGraph::c_FocusedInteraction)
             s_WatchSignal(p_Key, p_Ref, WorldScript::Source::LocalPresentation, "local focused interaction");
 
-        const auto* s_HeroRole = s_Blueprint == MissionGraph::c_DramaSituation
-            ? reinterpret_cast<const ZEntityRef*>(PropertyAddress(p_Ref, "m_rHeroRole")) : nullptr;
         if (s_Blueprint == MissionGraph::c_DramaSituation &&
-            ((s_HeroRole && *s_HeroRole) || p_Ref.GetProperty<bool>("m_bTerminateOnDone").Get() ||
+            (s_StoryDrama || p_Ref.GetProperty<bool>("m_bTerminateOnDone").Get() ||
              p_Ref.GetProperty<EExclusionLayer>("m_eExclusionLayer").Get() == EExclusionLayer::EL_STORY)) {
             const auto s_Playing = TemplateMember(p_Ref, p_Placement.blueprint, s_Blueprint, MissionGraph::c_DramaPlaying);
             const auto s_Screenplay = TemplateMember(p_Ref, p_Placement.blueprint, s_Blueprint, MissionGraph::c_DramaScreenplay);
@@ -7158,7 +7212,8 @@ void SdkWorld::FindDoors() {
                 m_StoryScenes.push_back({ s_Playing, s_Screenplay });
         }
 
-        if (MissionGraph::ScenePlayback(s_Blueprint) || s_IsNative(p_Ref, s_Drama) || s_IsNative(p_Ref, s_DramaProxy))
+        if (MissionGraph::ScenePlayback(s_Blueprint) || s_IsNative(p_Ref, s_Drama) || s_IsNative(p_Ref, s_DramaProxy) ||
+            s_IsNative(p_Ref, s_Speaker))
             s_SpeechObjects.insert(p_Ref.m_pObj);
 
         if (s_Blueprint == MissionGraph::c_IntelSpeech) {
@@ -7248,10 +7303,6 @@ void SdkWorld::FindDoors() {
         s_Binding.kind = p_Kind;
         return &s_Binding;
     };
-
-    for (void* s_Test : s_PolledVolumes)
-        if (const auto s_Zone = s_Volumes.find(s_Test); s_Zone != s_Volumes.end())
-            s_BindPresence(s_Test, s_Zone->second, MissionPresence::Kind::Volume);
 
     // Stock interaction templates commonly forward Started/Completed from a nested subaction
     // without exposing that action's interface on the outer entity.
@@ -7502,10 +7553,20 @@ void SdkWorld::FindDoors() {
     auto s_Shared = s_Outcomes.Values();
     const size_t s_OutcomeValues = s_Shared.size();
     std::unordered_set<const void*> s_CheckedConditions;
+    std::unordered_set<void*> s_DelayedInputs;
+    std::unordered_set<void*> s_DirectVolumes;
     std::vector<ZEntityRef> s_PendingConditions;
     for (const auto& [s_Consumer, s_ConditionRef] : s_StoryConditions)
         if (!s_PrivateObjects.contains(s_Consumer.m_pObj))
             s_PendingConditions.push_back(s_ConditionRef);
+    const auto s_VolumeInput = [&](const ZEntityRef& p_Test) -> void* {
+        if (s_HasType(p_Test, s_DelayedValue)) {
+            const auto s_Input = ReadScriptEntity(p_Test, "m_rValueEntity");
+            if (s_HasType(s_Input, s_Volume))
+                return s_Input.QueryInterface(s_Condition);
+        }
+        return s_HasType(p_Test, s_Volume) ? p_Test.QueryInterface(s_Condition) : nullptr;
+    };
     while (!s_PendingConditions.empty()) {
         const auto s_Ref = s_PendingConditions.back();
         s_PendingConditions.pop_back();
@@ -7515,17 +7576,56 @@ void SdkWorld::FindDoors() {
             s_Shared.insert(s_Ref.m_pObj);
             continue;
         }
+        void* s_Test = s_Condition ? s_Ref.QueryInterface(s_Condition) : nullptr;
+        if (const auto s_Key = s_ConditionKeys.find(s_Ref.m_pObj); s_Test && s_Key != s_ConditionKeys.end()) {
+            if (s_HasType(s_Ref, s_StoryGate)) {
+                ZEntityRef s_Input;
+                size_t s_Inputs = 0;
+                ForEachEntityInProperty(s_Ref, "m_aValues", [&](const ZEntityRef& p_Input) {
+                    s_Input = p_Input;
+                    ++s_Inputs;
+                });
+                // A wrapper can cache its child. Share its evaluated result when it
+                // represents one hero condition, preserving any other authored gates.
+                if (s_Inputs == 1) {
+                    void* s_Zone = s_VolumeInput(s_Input);
+                    if ((s_HasType(s_Input, s_HeroKeyword) || (s_Zone && !s_PrivatePredicates.contains(s_Zone))) &&
+                        s_BindPresence(s_Test, s_Key->second, MissionPresence::Kind::StoryGate)) {
+                        if (s_Zone)
+                            s_DelayedInputs.insert(s_Zone);
+                        continue;
+                    }
+                }
+            }
+            else if (s_HasType(s_Ref, s_HeroKeyword))
+                s_BindPresence(s_Test, s_Key->second, MissionPresence::Kind::HeroKeyword);
+            else if (auto* s_Zone = s_VolumeInput(s_Ref); s_Zone && !s_PrivatePredicates.contains(s_Zone)) {
+                if (s_BindPresence(s_Test, s_Key->second, MissionPresence::Kind::DelayedVolume)) {
+                    // This predicate already includes the scene's dwell time. Keep its input
+                    // local so the resulting true value cannot echo back as another arrival.
+                    s_DelayedInputs.insert(s_Zone);
+                    continue;
+                }
+            }
+        }
+        if (s_Volumes.contains(s_Test))
+            s_DirectVolumes.insert(s_Test);
         const auto s_Visit = [&](const ZEntityRef& p_Condition) { s_PendingConditions.push_back(p_Condition); };
         ForEachEntityInProperty(s_Ref, "m_aValues", s_Visit);
-        if (const auto* s_ValueRef = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_Ref, "m_rValueEntity")))
-            s_Visit(*s_ValueRef);
+        if (const auto s_ValueRef = ReadScriptEntity(s_Ref, "m_rValueEntity"))
+            s_Visit(s_ValueRef);
         if (s_HasType(s_Ref, s_StateProxy)) {
-            if (const auto* s_StateRef = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_Ref, "m_rState")); s_StateRef && *s_StateRef) {
-                s_Visit(*s_StateRef);
-                s_Visit(TemplateMember(*s_StateRef, s_StateRef->GetBlueprintFactory(), MissionGraph::c_StateTemplate, MissionGraph::c_StateEntity));
+            if (const auto s_StateRef = ReadScriptEntity(s_Ref, "m_rState")) {
+                s_Visit(s_StateRef);
+                s_Visit(TemplateMember(s_StateRef, s_StateRef.GetBlueprintFactory(), MissionGraph::c_StateTemplate, MissionGraph::c_StateEntity));
             }
         }
     }
+
+    s_PolledVolumes.insert(s_DirectVolumes.begin(), s_DirectVolumes.end());
+    for (void* s_Test : s_PolledVolumes)
+        if (const auto s_Zone = s_Volumes.find(s_Test); s_Zone != s_Volumes.end() && !s_DelayedInputs.contains(s_Test))
+            s_BindPresence(s_Test, s_Zone->second, MissionPresence::Kind::Volume);
 
     size_t s_SharedValues = 0;
     for (const auto* s_Object : s_Shared) {
@@ -8844,7 +8944,6 @@ void SdkWorld::UpdateMissionSync(bool p_Synced) {
     UpdatePeerVoices();
     UpdatePeerMissionActions();
     UpdateStorySelection();
-    UpdateStoryActors();
 
     if (!p_Synced) {
         if (m_Now >= m_NextOfflineNpcScan) {
@@ -8879,11 +8978,13 @@ void SdkWorld::UpdateStoryActors() {
                 s_Role = p_Role;
             if (const auto* s_Active = PropertyAddress(s_Role, "m_bActive"); s_Active && !*s_Active)
                 return;
-            const auto* s_Bound = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_Role, "m_rActor"));
-            const auto* s_Provider = reinterpret_cast<const ZEntityRef*>(PropertyAddress(s_Role, "m_rActorProvider"));
-            auto* s_Actor = s_Bound && *s_Bound ? s_Bound->QueryInterface<ZActor>() : nullptr;
-            if (!s_Actor && s_Provider && *s_Provider)
-                s_Actor = s_Provider->QueryInterface<ZActor>();
+            auto* s_Actor = ReadScriptEntity(s_Role, "m_rActor").QueryInterface<ZActor>();
+            if (!s_Actor) {
+                const auto s_Provider = ReadScriptEntity(s_Role, "m_rActorProvider");
+                s_Actor = s_Provider.QueryInterface<ZActor>();
+                if (!s_Actor && s_Provider)
+                    s_Actor = ReadScriptEntity(s_Provider, "m_rActor").QueryInterface<ZActor>();
+            }
             if (const auto s_Id = NpcIdOf(s_Actor))
                 m_StoryActors.insert(s_Id);
         });
@@ -9128,6 +9229,11 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restor
         return true;
 
     ZEntityRef s_Speaker;
+    if (p_VoiceSpeaker) {
+        const auto& s_Voice = m_VoiceEmitters.at(p_Pin.key);
+        if (!s_Voice.narration && ReadVoiceHandle(s_Voice.entity, m_VoiceHandleOffset) >= 0)
+            return true; // the native scene already started this line and owns its completion
+    }
     if (p_VoiceSpeaker.value_or(0)) {
         auto* s_Actor = FindNpc(*p_VoiceSpeaker);
         if (!s_Actor)

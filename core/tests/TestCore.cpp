@@ -133,8 +133,8 @@ TEST(Protocol_RoundTripAll) {
         CHECK(!Decode(Encode(m), o));
     }
     {
-        MsgNpcDied m { 4, 0x1234 }, o;
-        CHECK(Decode(Encode(m), o) && o.epoch == 4 && o.id == 0x1234);
+        MsgNpcDied m { 4, 0x1234, 1850 }, o;
+        CHECK(Decode(Encode(m), o) && o.epoch == 4 && o.id == 0x1234 && o.timeMs == 1850);
     }
     {
         MsgMissionEvent m { "ContractEnd", "{\"x\":1}" }, o;
@@ -288,6 +288,7 @@ TEST(Protocol_NpcPoseCarriesOnlyChangedBones) {
     m.id = 0xfeedfacecafebeefull;
     m.authority = 9;
     m.baseTimeMs = m.timeMs;
+    m.xf = { { 27.f, 18.f, 12.f }, Normalize(Quat { 0.f, 0.f, 0.6f, 0.8f }) };
     m.full = true;
     m.boneCount = 231;
     m.rootPos = { 0.001f, -0.25f, 0.f };
@@ -300,6 +301,7 @@ TEST(Protocol_NpcPoseCarriesOnlyChangedBones) {
     CHECK_MSG(s_Bytes.size() <= kMaxMessageSize, "%zu bytes", s_Bytes.size());
     REQUIRE(Decode(s_Bytes, o));
     CHECK(o.full && o.boneCount == 231 && o.rotations.size() == 231 && o.id == m.id);
+    CHECK(Distance(o.xf.pos, m.xf.pos) < 0.001f && AngleBetween(o.xf.rot, m.xf.rot) < 0.001f);
     CHECK(std::fabs(o.pelvisPos.z - 1.05f) < 0.001f && std::fabs(o.rootPos.y + 0.25f) < 0.001f);
     Pose s_Have;
     REQUIRE(o.ApplyTo(s_Have));
@@ -324,7 +326,7 @@ TEST(Protocol_NpcPoseCarriesOnlyChangedBones) {
     }
 
     s_Bytes = Encode(c);
-    CHECK_MSG(s_Bytes.size() <= 80, "%zu bytes", s_Bytes.size());
+    CHECK_MSG(s_Bytes.size() <= 100, "%zu bytes", s_Bytes.size());
     REQUIRE(Decode(s_Bytes, o));
     CHECK(!o.full && o.rotations.size() == 3);
     REQUIRE(o.ApplyTo(s_Have));
@@ -495,12 +497,13 @@ TEST(BodyHandling_GameConfirmsAHideAfterTheBodyIsAlreadySettled) {
 
 TEST(Equipment_AvatarPlaybackKeepsTheSameItemThroughAHandToBackMove) {
     MsgAvatarState s_Hand, s_Back, s_RoundTrip;
-    s_Hand.equipment[Equipment_RightHand] = { 7, "weapon", { { 1.f, 0.f, 1.f }, {} } };
+    s_Hand.equipment[Equipment_RightHand] = { 7, "weapon", { { 1.f, 0.f, 1.f }, {} }, true };
     s_Hand.equipment[Equipment_LeftHand] = { 9, "item", { { -1.f, 0.f, 1.f }, {} } };
-    s_Back.equipment[Equipment_Back] = { 7, "weapon", { { 0.f, 1.f, 1.f }, {} } };
+    s_Back.equipment[Equipment_Back] = { 7, "weapon", { { 0.f, 1.f, 1.f }, {} }, true };
 
     REQUIRE(Decode(Encode(s_Back), s_RoundTrip));
     CHECK(s_RoundTrip.equipment[Equipment_Back].id == 7);
+    CHECK(s_RoundTrip.equipment[Equipment_Back].attachmentPivot);
     CHECK(s_RoundTrip.equipment[Equipment_Back].repositoryId == "weapon");
     CHECK(s_RoundTrip.equipment[Equipment_RightHand].id == 0);
 
@@ -510,6 +513,11 @@ TEST(Equipment_AvatarPlaybackKeepsTheSameItemThroughAHandToBackMove) {
     CHECK(s_Between.equipment[Equipment_LeftHand].id == 9);
     CHECK(Lerp(s_Hand, s_Back, 1.f).equipment[Equipment_Back].id == 7);
     CHECK(Lerp(s_Hand, s_Back, 1.f).equipment[Equipment_LeftHand].id == 0);
+
+    s_Hand.equipment[Equipment_RightHand].attachmentPivot = false;
+    const auto s_ChangingFrame = Lerp(s_Hand, s_Back, 0.5f);
+    CHECK(!s_ChangingFrame.equipment[Equipment_RightHand].attachmentPivot);
+    CHECK(Distance(s_ChangingFrame.equipment[Equipment_RightHand].relative.pos, { 1.f, 0.f, 1.f }) < 0.01f);
 
     s_Back.equipment[Equipment_Rifle] = s_Back.equipment[Equipment_Back];
     CHECK(!Decode(Encode(s_Back), s_RoundTrip));

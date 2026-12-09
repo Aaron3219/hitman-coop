@@ -317,6 +317,12 @@ void WorldScript::OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32
 
     const auto& s_Entry = s_It->second;
 
+    if (s_Entry.source == Source::MissionValue && !p_Input && (p_Pin == PinId("OnTrue") || p_Pin == PinId("OnFalse"))) {
+        p_Bits = p_Pin == PinId("OnTrue") ? 1u : 0u;
+        p_Kind = Value_Bool;
+        p_Pin = PinId("OnValue");
+    }
+
     const uint32_t s_ReplayInput = ReplayInput(s_Entry.source);
     const uint32_t s_Capture = p_Input && p_Pin == s_ReplayInput ? CaptureOutput(s_Entry.source) : 0;
 

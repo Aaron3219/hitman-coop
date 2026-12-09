@@ -309,6 +309,7 @@ void MsgAvatarState::Write(ByteWriter& w) const {
             w.U64(s_Item.id);
             w.Str(s_Item.repositoryId);
             WriteTransform(w, s_Item.relative);
+            w.U8(s_Item.attachmentPivot ? 1 : 0);
         }
     }
 }
@@ -324,9 +325,11 @@ bool MsgAvatarState::Read(ByteReader& r) {
             continue;
 
         auto& s_Item = equipment[i];
+        uint8_t s_Pivot = 0;
         if (!r.U64(s_Item.id) || !s_Item.id || !r.Str(s_Item.repositoryId, 64) || s_Item.repositoryId.empty() ||
-            !ReadTransform(r, s_Item.relative) || Length(s_Item.relative.pos) > 5.f)
+            !ReadTransform(r, s_Item.relative) || Length(s_Item.relative.pos) > 5.f || !r.U8(s_Pivot) || s_Pivot > 1)
             return false;
+        s_Item.attachmentPivot = s_Pivot != 0;
 
         for (size_t j = 0; j < i; ++j)
             if (equipment[j].id == s_Item.id)
@@ -347,7 +350,7 @@ MsgAvatarState Lerp(const MsgAvatarState& p_From, const MsgAvatarState& p_To, fl
             continue;
 
         const auto s_Next = std::ranges::find(p_To.equipment, s_Item.id, &EquipmentItem::id);
-        if (s_Next != p_To.equipment.end() && s_Next->repositoryId == s_Item.repositoryId)
+        if (s_Next != p_To.equipment.end() && s_Next->repositoryId == s_Item.repositoryId && s_Next->attachmentPivot == s_Item.attachmentPivot)
             s_Item.relative = Lerp(s_Item.relative, s_Next->relative, p_T);
     }
     return s_Result;
@@ -411,6 +414,7 @@ void MsgNpcPose::Write(ByteWriter& w) const {
     w.U64(id);
     w.U32(authority);
     w.U32(baseTimeMs);
+    WriteTransform(w, xf);
 
     for (const Vec3* s_Pos : { &rootPos, &pelvisPos }) {
         w.U16(static_cast<uint16_t>(Millimetres(s_Pos->x)));
@@ -446,7 +450,7 @@ void MsgNpcPose::Write(ByteWriter& w) const {
 }
 
 bool MsgNpcPose::Read(ByteReader& r) {
-    if (!r.U32(epoch) || !r.U32(timeMs) || !r.U64(id) || !r.U32(authority) || !r.U32(baseTimeMs))
+    if (!r.U32(epoch) || !r.U32(timeMs) || !r.U64(id) || !id || !r.U32(authority) || !r.U32(baseTimeMs) || !ReadTransform(r, xf))
         return false;
 
     for (Vec3* s_Pos : { &rootPos, &pelvisPos }) {
@@ -695,10 +699,11 @@ bool MsgPlayerState::Read(ByteReader& r) {
 void MsgNpcDied::Write(ByteWriter& w) const {
     w.U32(epoch);
     w.U64(id);
+    w.U32(timeMs);
 }
 
 bool MsgNpcDied::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U64(id);
+    return r.U32(epoch) && r.U64(id) && id != 0 && r.U32(timeMs);
 }
 
 void MsgItem::Write(ByteWriter& w) const {

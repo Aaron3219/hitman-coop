@@ -1059,6 +1059,35 @@ TEST(Session_KnockOutsReachThePartnerOnce) {
     CHECK(d.clientWorld.knockOuts[0x1001] == 1 && d.hostWorld.knockOuts[0x1002] == 1);
 }
 
+TEST(Session_KnockoutCommitsOnTheVictimsPlaybackTimeline) {
+    SessionConfig s_Config;
+    s_Config.adaptiveDelay = false;
+    s_Config.interpolationDelay = 0.22;
+    Duo d(43, s_Config, s_Config);
+    d.net->config.minLatency = d.net->config.maxLatency = 0.025;
+    d.HostLoads(c_Miami, 4);
+    d.ClientLoads(c_Miami, 4, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Victim = 0x1001;
+    d.hostWorld.victim = { c_Victim, d.hostWorld.npcs[c_Victim].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+    d.Step(0.7, false);
+    REQUIRE(d.clientWorld.remoteVictim.id == c_Victim);
+
+    d.hostWorld.victim.flags |= NpcFlag_Pacified;
+    d.hostWorld.npcs[c_Victim].flags |= NpcFlag_Pacified;
+    d.Step(0.12, false);
+    CHECK(d.clientWorld.remoteVictim.flags == NpcFlag_Alive);
+    CHECK(!d.clientWorld.knockOuts.count(c_Victim));
+
+    d.hostWorld.victim = {};
+    d.Step(0.36, false);
+    CHECK(d.clientWorld.knockOuts[c_Victim] == 1);
+    CHECK(!d.clientWorld.remoteVictim.id && !d.clientWorld.puppets.count(c_Victim));
+    CHECK(!d.clientWorld.shownNpcPoses.count(c_Victim));
+}
+
 TEST(Session_ChatAndMarksReachThePartner) {
     Duo d(44);
     d.HostLoads(c_Miami, 3);

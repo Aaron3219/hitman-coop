@@ -29,12 +29,16 @@ void Uninstall();
 bool Installed();
 
 // Which animators to read from and write to (IBoneAnimator interface pointers), or nullptr.
+// When the final animator has the same rig, it applies the stand-in's mapped pose.
 // Source channel 0 is the local 47, channel 1 the NPC he is taking down.
 void SetSource(void* p_Animator, size_t p_Channel = 0);
 void SetTarget(void* p_Animator);
+void SetFinalTarget(void* p_Animator);
 
 // The source's latest pose. False if none has been captured since the last call.
 bool TakeSourcePose(std::vector<Bone>& p_Out, size_t p_Channel = 0);
+// Samples the pose and its animation transform together, then converts the root to p_Frame.
+bool SourcePoseInFrame(const coop::Transform& p_Frame, std::vector<Bone>& p_Out, size_t p_Channel = 0);
 // The pose the target is given every frame until cleared. Bones beyond the target's count are
 // ignored; translations are only applied to bone 0 and 1 (root and pelvis) unless p_AllPositions,
 // so the stand-in keeps its own limb lengths.
@@ -53,10 +57,11 @@ bool SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose);
 void ClearPoseFor(void* p_Animator);
 // Animators whose own pose is recorded (our NPCs near the partner, sent to them), and the latest.
 void SetWatched(const std::vector<void*>& p_Animators);
-bool WatchedPose(void* p_Animator, std::vector<Bone>& p_Out);
+bool WatchedPose(void* p_Animator, const coop::Transform& p_Frame, std::vector<Bone>& p_Out);
 // The outer animator publishes the blended result, including ragdoll and paired animation.
 // The Morpheme hook alone sees the pose before those systems have run.
 void* BodyAnimator(const void* p_Character);
+void WatchAvatar(void* p_Animator);
 void WatchBody(void* p_Animator);
 bool BodyPose(void* p_Animator, coop::Transform& p_Frame, std::vector<Bone>& p_Out);
 void SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose);
@@ -84,6 +89,7 @@ struct Pin {
 };
 // All pins at once, every frame (sorted in place; the vector is left holding the old pins).
 void SetPins(std::vector<Pin>& p_Pins);
+void ClearPin(void* p_Animator);
 void SetPinsOn(bool p_On);
 bool PinsOn();
 struct PinStats {

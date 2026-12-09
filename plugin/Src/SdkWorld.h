@@ -45,7 +45,7 @@ public:
     void ShowRemoteAvatar(const coop::Transform& p_Xf) override;
     void HideRemoteAvatar() override;
     void SetRemoteOutfit(const coop::OutfitDesc& p_Outfit) override;
-    bool GetLocalPose(coop::Pose& p_Out) override;
+    bool GetLocalPose(const coop::Transform& p_Frame, coop::Pose& p_Out) override;
     void ShowRemotePose(const coop::Pose& p_Pose) override;
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override;
     void SetRemoteSkeleton(const std::vector<int16_t>& p_Parents) override;
@@ -72,7 +72,7 @@ public:
     void ShowNpcPose(uint64_t p_Id, const coop::Pose& p_Pose) override;
     void ClearNpcPose(uint64_t p_Id) override;
     void WatchNpcPoses(const std::vector<uint64_t>& p_Ids) override;
-    bool GetNpcPose(uint64_t p_Id, coop::Pose& p_Out) override;
+    bool GetNpcPose(uint64_t p_Id, const coop::Transform& p_Frame, coop::Pose& p_Out) override;
     // Puppets asked for before the mission has run a few seconds (their AI must have set itself
     // up first, like the stand-in's), applied once it has.
     std::unordered_map<uint64_t, bool> m_PendingPuppets;
@@ -394,6 +394,7 @@ public:
         bool hiddenMove = false;   // moved out of sight (no one near): shown once it lies there
         bool blockedDrag = false;  // our drag prompt was blocked for the partner's grip
         bool drag = false;
+        bool dumping = false;
         std::deque<coop::Vec3> path;
         coop::Vec3 prev {}, vel {};
         bool hasPrev = false;
@@ -420,7 +421,7 @@ public:
     uint32_t m_PullBoneCount = 12;
     bool CanMoveBodies() const;
     float PullBody(MovedBody& p_Body, float p_Dt);
-    void HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf);
+    void HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf, bool p_Dumping = false);
     void LetGoBody(uint64_t p_Id);
     // Unseen to our AI (the switch the stand-in has): a body that lies elsewhere in the partner's
     // game, or is put away there, raises no alarm here.
@@ -488,9 +489,9 @@ public:
         coop::Transform xf;
         std::optional<coop::Quat> animatedRoot;
         double at = -100.0;
-        double lookedUpAt = -100.0;
     };
     std::unordered_map<uint64_t, NpcPin> m_NpcPins;
+    std::unordered_map<uint64_t, void*> m_NpcPoseAnimators;
     std::vector<PoseHook::Pin> m_PinScratch;
     mutable double m_NextRootSources = 0.0;
     float m_PinTestYaw = 0.f; // test: puppets are put down turned by this many degrees
@@ -599,6 +600,8 @@ public:
     double m_NextNpcTable = 0.0;
     void NoteNpcTable();
     void FlushNpcPins();
+    void ClearNpcMotion(uint64_t p_Id);
+    bool CanDriveNpc(ZActor* p_Actor) const;
     struct StandInItem {
         uint64_t id = 0;
         std::string repositoryId;
@@ -618,7 +621,7 @@ public:
     std::vector<std::pair<uint32_t, ZEntityRef>> m_ReadyStandInItems;
     std::unordered_set<const void*> m_StandInItemRefs;
     mutable double m_NextEquipmentRead = 0.0;
-    mutable coop::Equipment m_EquipmentFallback;
+    mutable std::vector<ZEntityRef> m_EquipmentFallback;
     uint64_t m_ItemTestId = 0;
     coop::Transform m_ItemTestXf;
     // True for an event about an NPC we killed only to mirror the partner's game.
@@ -654,6 +657,7 @@ public:
     void SetPoseIdentity(bool p_On) { m_PoseIdentity = p_On; m_Mirror = p_On; }
     // Once a frame on the game thread: points the pose hook at the local 47 and the stand-in.
     void UpdatePoses();
+    void RefreshNpcControl();
     std::string BodyMoveTest(const std::string& p_Arg);
     std::string BodyProbeStart(const std::string& p_Arg);
     void SetBodyMoveMode(int p_Mode) { m_BodyMoveMode = p_Mode; }
@@ -746,6 +750,8 @@ private:
     ZActor* m_RemoteVictim = nullptr;
     uint64_t m_RemoteVictimId = 0;
     uint8_t m_RemoteVictimFlags = 0;
+    coop::Transform m_RemoteVictimFrame;
+    void* m_RemoteVictimAnimator = nullptr;
     std::vector<PoseHook::Bone> m_RemoteVictimBones;
     uint64_t m_VictimPosesShown = 0;
     int m_RemoteVictimRig = 0; // 0: not checked yet, 1: its skeleton fits the pose, -1: it doesn't
@@ -885,7 +891,6 @@ private:
     bool PacifyForPartner(ZActor* p_Actor);
     // Knocks out (alive) or kills the partner's victim here, as it is on their screen.
     void PutDown(ZActor* p_Actor, uint64_t p_Id, uint8_t p_Flags);
-    bool m_RemoteVictimDowned = false; // put down here already
     // Its AI held still while the partner has it: standing beside our 47's takedown, it saw that
     // and raised the alarm, though the partner was taking it down at the same moment.
     bool m_RemoteVictimStilled = false;

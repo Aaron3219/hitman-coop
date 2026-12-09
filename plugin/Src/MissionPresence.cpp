@@ -1,6 +1,7 @@
 #include "MissionPresence.h"
 
 #include <Windows.h>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -17,8 +18,8 @@ struct Binding {
     Getter original = nullptr;
 };
 
-Binding g_Volume;
-Binding g_Value;
+using Kind = MissionPresence::Kind;
+std::array<Binding, static_cast<size_t>(Kind::Count)> g_Bindings;
 std::shared_mutex g_Mutex;
 std::unordered_set<const void*> g_PeerTrue;
 std::unordered_map<const void*, const void*> g_Outputs;
@@ -31,8 +32,14 @@ bool PeerTrue(const void* p_Condition) {
     return g_PeerTrue.contains(p_Condition);
 }
 
-bool Volume(const void* p_Condition) { return PeerTrue(p_Condition) || g_Volume.original(p_Condition); }
-bool Value(const void* p_Condition) { return PeerTrue(p_Condition) || g_Value.original(p_Condition); }
+template<Kind K>
+bool Observe(const void* p_Condition) {
+    return PeerTrue(p_Condition) || g_Bindings[static_cast<size_t>(K)].original(p_Condition);
+}
+
+constexpr std::array<Getter, g_Bindings.size()> c_Hooks {
+    &Observe<Kind::Volume>, &Observe<Kind::Value>, &Observe<Kind::HeroKeyword>, &Observe<Kind::DelayedVolume>, &Observe<Kind::StoryGate>
+};
 
 bool Exchange(void** p_Slot, void* p_Expected, void* p_Replacement) {
     DWORD s_Old = 0;
@@ -72,8 +79,8 @@ bool MissionPresence::Register(void* p_Condition, Kind p_Kind) {
 
     // IBoolCondition's first method follows the five IComponentInterface methods.
     auto** s_Slot = *static_cast<void***>(p_Condition) + 5;
-    auto& s_Binding = p_Kind == Kind::Volume ? g_Volume : g_Value;
-    const auto s_Hook = p_Kind == Kind::Volume ? &Volume : &Value;
+    auto& s_Binding = g_Bindings[static_cast<size_t>(p_Kind)];
+    const auto s_Hook = c_Hooks[static_cast<size_t>(p_Kind)];
 
     if (s_Binding.slot)
         return s_Binding.slot == s_Slot && *s_Slot == reinterpret_cast<void*>(s_Hook);
@@ -90,7 +97,7 @@ bool MissionPresence::Register(void* p_Condition, Kind p_Kind) {
 }
 
 bool MissionPresence::ReadLocal(const void* p_Condition, Kind p_Kind) {
-    const auto& s_Binding = p_Kind == Kind::Volume ? g_Volume : g_Value;
+    const auto& s_Binding = g_Bindings[static_cast<size_t>(p_Kind)];
     return s_Binding.original && s_Binding.original(p_Condition);
 }
 
@@ -131,8 +138,7 @@ void MissionPresence::ClearScene() {
 
 void MissionPresence::Uninstall() {
     ClearScene();
-    if (g_Volume.slot)
-        Exchange(g_Volume.slot, reinterpret_cast<void*>(&Volume), reinterpret_cast<void*>(g_Volume.original));
-    if (g_Value.slot)
-        Exchange(g_Value.slot, reinterpret_cast<void*>(&Value), reinterpret_cast<void*>(g_Value.original));
+    for (size_t i = 0; i < g_Bindings.size(); ++i)
+        if (const auto& s_Binding = g_Bindings[i]; s_Binding.slot)
+            Exchange(s_Binding.slot, reinterpret_cast<void*>(c_Hooks[i]), reinterpret_cast<void*>(s_Binding.original));
 }

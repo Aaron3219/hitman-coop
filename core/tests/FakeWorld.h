@@ -58,7 +58,7 @@ public:
     coop::Equipment GetLocalEquipment(const coop::Transform&) const override { return localEquipment; }
     void ShowRemoteEquipment(const coop::Transform&, const coop::Equipment& p_Equipment) override { remoteEquipment = p_Equipment; }
 
-    bool GetLocalPose(coop::Pose& p_Out) override {
+    bool GetLocalPose(const coop::Transform&, coop::Pose& p_Out) override {
         if (!inScene || pose.rotations.empty())
             return false;
 
@@ -132,7 +132,7 @@ public:
     void ClearNpcPose(uint64_t p_Id) override { shownNpcPoses.erase(p_Id); }
     void WatchNpcPoses(const std::vector<uint64_t>& p_Ids) override { watchedNpcs = p_Ids; }
 
-    bool GetNpcPose(uint64_t p_Id, coop::Pose& p_Out) override {
+    bool GetNpcPose(uint64_t p_Id, const coop::Transform&, coop::Pose& p_Out) override {
         const auto s_It = npcPoses.find(p_Id);
 
         if (s_It == npcPoses.end())

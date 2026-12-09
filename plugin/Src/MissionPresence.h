@@ -28,7 +28,7 @@ struct State {
     }
 };
 
-enum class Kind { Volume, Value };
+enum class Kind { Volume, Value, HeroKeyword, DelayedVolume, StoryGate, Count };
 
 bool Register(void* p_Condition, Kind p_Kind);
 bool ReadLocal(const void* p_Condition, Kind p_Kind);

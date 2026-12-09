@@ -219,13 +219,14 @@ TEST(Script_DialogueEffectsAndStoryRevealRestoreNativeState) {
         { .object = &s_Reveal, .key = 3, .shared = true, .source = Source::StoryReveal }
     };
     SetWatched(s_Watched);
-    OnPin(&s_Value, PinId("OnValue"), Value_Bool, 1, "bool", false);
-    OnPin(&s_Value, PinId("OnValue"), Value_Bool, 0, "bool", false);
+    OnPin(&s_Value, PinId("OnTrue"), Value_None, 0, nullptr, false);
+    OnPin(&s_Value, PinId("OnFalse"), Value_None, 0, nullptr, false);
     OnPin(&s_Stage, PinId("OnCurrent"), Value_None, 0, nullptr, false);
     OnPin(&s_Reveal, PinId("OnTrue"), Value_None, 0, nullptr, false);
     std::vector<Fired> s_Sent;
     REQUIRE(Take(s_Sent) && s_Sent.size() == 4);
-    CHECK(s_Sent[0].bits == 1 && s_Sent[1].bits == 0);
+    CHECK(s_Sent[0].pin == PinId("OnValue") && s_Sent[0].kind == Value_Bool && s_Sent[0].bits == 1);
+    CHECK(s_Sent[1].pin == PinId("OnValue") && s_Sent[1].kind == Value_Bool && s_Sent[1].bits == 0);
 
     SetWatched(s_Watched);
     std::string s_Name;

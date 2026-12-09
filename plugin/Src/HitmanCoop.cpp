@@ -1799,6 +1799,7 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
         // Whatever goes wrong in the session (out of memory, a bug), the game goes on without it.
         try {
             const BlackBox::Scope s_Section("the session's tick");
+            m_World.RefreshNpcControl();
             m_Session->Tick(s_Now, s_Dt);
         }
         catch (const std::exception& s_Error) {
