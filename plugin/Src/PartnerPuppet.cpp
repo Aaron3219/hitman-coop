@@ -1,4 +1,5 @@
 #include "PartnerPuppet.h"
+#include "FactoryLifetime.h"
 
 #include <algorithm>
 #include <cmath>
@@ -72,7 +73,9 @@ ZEntityRef PartnerPuppet::Spawn(TResourcePtr<ZTemplateEntityFactory>& p_Factory,
         Globals::EntityManager, s_Entity, ZString(std::string_view(p_Name)), p_Factory, s_Scene.m_entityRef, s_ExternalRefs, -1
     );
 
-    if (!s_Entity && m_Trace)
+    if (s_Entity)
+        m_Built.Built();
+    else if (m_Trace)
         m_Trace(std::string("puppet: could not create ") + p_Name);
 
     return s_Entity;
@@ -81,12 +84,15 @@ ZEntityRef PartnerPuppet::Spawn(TResourcePtr<ZTemplateEntityFactory>& p_Factory,
 PartnerPuppet::Load PartnerPuppet::Request(const TraceFn& p_Trace) {
     m_Trace = p_Trace;
 
+    if (!m_Factories)
+        m_Factories.emplace();
+
     struct Item { TResourcePtr<ZTemplateEntityFactory>* factory; ZRuntimeResourceID id; const char* name; };
     const Item s_Items[] = {
-        { &m_SpatialFactory, ResId<"[modules:/zspatialentity.class].pc_entitytype">, "spatial" },
-        { &m_PatrolFactory, ResId<"[modules:/zpatrolbehaviorentity.class].pc_entitytype">, "patrol behaviour" },
-        { &m_PromoterFactory, ResId<"[modules:/zbehaviorpromoterentity.class].pc_entitytype">, "behaviour promoter" },
-        { &m_LookAtFactory, ResId<"[modules:/zactorlookatentity.class].pc_entitytype">, "actor look-at" },
+        { &m_Factories->spatial, ResId<"[modules:/zspatialentity.class].pc_entitytype">, "spatial" },
+        { &m_Factories->patrol, ResId<"[modules:/zpatrolbehaviorentity.class].pc_entitytype">, "patrol behaviour" },
+        { &m_Factories->promoter, ResId<"[modules:/zbehaviorpromoterentity.class].pc_entitytype">, "behaviour promoter" },
+        { &m_Factories->lookAt, ResId<"[modules:/zactorlookatentity.class].pc_entitytype">, "actor look-at" },
     };
 
     Load s_Result = Load::Ready;
@@ -114,9 +120,9 @@ PartnerPuppet::Load PartnerPuppet::Request(const TraceFn& p_Trace) {
 }
 
 bool PartnerPuppet::BuildSlot(Slot& p_Slot) {
-    p_Slot.target = Spawn(m_SpatialFactory, "HitmanCoopPartnerTarget");
-    p_Slot.patrol = Spawn(m_PatrolFactory, "HitmanCoopPartnerPatrol");
-    p_Slot.promoter = Spawn(m_PromoterFactory, "HitmanCoopPartnerPromoter");
+    p_Slot.target = Spawn(m_Factories->spatial, "HitmanCoopPartnerTarget");
+    p_Slot.patrol = Spawn(m_Factories->patrol, "HitmanCoopPartnerPatrol");
+    p_Slot.promoter = Spawn(m_Factories->promoter, "HitmanCoopPartnerPromoter");
 
     if (!p_Slot.target || !p_Slot.patrol || !p_Slot.promoter)
         return false;
@@ -140,6 +146,9 @@ bool PartnerPuppet::BuildSlot(Slot& p_Slot) {
 }
 
 bool PartnerPuppet::Attach(ZEntityRef p_Actor, const coop::Transform& p_At, const TraceFn& p_Trace) {
+    if (!m_Factories)
+        return false;
+
     m_Trace = p_Trace;
     m_Actor = p_Actor;
 
@@ -150,8 +159,8 @@ bool PartnerPuppet::Attach(ZEntityRef p_Actor, const coop::Transform& p_At, cons
         }
     }
 
-    m_LookTarget = Spawn(m_SpatialFactory, "HitmanCoopPartnerLook");
-    m_LookAt = Spawn(m_LookAtFactory, "HitmanCoopPartnerLookAt");
+    m_LookTarget = Spawn(m_Factories->spatial, "HitmanCoopPartnerLook");
+    m_LookAt = Spawn(m_Factories->lookAt, "HitmanCoopPartnerLookAt");
 
     if (m_LookAt && m_LookTarget) {
         TArray<TEntityRef<ZActor>> s_Actors;
@@ -195,10 +204,14 @@ void PartnerPuppet::SendTo(const coop::Transform& p_Goal, bool p_Final, double p
     m_LastSend = p_Now;
 }
 
-void PartnerPuppet::Detach() {
-    const auto Delete = [](ZEntityRef& p_Entity) {
-        if (p_Entity)
+int PartnerPuppet::Detach() {
+    int s_Deleted = 0;
+    const auto Delete = [&](ZEntityRef& p_Entity) {
+        if (p_Entity) {
             Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, p_Entity, {});
+            m_Built.Deleted();
+            ++s_Deleted;
+        }
 
         p_Entity = {};
     };
@@ -214,6 +227,42 @@ void PartnerPuppet::Detach() {
 
     m_Actor = {};
     m_Attached = false;
+    return s_Deleted;
+}
+
+FactoryLifetime::Teardown PartnerPuppet::Retire() {
+    return FactoryLifetime::DeleteThenRelease(
+        m_Built,
+        [this] {
+            // As a level script would let go of an actor: the promoters and the look-at stop naming it.
+            for (auto& s_Slot : m_Slots)
+                if (s_Slot.promoter)
+                    SetTyped(s_Slot.promoter, "m_pActor", "TEntityRef<IActor>", TEntityRef<IActor>());
+
+            if (m_LookAt)
+                SetTyped(m_LookAt, "m_aActors", "TArray<TEntityRef<ZActor>>", TArray<TEntityRef<ZActor>>());
+
+            const auto Deactivate = [](ZEntityRef& p_Entity) {
+                if (auto* s_Entity = p_Entity ? p_Entity.GetEntity() : nullptr)
+                    s_Entity->Deactivate(0);
+            };
+
+            Deactivate(m_LookAt);
+            Deactivate(m_LookTarget);
+
+            for (auto& s_Slot : m_Slots) {
+                Deactivate(s_Slot.promoter);
+                Deactivate(s_Slot.patrol);
+                Deactivate(s_Slot.target);
+            }
+
+            m_Paused = false;
+            return Detach();
+        },
+        [this] {
+            m_Factories.reset();
+            m_LastReport.clear();
+        });
 }
 
 void PartnerPuppet::Pause() {
@@ -227,16 +276,16 @@ void PartnerPuppet::Pause() {
     m_Paused = true;
 }
 
-void PartnerPuppet::Forget() {
-    m_Actor = {};
-    m_LookTarget = {};
-    m_LookAt = {};
+std::vector<std::pair<const char*, int>> PartnerPuppet::FactoryIndices() const {
+    if (!m_Factories)
+        return {};
 
-    for (auto& s_Slot : m_Slots)
-        s_Slot = {};
-
-    m_Attached = false;
-    m_Paused = false;
+    return {
+        { "steering spatial factory", m_Factories->spatial.m_nResourceIndex.val },
+        { "steering patrol factory", m_Factories->patrol.m_nResourceIndex.val },
+        { "steering promoter factory", m_Factories->promoter.m_nResourceIndex.val },
+        { "steering look-at factory", m_Factories->lookAt.m_nResourceIndex.val },
+    };
 }
 
 bool PartnerPuppet::Steer(

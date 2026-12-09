@@ -62,9 +62,16 @@ private:
         double frameSum = 0.0, frameMax = 0.0;
         double modSum = 0.0, modMax = 0.0;
         uint32_t skippedThinks = 0;
-        uint32_t emptySlots = 0;
-        uint32_t emptyNpcCandidates = 0;
     } m_Perf;
+    // Each frame: a restart guard's first hit is logged at once, later ones at most every 10 s with
+    // their count. In the restart crashes the dump came before the next 10-second performance line,
+    // so the hit went unrecorded.
+    void LogGuardHits(double p_Now);
+    struct GuardHit {
+        uint32_t logged = 0;
+        double loggedAt = -1.0;
+    };
+    GuardHit m_EmptySlotHits, m_EmptyCandidateHits, m_BlockedActivateHits;
     // The bug report (CO-OP > About): logs, crash reports, settings and diagnostics in one zip.
     void SaveBugReport(const std::string& p_Diagnostics);
     std::string BugReportResult() const;

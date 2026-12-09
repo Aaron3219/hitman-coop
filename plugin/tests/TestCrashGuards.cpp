@@ -75,6 +75,115 @@ TEST(CrashGuards_NpcCandidateSkipsAnEmptySlotAndKeepsTheNativeFlagCheck) {
     CHECK(s_Skipped.load() == 1);
 }
 
+namespace {
+    constexpr uint32_t c_RuntimeIdOffset = 0x119C; // ZActor's runtime id in 3.300.0
+
+    using ActorArray = std::array<uint8_t, c_RuntimeIdOffset + 4>;
+
+    void SetRuntimeId(ActorArray& p_Actor, int32_t p_Id) { std::memcpy(p_Actor.data() + c_RuntimeIdOffset, &p_Id, sizeof(p_Id)); }
+}
+
+TEST(CrashGuards_RetiredStandInIsNotActivatedAgain) {
+    // Deactivate releases a stand-in's runtime id but leaves it stored on the actor, and Activate
+    // reuses a stored id without allocating it. A retired stand-in activated again published an id
+    // whose manager slot was empty (+0x43d823, +0x306e4e on 3.300.0). The check runs at Activate's
+    // entry with the actor in rcx, ahead of the game's own code (here: mov rax,rcx; ret, so a
+    // clobbered rcx would show), and is reached through a call so its caller can be recorded.
+    CrashGuards::RetiredActor s_Retired[4] {};
+    size_t s_Next = 0;
+    std::atomic<uint32_t> s_Blocked { 0 };
+    std::atomic<uint64_t> s_Callers[CrashGuards::c_BlockedCallers] {};
+    const auto s_Code = CrashGuards::BuildRetiredActivateCheck(s_Retired, s_Blocked, s_Callers, c_RuntimeIdOffset);
+    REQUIRE(!s_Code.empty());
+
+    const auto s_Free = [](uint8_t* p_Code) { VirtualFree(p_Code, 0, MEM_RELEASE); };
+    const std::unique_ptr<uint8_t, decltype(s_Free)> s_Buffer(
+        static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)), s_Free);
+    REQUIRE(s_Buffer);
+    REQUIRE(s_Code.size() + 4 <= 0x800);
+    std::ranges::copy(s_Code, s_Buffer.get());
+    constexpr uint8_t c_GameCode[] = { 0x48, 0x89, 0xC8, 0xC3 };
+    std::ranges::copy(c_GameCode, s_Buffer.get() + s_Code.size());
+    // The caller: call <check>; ret
+    uint8_t* s_Caller = s_Buffer.get() + 0x800;
+    const int32_t s_Rel = static_cast<int32_t>(s_Buffer.get() - (s_Caller + 5));
+    s_Caller[0] = 0xE8;
+    std::memcpy(s_Caller + 1, &s_Rel, sizeof(s_Rel));
+    s_Caller[5] = 0xC3;
+
+    DWORD s_Previous = 0;
+    REQUIRE(VirtualProtect(s_Buffer.get(), 4096, PAGE_EXECUTE_READ, &s_Previous));
+    REQUIRE(FlushInstructionCache(GetCurrentProcess(), s_Buffer.get(), 4096));
+    const auto s_Activate = reinterpret_cast<void* (*)(void*)>(s_Caller);
+
+    ActorArray s_Other {}, s_Old {}, s_Live {};
+    SetRuntimeId(s_Other, 40);
+    SetRuntimeId(s_Old, 113);
+    SetRuntimeId(s_Live, 114);
+
+    // Nothing retired yet: every actor runs the game's code.
+    CHECK(s_Activate(s_Old.data()) == s_Old.data());
+    CHECK(s_Activate(s_Live.data()) == s_Live.data());
+
+    // Listed second, behind another retired actor.
+    CrashGuards::AddRetired(s_Retired, 3, s_Next, s_Other.data(), 40);
+    CrashGuards::AddRetired(s_Retired, 3, s_Next, s_Old.data(), 113);
+    CHECK(s_Activate(s_Old.data()) == nullptr);
+    CHECK(s_Blocked.load() == 1);
+    CHECK(s_Callers[0].load() == reinterpret_cast<uint64_t>(s_Caller + 5));
+    CHECK(s_Activate(s_Live.data()) == s_Live.data());
+
+    // Another actor at a retired one's address: it starts with no id, or is handed another one.
+    SetRuntimeId(s_Old, -1);
+    CHECK(s_Activate(s_Old.data()) == s_Old.data());
+    SetRuntimeId(s_Old, 7);
+    CHECK(s_Activate(s_Old.data()) == s_Old.data());
+    CHECK(s_Blocked.load() == 1);
+
+    // Deleted by the mod: no longer stopped.
+    SetRuntimeId(s_Old, 113);
+    CHECK(s_Activate(s_Old.data()) == nullptr);
+    CrashGuards::ForgetRetired(s_Retired, 3, s_Old.data());
+    CHECK(s_Activate(s_Old.data()) == s_Old.data());
+    CHECK(s_Activate(s_Other.data()) == nullptr);
+    CHECK(s_Blocked.load() == 3);
+    CHECK(s_Callers[1].load() == reinterpret_cast<uint64_t>(s_Caller + 5));
+}
+
+TEST(CrashGuards_RetiredListKeepsTheNewestAndStaysTerminated) {
+    CrashGuards::RetiredActor s_Retired[4] {};
+    size_t s_Next = 0;
+    std::array<int, 5> s_Actors {};
+    const auto s_Listed = [&](const void* p_Actor, int64_t p_Id) {
+        for (size_t i = 0; i < 3 && s_Retired[i].actor; ++i)
+            if (s_Retired[i].actor == p_Actor && s_Retired[i].id == p_Id)
+                return true;
+        return false;
+    };
+
+    // Nothing to stop without an actor or an id.
+    CrashGuards::AddRetired(s_Retired, 3, s_Next, nullptr, 5);
+    CrashGuards::AddRetired(s_Retired, 3, s_Next, &s_Actors[0], -1);
+    CHECK(s_Retired[0].actor == nullptr);
+
+    for (int i = 0; i < 5; ++i)
+        CrashGuards::AddRetired(s_Retired, 3, s_Next, &s_Actors[i], i);
+
+    // The oldest are replaced; the list has no gap and its terminator is never overwritten.
+    CHECK(!s_Listed(&s_Actors[1], 1));
+    CHECK(s_Listed(&s_Actors[2], 2) && s_Listed(&s_Actors[3], 3) && s_Listed(&s_Actors[4], 4));
+    CHECK(s_Retired[3].actor == nullptr);
+
+    // Retired again (a later stand-in at the same address): it moves to the newest slot with its
+    // new id, so the next retirement doesn't push it out.
+    CrashGuards::AddRetired(s_Retired, 3, s_Next, &s_Actors[2], 20);
+    CrashGuards::AddRetired(s_Retired, 3, s_Next, &s_Actors[0], 0);
+    CHECK(s_Listed(&s_Actors[2], 20));
+    CHECK(!s_Listed(&s_Actors[2], 2));
+    CHECK(s_Listed(&s_Actors[0], 0));
+    CHECK(s_Retired[3].actor == nullptr);
+}
+
 TEST(CrashGuards_NpcCandidateRejectsAnUnverifiedContinuation) {
     auto s_Code = PlayerNpcLookup();
     std::atomic<uint32_t> s_Skipped { 0 };

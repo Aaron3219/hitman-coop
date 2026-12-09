@@ -11,6 +11,7 @@
 #include "coop/BodyHandling.h"
 #include "coop/Session.h"
 
+#include "FactoryLifetime.h"
 #include "GlowSettings.h"
 #include "Log.h"
 #include "PartnerPuppet.h"
@@ -220,7 +221,8 @@ public:
 
     // Called by the plugin.
     void OnSceneLoading(const coop::SceneDesc& p_Scene);
-    void OnSceneCleared();
+    void OnSceneCleared(bool p_TraceLifetime);
+    void TraceSceneLifetime(const char* p_Phase) const;
 
     // Polls whether the local 47 now exists. Returns true on the frame the mission becomes playable.
     bool UpdateSceneState();
@@ -271,6 +273,9 @@ public:
     // Test channel: the stand-in's actor disabled or enabled the way level scripts do it
     // (ZActorPickerEffectState), or its geometry shown.
     std::string StandInTest(const std::string& p_What);
+    // Test channel: track survival after deleting helpers and look for references to destroyed items.
+    void UpdateRetireTrace();
+    void UpdateInteractionWatch();
     // Test channel: the next stand-in spawns without its behaviour tree (1), its HTN domain (2) or both (3).
     void SetBrainless(int p_Mask) { m_Brainless = p_Mask; }
     int m_Brainless = 0;
@@ -446,7 +451,7 @@ public:
         coop::Transform from, to;
     } m_Probe;
     void UpdateBodyProbe();
-    std::unordered_map<uint64_t, ZEntityRef> m_BodyUnseen; // the scene's, freed with it
+    std::unordered_map<uint64_t, ZEntityRef> m_BodyUnseen; // the mod's: deleted by RetireHelpers before each clear
     void RememberBodyOutfit(Body& p_Body, ZActor* p_Actor);
     bool TryApplyPeerBody(const coop::BodyChange& p_Change);
     void RetryPeerBodies();
@@ -807,15 +812,43 @@ private:
     bool m_GuardOnSpawn = true; // test: off with "noguards", added later with "guards"
     ZEntityRef m_PartnerAi;
     ZEntityRef m_PartnerUnseen;
-    // Their templates, loaded once and kept for good (see SpawnQn, OnSceneCleared).
+    int m_LastStandInRuntimeId = -1; // kept through scene clear to identify the outgoing actor in tests
+    double m_RetireDoneAt = -1.0;
+    int m_LastRetiredHelpers = 0;
+    int m_RetireReported = 0;
+    // Before every scene clear: the stand-in's helpers are deleted, then the templates they were
+    // built from released if nothing built from them is left (FactoryLifetime.h).
+    void RetireHelpers(bool p_TraceLifetime);
+    // Every item copy the mod destroys goes through here, so the interaction manager can be
+    // checked for entries still naming its entities: right after, a frame later and 2 s later.
+    void DestroyItemWatched(const TEntityRef<IItemBase>& p_Item, const char* p_Why);
+    struct DestroyedItem {
+        std::unordered_set<const void*> tree;
+        std::string why;
+        double at = 0.0;
+        int checks = 0;
+    };
+    std::vector<DestroyedItem> m_DestroyedItems;
+    bool m_InteractionWatchTold = false;
+    // The templates the stand-in's AI modifier and perceptibility switches are built from, and how
+    // many of those helpers are alive: a template goes only once none is (FactoryLifetime.h).
     struct QnFactories {
         TResourcePtr<ZTemplateEntityBlueprintFactory> blueprint;
         TResourcePtr<ZTemplateEntityFactory> factory;
-        bool loaded = false;
     };
-    QnFactories m_AiFactories;
-    QnFactories m_UnseenFactories;
-    static ZEntityRef SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, QnFactories& p_Keep);
+    std::optional<QnFactories> m_AiFactories;
+    std::optional<QnFactories> m_UnseenFactories;
+    FactoryLifetime::Ledger m_AiBuilt;
+    FactoryLifetime::Ledger m_UnseenBuilt;
+    // Body perceptibility switches already switched off and let go of (ClearBodyUnseen), waiting
+    // for the next RetireHelpers.
+    std::vector<ZEntityRef> m_SpentUnseen;
+    // Counted in p_Built when the game built it.
+    static ZEntityRef SpawnQn(const char* p_Json, const char* p_Name, ZEntityRef p_Parent, std::optional<QnFactories>& p_Keep,
+        FactoryLifetime::Ledger& p_Built);
+    // Switched off, deleted and counted out of p_Built. Every helper built by SpawnQn ends here:
+    // one only forgotten keeps its template loaded for the rest of the session.
+    static void DeleteHelper(ZEntityRef& p_Helper, FactoryLifetime::Ledger& p_Built);
     int m_PartnerRig = 0; // 0: skeletons not compared yet, 1: compared (m_BoneMap)
     std::vector<int32_t> m_RigParents; // the stand-in's skeleton
     std::vector<int32_t> m_BoneMap;    // its bone -> the partner's 47 bone (empty: the same)

@@ -73,10 +73,14 @@ if (COOP_BUILD_TESTS)
             tests/TestStandInItems.cpp
             tests/TestWorldScript.cpp
             tests/TestCrashGuards.cpp
+            tests/TestActorRegistry.cpp
+            tests/TestFactoryLifetime.cpp
+            tests/TestInteractionWatch.cpp
             tests/TestGlowSettings.cpp
             Src/WorldScript.cpp
             Src/BlackBox.cpp
             Src/CrashGuards.cpp
+            Src/InteractionWatch.cpp
     )
     target_include_directories(coop_script_tests PRIVATE Src ../core/tests)
 endif ()

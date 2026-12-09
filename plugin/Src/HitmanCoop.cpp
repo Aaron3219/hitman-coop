@@ -6,6 +6,7 @@
 #include "GameTweaks.h"
 #include "WorldScript.h"
 #include "CrashGuards.h"
+#include "InteractionWatch.h"
 #include "GamePause.h"
 #include "Log.h"
 #include "PoseHook.h"
@@ -105,8 +106,6 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
         w = {};
         w.since = p_Now;
         w.skippedThinks = CrashGuards::SkippedThinks();
-        w.emptySlots = CrashGuards::EmptySlots();
-        w.emptyNpcCandidates = CrashGuards::EmptyNpcCandidates();
         return;
     }
 
@@ -147,21 +146,43 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
             s_Puppets > 0 && s_SkippedNow == 0 ? " (PUPPETS' AI ISN'T BEING SKIPPED: they run their own AI against the partner's positions)" : "",
             s_PinText);
 
-    const uint32_t s_Empty = CrashGuards::EmptySlots();
-
-    if (s_Empty != w.emptySlots)
-        CoopLog::Fmt(coop::LogLevel::Warn, "guard", "restart guard 4 stepped in %u times: the game asked for an actor a restart had taken out (it would have crashed)",
-            s_Empty - w.emptySlots);
-
-    const uint32_t s_EmptyCandidates = CrashGuards::EmptyNpcCandidates();
-    if (s_EmptyCandidates != w.emptyNpcCandidates)
-        CoopLog::Fmt(coop::LogLevel::Warn, "guard", "restart NPC scan skipped %u empty actor slots", s_EmptyCandidates - w.emptyNpcCandidates);
-
     w = {};
     w.since = p_Now;
     w.skippedThinks = s_Skipped;
-    w.emptySlots = s_Empty;
-    w.emptyNpcCandidates = s_EmptyCandidates;
+}
+
+void HitmanCoop::LogGuardHits(double p_Now) {
+    // Warn lines also go into the black box (CoopLog), which a crash report carries.
+    const auto s_Due = [&](GuardHit& p_Hit, uint32_t p_Count) {
+        if (p_Count == p_Hit.logged || (p_Hit.loggedAt >= 0.0 && p_Now - p_Hit.loggedAt < 10.0))
+            return 0u;
+
+        const uint32_t s_New = p_Count - p_Hit.logged;
+        p_Hit = { p_Count, p_Now };
+        return s_New;
+    };
+
+    if (const uint32_t s_Empty = CrashGuards::EmptySlots(), s_New = s_Due(m_EmptySlotHits, s_Empty); s_New)
+        CoopLog::Fmt(coop::LogLevel::Warn, "guard", "restart guard 4 stepped in %u times (%u in all): the game asked for an actor a restart had taken out (it would have crashed)",
+            s_New, s_Empty);
+
+    if (const uint32_t s_Empty = CrashGuards::EmptyNpcCandidates(), s_New = s_Due(m_EmptyCandidateHits, s_Empty); s_New)
+        CoopLog::Fmt(coop::LogLevel::Warn, "guard", "restart NPC scan skipped %u empty actor slots (%u in all)", s_New, s_Empty);
+
+    if (const uint32_t s_Blocked = CrashGuards::BlockedActivates(), s_New = s_Due(m_BlockedActivateHits, s_Blocked); s_New) {
+        // Which game code tried: the native caller that activates a left-over stand-in.
+        std::string s_Callers;
+
+        for (const uintptr_t s_At : CrashGuards::BlockedCallers(s_Blocked - s_New, s_Blocked)) {
+            char s_Text[48];
+            std::snprintf(s_Text, sizeof(s_Text), s_At ? "%sHITMAN3+0x%llx" : "%sunknown", s_Callers.empty() ? "" : ", ",
+                static_cast<unsigned long long>(s_At));
+            s_Callers += s_Text;
+        }
+
+        CoopLog::Fmt(coop::LogLevel::Warn, "guard", "restart guard 2 kept a retired stand-in from activating %u times (%u in all; it would have published a released actor id), called from %s",
+            s_New, s_Blocked, s_Callers.c_str());
+    }
 }
 
 std::string HitmanCoop::BugReportResult() const {
@@ -284,6 +305,7 @@ HitmanCoop::~HitmanCoop() {
     PoseHook::Uninstall();
     CrashGuards::Uninstall();
     MissionPresence::Uninstall();
+    InteractionWatch::Stop();
 
     if (m_FrameUpdateRegistered) {
         const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Delegate(this, &HitmanCoop::OnFrameUpdate);
@@ -1215,6 +1237,8 @@ void HitmanCoop::UpdateLoadStage(double p_Now) {
     }
 
     m_Test.Trace("level: state " + std::to_string(s_State));
+    if (m_Test.Enabled())
+        m_World.TraceSceneLifetime(("level " + std::to_string(s_State)).c_str());
 
     if (!m_Session)
         return;
@@ -1584,6 +1608,7 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     m_World.SetFeet(m_FeetSetting);
     m_World.SetMarkRules(m_MarkSecondsSetting.load(), m_MaxMarksSetting.load());
     m_World.m_ListTargets = m_TargetAssistSetting;
+    LogGuardHits(s_Now);
 
     {
         const uint32_t s_Filter = m_ToastFilterSetting;
@@ -1698,6 +1723,13 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     }
 
     ProcessCommands(s_Now);
+
+    if (m_Test.Enabled()) {
+        m_World.UpdateRetireTrace();
+
+        if (m_GameVersion == "3.300.0")
+            m_World.UpdateInteractionWatch();
+    }
 
     const bool s_JustEntered = m_World.UpdateSceneState();
 
@@ -2295,6 +2327,7 @@ void HitmanCoop::RunTestChannel(double p_Now) {
     s_Json << ",\"npc\":{\"puppets\":" << s_Status.npcsPuppeted << ",\"clientOwns\":" << s_Status.npcsOwnedByClient
            << ",\"guardPuppets\":" << CrashGuards::PuppetCount() << ",\"skippedThinks\":" << CrashGuards::SkippedThinks()
            << ",\"emptyCandidates\":" << CrashGuards::EmptyNpcCandidates()
+           << ",\"emptySlots\":" << CrashGuards::EmptySlots() << ",\"blockedActivates\":" << CrashGuards::BlockedActivates()
            << ",\"check\":{\"at\":" << s_Status.npcCheck.at << ",\"compared\":" << s_Status.npcCheck.compared << ",\"same\":" << s_Status.npcCheck.same
            << ",\"fewMetres\":" << s_Status.npcCheck.fewMetres << ",\"outOfPlace\":" << s_Status.npcCheck.outOfPlace << ",\"onlyTheirs\":"
            << s_Status.npcCheck.onlyTheirs << ",\"onlyOurs\":" << s_Status.npcCheck.onlyOurs << ",\"worst\":\""
@@ -2506,6 +2539,8 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSc
 
     Logger::Info("[HitmanCoop] Loading {} with bricks: {}", s_Scene.scene, s_BrickList.empty() ? "none" : s_BrickList);
     m_Test.Trace("scene: loading " + s_Scene.scene + (s_Restart ? " (restart)" : "") + " bricks [" + s_BrickList + "]");
+    if (m_Test.Enabled())
+        m_World.TraceSceneLifetime("load entry");
     m_World.OnSceneLoading(s_Scene);
     return HookResult<bool>(HookAction::Continue());
 }
@@ -2588,6 +2623,10 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bo
     m_Test.Trace(std::string("scene: clearing (") + (p_FullyUnloadScene ? "full" : "for a rebuild") + ")");
     BlackBox::Note("scene", "clearing %s (%s), in mission %d", m_World.CurrentScene().scene.c_str(), p_FullyUnloadScene ? "full" : "rebuild",
         s_InMission ? 1 : 0);
+    const bool s_TraceLifetime = m_Test.Enabled();
+
+    if (s_TraceLifetime)
+        m_World.TraceSceneLifetime("clear entry");
 
     if (m_Session && m_World.IsInScene())
         m_Session->OnLocalSceneUnloaded();
@@ -2598,7 +2637,7 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bo
         m_BusyToldAt = Now();
     }
 
-    m_World.OnSceneCleared();
+    m_World.OnSceneCleared(s_TraceLifetime);
     return HookResult<void>(HookAction::Continue());
 }
 
