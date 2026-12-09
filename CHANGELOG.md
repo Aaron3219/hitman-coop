@@ -8,6 +8,9 @@ Both players always need the same version.
 - Mitigated a crash when the partner puts away their camera. The partner's stand-in skips the
   camera model and both players can still use their own cameras. Showing the camera again needs
   a safe way to retire the game's interaction reference before destroying the stand-in's copy.
+- Fixed a hitch every 20 s in missions (one frame of 50-60 ms): the mod searched the whole scene
+  for the game's Instinct colours each time. It now searches once when the mission starts, and
+  again only in scene parts that load later.
 
 ## 0.15.0 (2026-12-01): made for game 3.300, with Steam invites
 
