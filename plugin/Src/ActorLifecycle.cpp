@@ -1,4 +1,5 @@
 #include "ActorLifecycle.h"
+#include "ActorLists.h"
 
 #if !COOP_LEGACY_SDK
 
@@ -109,16 +110,9 @@ namespace {
     int g_LastLevel = -2;
     bool g_AfterClear = false;
 
-    // An unreadable address fails the read without raising an exception in the game.
-    bool CopyGuarded(void* p_To, const void* p_From, std::size_t p_Size) {
-        return p_From && ReadProcessMemory(GetCurrentProcess(), p_From, p_To, p_Size, nullptr) != FALSE;
-    }
-
-    template <class T>
-    T ReadOr(uint64_t p_At, T p_Default) {
-        T s_Value = p_Default;
-        return CopyGuarded(&s_Value, reinterpret_cast<const void*>(p_At), sizeof(T)) ? s_Value : p_Default;
-    }
+    using ActorLists::ArrayAt;
+    using ActorLists::Entries;
+    using ActorLists::ReadOr;
 
     uint32_t U32(uintptr_t p_At) {
         uint32_t s_Value;
@@ -145,28 +139,6 @@ namespace {
         s_Event.caller = p_Caller;
         s_Event.caller2 = p_Caller2;
         g_Ring->Record(s_Event);
-    }
-
-    // A TArray<TEntityRef<ZActor>> as the game reads it: inline when bit 62 of its third word is
-    // set (the count in its low byte, the entries from the array's own address).
-    struct Entries {
-        uint64_t begin = 0;
-        uint64_t count = 0;
-    };
-
-    Entries ArrayAt(uint64_t p_Array) {
-        uint64_t s_Words[3] {};
-
-        if (!CopyGuarded(s_Words, reinterpret_cast<const void*>(p_Array), sizeof(s_Words)))
-            return {};
-
-        if ((s_Words[2] >> 62) & 1)
-            return { p_Array, s_Words[2] & 0xFF };
-
-        if (!s_Words[0] || s_Words[1] < s_Words[0])
-            return {};
-
-        return { s_Words[0], (s_Words[1] - s_Words[0]) / 16 };
     }
 
     // From the probes' stubs, on whatever thread runs the game's function.
@@ -378,49 +350,6 @@ namespace {
         return s_Text;
     }
 
-    // Which of the actor manager's lists hold p_Actor ("" when none). Pointers are only compared.
-    std::string ListsHolding(const ZActorManager& p_Manager, const void* p_Actor) {
-        std::string s_Lists;
-        const auto s_Add = [&](const char* p_Name) { s_Lists += (s_Lists.empty() ? "" : ", ") + std::string(p_Name); };
-        const auto s_InMax = [&](const char* p_Name, const auto& p_List) {
-            for (const auto& s_Ref : p_List) {
-                if (s_Ref.m_pInterfaceRef == p_Actor) {
-                    s_Add(p_Name);
-                    return;
-                }
-            }
-        };
-        const auto s_InArray = [&](const char* p_Name, const void* p_Array) {
-            const Entries s_Entries = ArrayAt(reinterpret_cast<uint64_t>(p_Array));
-
-            for (uint64_t i = 0; i < s_Entries.count && i < 1024; ++i) {
-                if (ReadOr<uint64_t>(s_Entries.begin + i * 16 + 8, 0) == reinterpret_cast<uint64_t>(p_Actor)) {
-                    s_Add(p_Name);
-                    return;
-                }
-            }
-        };
-
-        s_InMax("activated", p_Manager.m_activatedActors);
-        s_InMax("enabled", p_Manager.m_enabledActors);
-        s_InMax("disabled", p_Manager.m_disabledActors);
-        s_InArray("outgoing enabled", &p_Manager.m_aOutgoingEnabledActors);
-        s_InMax("alive", p_Manager.m_aliveActors);
-        s_InMax("alive characters", p_Manager.m_aliveHm5Characters);
-        s_InMax("alive by distance", p_Manager.m_aliveActorsByDistanceToHM);
-        s_InArray("spawned", &p_Manager.m_SpawnedActors);
-        s_InArray("looking at", &p_Manager.m_aActiveLookAtActors);
-
-        for (std::size_t i = 0; i < std::size(p_Manager.m_aActors); ++i) {
-            if (p_Manager.m_aActors[i].m_pInterfaceRef == p_Actor) {
-                s_Add(("actor slot " + std::to_string(i)).c_str());
-                break;
-            }
-        }
-
-        return s_Lists;
-    }
-
     std::string Snapshot() {
         const ZActorManager* s_Manager = Globals::ActorManager;
 
@@ -455,7 +384,7 @@ namespace {
                 s_State = s_Line;
             }
 
-            const std::string s_Lists = ListsHolding(*s_Manager, s_Actor);
+            const std::string s_Lists = ActorLists::Holding(*s_Manager, s_Actor);
             s_Text += "\n   " + s_Entry.label + ": " + s_State + "; in " + (s_Lists.empty() ? "no list" : s_Lists);
         }
 

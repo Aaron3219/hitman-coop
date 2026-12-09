@@ -223,6 +223,11 @@ public:
 
     // Called by the plugin.
     void OnSceneLoading(const coop::SceneDesc& p_Scene);
+    // The scene clear, with the game's own clear (p_GameClear) run in the middle: the mod lets go of
+    // the scene (OnSceneCleared) before it, and deletes the stand-in inside it, when the game's
+    // clear calls the callback p_GameClear is given (StandInRetire.h).
+    void ClearScene(bool p_TraceLifetime, const std::function<void(const std::function<void()>&)>& p_GameClear);
+    // Everything the mod holds of the scene, the stand-in included (it is only forgotten here).
     void OnSceneCleared(bool p_TraceLifetime);
     void ForgetItemEntity(const ZEntityRef& p_Entity);
     void TraceSceneLifetime(const char* p_Phase) const;

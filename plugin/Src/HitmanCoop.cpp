@@ -1,5 +1,6 @@
 #include "HitmanCoop.h"
 #include "ActorLifecycle.h"
+#include "SceneClearHook.h"
 #include "CoopText.h"
 #include "SteamLink.h"
 #include "CrashTrace.h"
@@ -304,6 +305,7 @@ void HitmanCoop::SaveBugReport(const std::string& p_Diagnostics) {
 
 HitmanCoop::~HitmanCoop() {
     ActorLifecycle::Uninstall();
+    SceneClearHook::Uninstall();
     PoseHook::Uninstall();
     CrashGuards::Uninstall();
     MissionPresence::Uninstall();
@@ -327,6 +329,8 @@ void HitmanCoop::Init() {
     LoadSettings();
     const int s_Patches = CrashGuards::Install();
     Logger::Info("[HitmanCoop] Game patches applied: {} of {} ({}).", s_Patches, CrashGuards::Count(), CrashGuards::Report());
+    // Where the stand-in is deleted in the game's scene clear (StandInRetire.h).
+    Logger::Info("[HitmanCoop] Scene clear hook: {}.", SceneClearHook::Install());
 
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &HitmanCoop::OnLoadScene);
     Hooks::ZEntitySceneContext_ClearScene->AddDetour(this, &HitmanCoop::OnClearScene);
@@ -2622,7 +2626,7 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnDeleteEntity, ZEntityManager* th, const
 }
 
 DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bool p_FullyUnloadScene) {
-    std::lock_guard s_Lock(m_SessionMutex);
+    std::unique_lock s_Lock(m_SessionMutex);
 
     // A mission cleared but not unloaded is being rebuilt as it was: Restart Mission (3.280.0
     // clears it and never loads the scene again). Fully unloaded, it may be loaded again (see
@@ -2657,10 +2661,24 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bo
         m_BusyToldAt = Now();
     }
 
-    m_World.OnSceneCleared(s_TraceLifetime);
-    // What follows until the next marker is the game's own clear.
-    ActorLifecycle::Mark("the mod let go; the game's clear runs now", true);
-    return HookResult<void>(HookAction::Continue());
+    // The game's own clear runs in the middle, so the stand-in can be deleted inside it, right after
+    // the step that deletes the scene's entities (StandInRetire.h).
+    m_World.ClearScene(s_TraceLifetime, [&](const std::function<void()>& p_SceneDeleted) {
+        // What follows until the next marker is the game's own clear.
+        ActorLifecycle::Mark("the mod let go; the game's clear runs now", true);
+        SceneClearHook::SetAfterSceneDeleted([&] {
+            ActorLifecycle::Mark("the game's clear deleted the scene's entities", true);
+            p_SceneDeleted();
+        });
+        // Not held through the clear: it takes long, and the network thread waits on this lock.
+        // (The clear's entity deletes come back to OnDeleteEntity on this thread, which takes it.)
+        s_Lock.unlock();
+        p_Hook->CallOriginal(th, p_FullyUnloadScene);
+        s_Lock.lock();
+        SceneClearHook::SetAfterSceneDeleted({});
+        ActorLifecycle::Mark("the game's clear ran", true);
+    });
+    return HookResult<void>(HookAction::Return());
 }
 
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnActorHit, IBaseCharacter* th, const SHitInfo& p_HitInfo) {

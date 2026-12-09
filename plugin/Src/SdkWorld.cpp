@@ -1,5 +1,7 @@
 #include "SdkWorld.h"
 #include "ActorLifecycle.h"
+#include "ActorLists.h"
+#include "StandInRetire.h"
 
 #include "CrashGuards.h"
 #include "BlackBox.h"
@@ -225,6 +227,32 @@ void SdkWorld::TraceSceneLifetime(const char* p_Phase) const {
     CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: %zu resources; packages start at %s", p_Phase, s_Resources->m_resources.size(), s_StartText.c_str());
 }
 
+void SdkWorld::ClearScene(bool p_TraceLifetime, const std::function<void(const std::function<void()>&)>& p_GameClear) {
+    // Taken before OnSceneCleared forgets them.
+    const ZEntityRef s_StandIn = m_Partner;
+    ZActor* const s_Actor = m_PartnerActor;
+
+    const auto s_Result = StandInRetire::AroundClear(
+        s_StandIn && s_Actor,
+        [&] { OnSceneCleared(p_TraceLifetime); },
+        p_GameClear,
+        [&] { return ActorLists::Holding(s_Actor); },
+        [&] {
+            CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "stand-in %p: deleting it with the scene's entities", static_cast<void*>(s_Actor));
+            Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, s_StandIn, {});
+            CrashGuards::ForgetActor(s_Actor);
+        });
+
+    if (s_Result.outcome == StandInRetire::Outcome::Deleted) {
+        CoopLog::Fmt(coop::LogLevel::Info, "lifetime", "deleted the stand-in with the scene's entities");
+    } else if (s_Result.outcome == StandInRetire::Outcome::Kept) {
+        // MITIGATION (see CrashGuards::RetireActor): kept through the clear, activated again it
+        // would publish the runtime id the clear released.
+        CrashGuards::RetireActor(s_Actor);
+        CoopLog::Fmt(coop::LogLevel::Warn, "lifetime", "kept the stand-in through the scene clear: %s", s_Result.lists.c_str());
+    }
+}
+
 void SdkWorld::OnSceneCleared(bool p_TraceLifetime) {
     PoseHook::ClearBodyPoses();
     // The scene does not own the stand-in's helpers: left alive, Restart Mission switched them on
@@ -282,9 +310,7 @@ void SdkWorld::OnSceneCleared(bool p_TraceLifetime) {
     if (m_Trace)
         m_Trace("scene: cleared");
 
-    // MITIGATION (see CrashGuards::RetireActor): the stand-in outlives the clear, and activated
-    // again it would publish the runtime id the clear is about to release.
-    CrashGuards::RetireActor(m_PartnerActor);
+    // The stand-in itself is deleted inside the game's clear (ClearScene).
     m_Partner = {};
     m_PartnerAi = {};
     m_PartnerUnseen = {};
