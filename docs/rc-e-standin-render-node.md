@@ -1,11 +1,9 @@
 # RC-E: crash on loading a mission again after leaving it to the menu
 
-Status (2026-12-08): **not fixed; the reload still crashes.** The "reload decal guard" in
-`plugin/Src/CrashGuards.cpp` stops the first crash (the decal processor), but in the verification run the
-game crashed 5 s later in the actor manager on the same left-over stand-in (see "Second crash" below).
-The cause is still there, and only removing it (deleting the stand-in before the scene clear) will end
-the crashes. This document records what is known, so the deeper analysis can pick up from here without
-repeating the work.
+The same-mission reload still crashes. The experimental decal guard skipped one invalid render
+node during verification, and the actor manager crashed five seconds later on the same surviving
+stand-in. The experiment is recorded here to help investigate how the game removes an actor from
+the scene and its manager.
 
 Addresses are Steam 3.300.0 RVAs (`HITMAN3.exe+...`) unless marked otherwise.
 
@@ -46,37 +44,14 @@ Evidence:
 3. Crash batches named index 74459 first, then 58564, then 58621 (58717 in a run with ~97 puppets).
    74459 also appears in the Epic crashes, so it is a deterministic object of the first Dartmoor load.
 
-## The partial mitigation in place
+## Decal guard experiment
 
-`Kind::DecalNode` / `BuildDecalNodeGuard` (`plugin/Src/CrashGuardCode.h`, `CrashGuards.cpp`) patches the
-16 bytes at the processor's read:
+An experimental guard skipped the request when the render node pointer was null. The affected
+render node still belonged to the surviving stand-in, and the same reload then crashed in the
+actor manager. The two faults point to the stand-in lifetime. A recycled node index could also
+refer to a live node owned by a different object.
 
-```
-+0x13009e1  movzx edx, word ptr [rbx+0x62]   ; rbx = node, null for a freed one
-+0x13009e5  test  dx, dx
-+0x13009e8  je    +0x1300abd                  ; no decals: next command
-+0x13009ee  mov   rcx, rsi
-```
-
-The stub sends a null `rbx` to the same "next command" (`+0x1300abd`: `inc ebp; add rdi,140h`) the game
-uses for a node with no decals, and counts it. A live node runs the original bytes. The builder refuses
-to install unless the site and the branch target match exactly; the pattern is unique in 3.300.0 Steam.
-No other branch in the function targets the patched bytes, and nothing after `+0x1300abd` reads rax, rcx
-or rdx.
-
-Hits are logged as `WARN guard| reload decal guard skipped N decal drops for a freed render node` and
-reported as `freedDecalNodes` in the test channel status. **A hit means the cause is still present.**
-
-What it does not do:
-
-- **It does not stop the reload crash.** The game crashes next in the actor manager (below).
-- The stand-in and its stale renderable still outlive the clear. Only the decal read is covered; any
-  other reader of that stale render index is not.
-- Only a **null** node is caught. A node index that was freed and then handed out again to another
-  object would be a live, wrong node: the drop would then remove that object's decals. Not observed.
-- Epic and other builds: covered only if the same bytes are there (pattern not verified on Epic).
-
-## Second crash (found with the guard in place)
+## Second crash during the experiment
 
 Verification run, 2026-12-08 23:35, Steam 3.300.0, automated Dartmoor -> menu -> Dartmoor with the test
 bot (Session's own NPC ranges):
@@ -109,7 +84,7 @@ written and unit-tested (kept on the local branch `wip/standin-teardown`, not pu
 5. `Deactivate(0)` on the entity;
 6. check every actor manager list; if any still holds it, stop and keep it;
 7. otherwise `DeleteEntity`;
-8. only then `CrashGuards::ForgetActor`.
+8. remove the retired actor from the guard's records after deletion.
 
 What each in-game run taught:
 
@@ -180,9 +155,9 @@ Offline reversing first; no in-game run until step 2 gives a concrete removal pa
 Alternative at the origin, not investigated: spawn the stand-in so the scene owns it (for example under a
 brick or entity the clear deletes), so the game's own clear removes it.
 
-When the stand-in is deleted before every clear, remove the reload decal guard and restart guard 2's
-retired-actor check (`CrashGuards::RetireActor`), and confirm `freedDecalNodes` stays 0 on the reload and
-that the reload no longer crashes at `+0x16dc48` either.
+After the stand-in retirement is implemented, verify both Restart Mission and Dartmoor → menu →
+Dartmoor with a stand-in present. Check actor manager registration and render node release during
+the clear before removing restart guard 2's retired-actor check (`CrashGuards::RetireActor`).
 
 The run tooling (automated reload script, reversing helpers) and the run folders with logs and dumps
 are kept outside the repository, in the local handoff folder `local/scene-resource-lifetimes/`.

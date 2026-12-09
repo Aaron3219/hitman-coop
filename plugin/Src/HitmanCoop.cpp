@@ -1216,7 +1216,7 @@ void HitmanCoop::UpdateLoadStage(double p_Now) {
     }
 
     m_Test.Trace("level: state " + std::to_string(s_State));
-    if (m_Test.Enabled() || CoopLog::Level() >= coop::LogLevel::Debug)
+    if (m_Test.Enabled())
         m_World.TraceSceneLifetime(("level " + std::to_string(s_State)).c_str());
 
     if (!m_Session)
@@ -1701,8 +1701,13 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     }
 
     ProcessCommands(s_Now);
-    m_World.UpdateInteractionWatch();
-    m_World.UpdateRetireProbe();
+
+    if (m_Test.Enabled()) {
+        m_World.UpdateRetireTrace();
+
+        if (m_GameVersion == "3.300.0")
+            m_World.UpdateInteractionWatch();
+    }
 
     const bool s_JustEntered = m_World.UpdateSceneState();
 
@@ -2182,8 +2187,6 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             m_World.SetBrainless(std::atoi(s_Arg.c_str()));
         else if (s_Verb == "standin")
             m_Test.Trace(m_World.StandInTest(s_Arg));
-        else if (s_Verb == "retire")
-            m_Test.Trace(m_World.RetireProbeTest(s_Arg));
         else if (s_Verb == "lonely")
             m_Test.Trace("lonely: " + m_World.StepBehindNearestNpc(s_Arg.empty() ? 0.7f : std::stof(s_Arg), true));
         else if (s_Verb == "nearest")
@@ -2514,7 +2517,7 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSc
 
     Logger::Info("[HitmanCoop] Loading {} with bricks: {}", s_Scene.scene, s_BrickList.empty() ? "none" : s_BrickList);
     m_Test.Trace("scene: loading " + s_Scene.scene + (s_Restart ? " (restart)" : "") + " bricks [" + s_BrickList + "]");
-    if (m_Test.Enabled() || CoopLog::Level() >= coop::LogLevel::Debug)
+    if (m_Test.Enabled())
         m_World.TraceSceneLifetime("load entry");
     m_World.OnSceneLoading(s_Scene);
     return HookResult<bool>(HookAction::Continue());
@@ -2598,7 +2601,9 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bo
     m_Test.Trace(std::string("scene: clearing (") + (p_FullyUnloadScene ? "full" : "for a rebuild") + ")");
     BlackBox::Note("scene", "clearing %s (%s), in mission %d", m_World.CurrentScene().scene.c_str(), p_FullyUnloadScene ? "full" : "rebuild",
         s_InMission ? 1 : 0);
-    if (m_Test.Enabled() || CoopLog::Level() >= coop::LogLevel::Debug)
+    const bool s_TraceLifetime = m_Test.Enabled();
+
+    if (s_TraceLifetime)
         m_World.TraceSceneLifetime("clear entry");
 
     if (m_Session && m_World.IsInScene())
@@ -2610,7 +2615,7 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bo
         m_BusyToldAt = Now();
     }
 
-    m_World.OnSceneCleared();
+    m_World.OnSceneCleared(s_TraceLifetime);
     return HookResult<void>(HookAction::Continue());
 }
 
@@ -2778,7 +2783,6 @@ DEFINE_PLUGIN_DETOUR(
         // moment to restart the partner's too. Not passed on as a failed mission.
         if (s_Name == "ContractFailed" && s_Json.find("OnRestartLevel") != std::string::npos) {
             m_Test.Trace("event: ContractFailed (Restart Mission)");
-            m_World.OnRestartIntent();
 
             if (m_World.IsInScene() && SdkWorld::IsMissionScene(m_World.CurrentScene().scene)) {
                 m_RestartTold = true;

@@ -220,7 +220,7 @@ public:
 
     // Called by the plugin.
     void OnSceneLoading(const coop::SceneDesc& p_Scene);
-    void OnSceneCleared();
+    void OnSceneCleared(bool p_TraceLifetime);
     void TraceSceneLifetime(const char* p_Phase) const;
 
     // Polls whether the local 47 now exists. Returns true on the frame the mission becomes playable.
@@ -270,17 +270,8 @@ public:
     // Test channel: the stand-in's actor disabled or enabled the way level scripts do it
     // (ZActorPickerEffectState), or its geometry shown.
     std::string StandInTest(const std::string& p_What);
-    // Test channel: the retire probe, which tries deleting the stand-in itself and logs each step
-    // (black box too), so a crash report names the step it died in. Its helpers are deleted at
-    // every scene clear anyway (RetireHelpers). "standin": at each scene clear, before the game's
-    // own, the stand-in is deleted too (disabled first on Restart Mission's ContractFailed, a
-    // moment before the clear). "off", "status". Armed until "off"; never on unless asked for.
-    std::string RetireProbeTest(const std::string& p_Arg);
-    // Restart Mission's ContractFailed: comes a frame or two before the scene is cleared.
-    void OnRestartIntent();
-    // Each frame: how long the game has run on since the last delete at a scene clear.
-    void UpdateRetireProbe();
-    // Each frame: interactions still naming an item the mod destroyed (InteractionWatch.h).
+    // Test channel: track survival after deleting helpers and look for references to destroyed items.
+    void UpdateRetireTrace();
     void UpdateInteractionWatch();
     // Test channel: the next stand-in spawns without its behaviour tree (1), its HTN domain (2) or both (3).
     void SetBrainless(int p_Mask) { m_Brainless = p_Mask; }
@@ -814,16 +805,12 @@ private:
     ZEntityRef m_PartnerAi;
     ZEntityRef m_PartnerUnseen;
     int m_LastStandInRuntimeId = -1; // kept through scene clear to identify the outgoing actor in tests
-    enum class RetireProbe { Off, StandIn };
-    RetireProbe m_RetireProbe = RetireProbe::Off; // not reset with the scene: armed until "off"
-    double m_RetireDisabledAt = -1.0;             // the stand-in disabled at restart intent
-    double m_RetireDoneAt = -1.0;                 // the last delete at a scene clear
-    std::string m_RetireDone;
+    double m_RetireDoneAt = -1.0;
+    int m_LastRetiredHelpers = 0;
     int m_RetireReported = 0;
     // Before every scene clear: the stand-in's helpers are deleted, then the templates they were
     // built from released if nothing built from them is left (FactoryLifetime.h).
-    void RetireHelpers();
-    void RetireStandInForProbe();
+    void RetireHelpers(bool p_TraceLifetime);
     // Every item copy the mod destroys goes through here, so the interaction manager can be
     // checked for entries still naming its entities: right after, a frame later and 2 s later.
     void DestroyItemWatched(const TEntityRef<IItemBase>& p_Item, const char* p_Why);

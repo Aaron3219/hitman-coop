@@ -184,20 +184,6 @@ TEST(CrashGuards_RetiredListKeepsTheNewestAndStaysTerminated) {
     CHECK(s_Retired[3].actor == nullptr);
 }
 
-TEST(CrashGuards_ForgottenActorLeavesAGuardListWithoutAGap) {
-    std::atomic<void*> s_List[4] {};
-    std::array<int, 3> s_Actors {};
-
-    for (size_t i = 0; i < 3; ++i)
-        s_List[i] = &s_Actors[i];
-
-    CrashGuards::ForgetIn(s_List, 3, &s_Actors[1]);
-    // Readers stop at the first null: the forgotten one is replaced, never cleared.
-    CHECK(s_List[0] == &s_Actors[0] && s_List[2] == &s_Actors[2]);
-    CHECK(s_List[1] != nullptr && s_List[1] != &s_Actors[1]);
-    CHECK(s_List[3] == nullptr);
-}
-
 TEST(CrashGuards_NpcCandidateRejectsAnUnverifiedContinuation) {
     auto s_Code = PlayerNpcLookup();
     std::atomic<uint32_t> s_Skipped { 0 };

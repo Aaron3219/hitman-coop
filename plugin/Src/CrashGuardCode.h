@@ -37,5 +37,4 @@ namespace CrashGuards {
     // oldest once all are taken. Listed already, it moves to the newest slot. Game thread only.
     void AddRetired(RetiredActor* p_List, std::size_t p_Capacity, std::size_t& p_Next, void* p_Actor, int64_t p_Id);
     void ForgetRetired(RetiredActor* p_List, std::size_t p_Capacity, void* p_Actor);
-    void ForgetIn(std::atomic<void*>* p_List, std::size_t p_Capacity, void* p_Actor);
 }

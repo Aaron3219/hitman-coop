@@ -475,19 +475,6 @@ void CrashGuards::RetireActor(void* p_Actor) {
     AddRetired(g_Retired, c_MaxGuarded, g_RetiredNext, p_Actor, RuntimeIdOf(p_Actor));
 }
 
-void CrashGuards::ForgetActor(void* p_Actor) {
-    if (!p_Actor)
-        return;
-
-    ForgetRetired(g_Retired, c_MaxGuarded, p_Actor);
-    ForgetIn(g_Guarded, c_MaxGuarded, p_Actor);
-
-    void* s_Current = p_Actor;
-
-    if (g_Actor.compare_exchange_strong(s_Current, nullptr))
-        g_Speaker = nullptr;
-}
-
 void CrashGuards::ForgetRetiredActors() {
     for (size_t i = 0; i < c_MaxGuarded && g_Retired[i].actor; ++i)
         g_Retired[i].actor = c_Forgotten;
@@ -704,12 +691,6 @@ void CrashGuards::ForgetRetired(RetiredActor* p_List, std::size_t p_Capacity, vo
     for (std::size_t i = 0; i < p_Capacity && p_List[i].actor; ++i)
         if (p_List[i].actor == p_Actor)
             p_List[i].actor = c_Forgotten;
-}
-
-void CrashGuards::ForgetIn(std::atomic<void*>* p_List, std::size_t p_Capacity, void* p_Actor) {
-    for (std::size_t i = 0; i < p_Capacity && p_List[i]; ++i)
-        if (p_List[i] == p_Actor)
-            p_List[i] = c_Forgotten;
 }
 
 std::vector<uintptr_t> CrashGuards::FindAll(const char* p_Pattern) {

@@ -5,12 +5,9 @@ Both players always need the same version.
 
 ## Unreleased
 
-- Known issue, not fixed yet: loading a mission again after leaving it to the main menu (seen with
-  Dartmoor, game 3.300) still crashes. The partner's stand-in outlives the menu's scene clear and the
-  next load trips over it. One of those crashes is guarded now (the game's decal processor no longer
-  reads a render node the clear had freed; logged as "reload decal guard"), but the game then crashes
-  in its actor manager on the same stand-in. The cause and the remaining work are in
-  `docs/rc-e-standin-render-node.md`.
+- Reloading the same mission after returning to the main menu can still crash (observed in Dartmoor,
+  game 3.300). The next load can access the previous partner stand-in. The investigation is recorded
+  in `docs/rc-e-standin-render-node.md`.
 - Fixed a crash when starting a mission after leaving another to the main menu (seen going from
   Dubai to Dartmoor): the stand-in's helpers (its AI modifier, the perceptibility switches and the
   steering entities) are now deleted before every scene clear, and the templates they were built
@@ -21,13 +18,9 @@ Both players always need the same version.
 - Mitigated a crash on Restart Mission after the partner left (game 3.300): the stand-in the
   restart leaves behind is no longer activated again while it still holds the actor ID the restart
   released. The stand-in itself still outlives the restart until it can be retired safely.
-- Diagnostics for the remaining scene crashes: restart guard hits are logged at once (then at most
-  every 10 s) with the game code that tried to activate a left-over stand-in; the debug lifetime
-  trace reports left-over stand-ins sharing an actor ID in use and the resources the stand-in and
-  its helpers hold, with the packages whose unmount they would block; destroyed item copies are
-  checked for
-  interactions the game still lists. A test-channel probe (`retire standin`) tries deleting the
-  stand-in itself before each scene clear.
+- Restart guard logs identify calls that try to activate a retired stand-in. The test channel can
+  trace actor slots, retained resources and, on game 3.300.0, interactions that still refer to
+  destroyed item copies.
 - Mitigated a crash when the partner puts away their camera. The partner's stand-in skips the
   camera model and both players can still use their own cameras. Showing the camera again needs
   a safe way to retire the game's interaction reference before destroying the stand-in's copy.

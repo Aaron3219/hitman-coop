@@ -62,8 +62,6 @@ namespace CrashGuards {
     // a new stand-in is set at the same address: a freed actor's address and id are handed out again.
     void RetireActor(void* p_Actor);
     void ForgetRetiredActors();
-    // The mod deleted this actor: no guard or check matches it any more.
-    void ForgetActor(void* p_Actor);
     // The retired stand-ins with the ids they were retired with (diagnostics).
     std::vector<std::pair<void*, int32_t>> RetiredActors();
     // An actor's runtime id, -1 if unknown (read at the offset restart guard 2's pattern names).

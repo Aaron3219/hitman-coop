@@ -224,15 +224,11 @@ void SdkWorld::TraceSceneLifetime(const char* p_Phase) const {
     CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: %zu resources; packages start at %s", p_Phase, s_Resources->m_resources.size(), s_StartText.c_str());
 }
 
-void SdkWorld::OnSceneCleared() {
+void SdkWorld::OnSceneCleared(bool p_TraceLifetime) {
     // The scene does not own the stand-in's helpers: left alive, Restart Mission switched them on
     // again against the torn-down actor (crashes at +0x322f55 and +0x322e91, 3.280.0), and the next
     // clear read their released templates (+0xf196c3, 3.300.0). So they go before the game's clear.
-    RetireHelpers();
-
-    // The retire probe, when asked for, deletes the stand-in too.
-    if (m_RetireProbe == RetireProbe::StandIn)
-        RetireStandInForProbe();
+    RetireHelpers(p_TraceLifetime);
 
     m_DestroyedItems.clear();
 
@@ -828,8 +824,6 @@ bool SdkWorld::UpdateSceneState() {
     m_SceneReadyAt = m_Now;
     LoadItemRepository();
 
-    // Looked for once, on a thread of its own: the interaction checks on destroyed items.
-    InteractionWatch::Start();
     return true;
 }
 
@@ -2432,83 +2426,17 @@ std::string SdkWorld::StandInTest(const std::string& p_What) {
     return "standin " + p_What + ": " + DescribePartner();
 }
 
-namespace {
-// Its IActor's enable/disable (see StandInTest), when that still looks like a vtable into the game.
-bool DisableActor(ZActor* p_Actor) {
-    using Fn = void (*)(void*);
-    auto* s_Actor = reinterpret_cast<uint8_t*>(p_Actor) + 0x2E8;
-    void** s_Table = *reinterpret_cast<void***>(s_Actor);
-    const auto s_Base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    const auto* s_Nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(s_Base + reinterpret_cast<const IMAGE_DOS_HEADER*>(s_Base)->e_lfanew);
-    const uintptr_t s_End = s_Base + s_Nt->OptionalHeader.SizeOfImage;
-    const auto s_InImage = [&](const void* p_At) { return reinterpret_cast<uintptr_t>(p_At) >= s_Base && reinterpret_cast<uintptr_t>(p_At) < s_End; };
+void SdkWorld::RetireHelpers(bool p_TraceLifetime) {
+    const bool s_Loaded = m_AiFactories || m_UnseenFactories || m_Puppet.HasFactories();
 
-    if (!s_InImage(s_Table) || !s_InImage(s_Table[2]))
-        return false;
-
-    reinterpret_cast<Fn>(s_Table[2])(s_Actor);
-    return true;
-}
-
-void DeleteEntity(ZEntityRef& p_Entity) {
-    if (p_Entity)
-        Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, p_Entity, {});
-
-    p_Entity = {};
-}
-}
-
-std::string SdkWorld::RetireProbeTest(const std::string& p_Arg) {
-    if (p_Arg == "helpers")
-        return "retire: the helpers are deleted at every scene clear now; \"standin\" deletes the stand-in too";
-    else if (p_Arg == "standin")
-        m_RetireProbe = RetireProbe::StandIn;
-    else if (p_Arg == "off")
-        m_RetireProbe = RetireProbe::Off;
-    else if (p_Arg != "status")
-        return "retire: standin|off|status";
-
-    if (p_Arg != "status")
-        CoopLog::Fmt(coop::LogLevel::Warn, "probe", "retire probe %s", p_Arg == "off" ? "off" : ("armed: " + p_Arg + " at each scene clear").c_str());
-
-    const char* s_Mode = m_RetireProbe == RetireProbe::Off ? "off" : "standin";
-    char s_Last[160] = "none";
-
-    if (!m_RetireDone.empty())
-        std::snprintf(s_Last, sizeof(s_Last), "%s, %.0f s ago", m_RetireDone.c_str(), m_Now - m_RetireDoneAt);
-
-    char s_Text[320];
-    std::snprintf(s_Text, sizeof(s_Text), "retire: %s; last delete %s; stand-in %s, AI %d, unseen %d, body unseen %zu, steering %d",
-        s_Mode, s_Last, m_PartnerActor ? "here" : "none", m_PartnerAi ? 1 : 0, m_PartnerUnseen ? 1 : 0, m_BodyUnseen.size(),
-        m_Puppet.Attached() ? 1 : 0);
-    return s_Text;
-}
-
-void SdkWorld::OnRestartIntent() {
-    if (m_RetireProbe != RetireProbe::StandIn || !m_PartnerActor)
+    if (!s_Loaded && !m_PartnerAi && !m_PartnerUnseen && m_BodyUnseen.empty() && m_SpentUnseen.empty() && m_Puppet.LiveHelpers() == 0)
         return;
-
-    // Disabled as level scripts do it, so the actor manager has a frame or two to take it out of
-    // its lists before the clear deletes it.
-    const bool s_Was = m_PartnerActor->m_bEnabled;
-    const bool s_Done = s_Was && DisableActor(m_PartnerActor);
-    m_RetireDisabledAt = s_Done ? m_Now : -1.0;
-    CoopLog::Fmt(coop::LogLevel::Warn, "probe", "restart intent: stand-in %p ID %d %s", static_cast<void*>(m_PartnerActor),
-        CrashGuards::RuntimeIdOf(m_PartnerActor), !s_Was ? "already disabled" : s_Done ? "disabled" : "could not be disabled (IActor not found)");
-}
-
-void SdkWorld::RetireHelpers() {
-    const bool s_Loaded = m_AiFactories || m_UnseenFactories || !m_Puppet.FactoryIndices().empty();
-
-    if (!s_Loaded && !m_PartnerAi && !m_PartnerUnseen && m_BodyUnseen.empty() && m_SpentUnseen.empty() && m_Puppet.LiveHelpers() == 0) {
-        m_RetireDone = "0 helpers";
-        return;
-    }
 
     // Each step is logged before it runs (the black box keeps debug lines at any log level), so a
     // crash report names the step it died in.
     const auto s_Step = [](const char* p_What) { CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s", p_What); };
-    TraceSceneLifetime("clear: before deleting helpers");
+    if (p_TraceLifetime)
+        TraceSceneLifetime("clear: before deleting helpers");
 
     const auto s_Ai = FactoryLifetime::DeleteThenRelease(
         m_AiBuilt,
@@ -2587,7 +2515,9 @@ void SdkWorld::RetireHelpers() {
 
     s_Step("steering helpers: letting go of the stand-in, switching off, deleting, releasing their classes");
     const auto s_Steering = m_Puppet.Retire();
-    TraceSceneLifetime("clear: helpers deleted");
+
+    if (p_TraceLifetime)
+        TraceSceneLifetime("clear: helpers deleted");
 
     const int s_Deleted = s_Ai.deleted + s_Unseen.deleted + s_Steering.deleted;
     const int s_Alive = s_Ai.alive + s_Unseen.alive + s_Steering.alive;
@@ -2599,61 +2529,22 @@ void SdkWorld::RetireHelpers() {
     else
         CoopLog::Fmt(coop::LogLevel::Info, "lifetime", "deleted %d helpers and released their templates before the scene clear", s_Deleted);
 
-    m_RetireDone = std::to_string(s_Deleted) + " helpers";
-    m_RetireDoneAt = m_Now;
-    m_RetireReported = 0;
-}
-
-void SdkWorld::RetireStandInForProbe() {
-    if (!m_Partner || !m_PartnerActor) {
-        CoopLog::Fmt(coop::LogLevel::Warn, "probe", "no stand-in to delete");
-        return;
+    if (p_TraceLifetime) {
+        m_LastRetiredHelpers = s_Deleted;
+        m_RetireDoneAt = m_Now;
+        m_RetireReported = 0;
     }
-
-    const auto s_Step = [](const char* p_What) { CoopLog::Fmt(coop::LogLevel::Warn, "probe", "%s", p_What); };
-    CoopLog::Fmt(coop::LogLevel::Warn, "probe", "stand-in %p ID %d enabled %d, disabled %s", static_cast<void*>(m_PartnerActor),
-        CrashGuards::RuntimeIdOf(m_PartnerActor), m_PartnerActor->m_bEnabled ? 1 : 0,
-        m_RetireDisabledAt < 0.0 ? "not before the clear" : (std::to_string(m_Now - m_RetireDisabledAt) + " s before the clear").c_str());
-
-    // What it holds goes first, as the SDK's editor destroys a tree's items before deleting it.
-    s_Step("stand-in: destroying its items");
-    for (auto& s_Slot : m_StandInSlots)
-        DropStandInItem(s_Slot);
-
-    // Nothing of the mod's reads it after this.
-    s_Step("stand-in: the mod lets go of it");
-    PoseHook::SetWatched({});
-    PoseHook::SetSource(nullptr);
-    PoseHook::SetTarget(nullptr);
-    PoseHook::ClearTargetPose();
-    PoseHook::SetSource(nullptr, 1);
-    PoseHook::ClearExtraPoses();
-    CrashGuards::SetKnowledge(nullptr);
-    CrashGuards::ForgetActor(m_PartnerActor);
-
-    s_Step("stand-in: deleting");
-    DeleteEntity(m_Partner);
-    m_PartnerActor = nullptr;
-    m_RigBody = m_RigAnimator = m_RigSkeleton = nullptr;
-    m_RetireDisabledAt = -1.0;
-
-    m_RetireDone += ", the stand-in";
-    m_RetireDoneAt = m_Now;
-    m_RetireReported = 0;
-    CoopLog::Fmt(coop::LogLevel::Warn, "probe", "deleted the stand-in before the scene clear");
 }
 
-void SdkWorld::UpdateRetireProbe() {
-    // Survived for a second, ten and a minute, with what the guards saw meanwhile.
+void SdkWorld::UpdateRetireTrace() {
     constexpr double c_Marks[] = { 1.0, 10.0, 60.0 };
 
     if (m_RetireDoneAt < 0.0 || m_RetireReported >= static_cast<int>(std::size(c_Marks)) || m_Now - m_RetireDoneAt < c_Marks[m_RetireReported])
         return;
 
-    // Info while the probe is armed, debug (the black box) otherwise: every clear deletes helpers.
-    CoopLog::Fmt(m_RetireProbe == RetireProbe::Off ? coop::LogLevel::Debug : coop::LogLevel::Info, "lifetime",
-        "the game ran on %.0f s after deleting %s (in a mission %d; guard 4 %u, NPC scan %u, retired activations stopped %u)",
-        c_Marks[m_RetireReported], m_RetireDone.c_str(), m_InScene ? 1 : 0, CrashGuards::EmptySlots(), CrashGuards::EmptyNpcCandidates(),
+    CoopLog::Fmt(coop::LogLevel::Debug, "lifetime",
+        "the game ran on %.0f s after deleting %d helpers (in a mission %d; guard 4 %u, NPC scan %u, retired activations stopped %u)",
+        c_Marks[m_RetireReported], m_LastRetiredHelpers, m_InScene ? 1 : 0, CrashGuards::EmptySlots(), CrashGuards::EmptyNpcCandidates(),
         CrashGuards::BlockedActivates());
     ++m_RetireReported;
 }
@@ -6223,7 +6114,12 @@ void SdkWorld::DestroyItemWatched(const TEntityRef<IItemBase>& p_Item, const cha
 }
 
 void SdkWorld::UpdateInteractionWatch() {
-    // Said once, when the search started at the first mission is done.
+    if (!m_InScene)
+        return;
+
+    InteractionWatch::Start();
+
+    // Report the result of the background search once.
     if (!m_InteractionWatchTold && InteractionWatch::Ready() >= InteractionWatch::State::Found) {
         m_InteractionWatchTold = true;
 

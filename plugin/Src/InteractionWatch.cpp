@@ -24,16 +24,9 @@ namespace {
     uint32_t U32At(const uint8_t* p_At) { uint32_t v; std::memcpy(&v, p_At, 4); return v; }
     uint64_t U64At(const uint8_t* p_At) { uint64_t v; std::memcpy(&v, p_At, 8); return v; }
 
-    // Plain copies that report a fault instead of taking the game down. No C++ objects here: the
-    // function uses structured exception handling.
+    // An unreadable address fails the sample without raising a first-chance exception in the game.
     bool CopyGuarded(void* p_To, const void* p_From, std::size_t p_Size) {
-        __try {
-            std::memcpy(p_To, p_From, p_Size);
-            return true;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
-        }
+        return ReadProcessMemory(GetCurrentProcess(), p_From, p_To, p_Size, nullptr) != FALSE;
     }
 
     std::size_t FindGuarded(const uint8_t* p_Image, std::size_t p_Size, const char* p_Name, std::size_t p_NameLength,

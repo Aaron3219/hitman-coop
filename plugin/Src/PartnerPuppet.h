@@ -51,6 +51,7 @@ public:
     // switched off and deleted, then the helper classes are released if nothing built from them
     // is left.
     FactoryLifetime::Teardown Retire();
+    bool HasFactories() const { return m_Factories.has_value(); }
     int LiveHelpers() const { return m_Built.Live(); }
     // The helper classes' resource indices (-1 when not loaded), for the lifetime trace.
     std::vector<std::pair<const char*, int>> FactoryIndices() const;
