@@ -8,13 +8,9 @@ Both players always need the same version.
 - Mitigated a crash when the partner puts away their camera. The partner's stand-in skips the
   camera model and both players can still use their own cameras. Showing the camera again needs
   a safe way to retire the game's interaction reference before destroying the stand-in's copy.
-- A player whose game crashed while loading a mission can join again as soon as it restarts. The
-  host kept their place for the crashed game for the whole time a load may take (2 minutes) and
-  turned the restarted game away with "This session already has two players" (over Steam it got
-  no answer at all). The same player coming back the same way (the same name, and the same IP or
-  Steam ID) now takes the place; anyone else is still turned away while the partner loads. Over Steam the
-  restarted game comes back at the same address, and the crashed game's connection and the new
-  one no longer get mixed up.
+- A player whose game crashes while loading can reconnect without waiting for the two-minute
+  loading timeout. The host can recognize the player by Steam ID or the reconnect key saved in
+  the mod settings. This works over Steam, direct UDP and the co-op relay.
 - Joining no longer fails now and then with "No answer from the host" on a link that loses
   packets. When the host's first answer to a joining game was lost on the way, the host read the
   joining game's next packet as confirming the answer had arrived, and never sent it again.

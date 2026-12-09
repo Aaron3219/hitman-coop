@@ -75,9 +75,13 @@ TEST(Bytes_RejectsNonFiniteFloats) {
 
 TEST(Protocol_RoundTripAll) {
     {
-        MsgHello m { kProtocolVersion, "0.1.0", "3.240.1", "Alice" }, o;
+        MsgHello m { kProtocolVersion, "0.1.0", "3.240.1", "Alice", "825e69af287bf73bb352fb3af2741d1b" }, o;
         CHECK(Decode(Encode(m), o) && o.protocol == m.protocol && o.modVersion == "0.1.0" && o.gameVersion == "3.240.1" &&
-            o.playerName == "Alice");
+            o.playerName == "Alice" && o.reconnectKey == m.reconnectKey);
+
+        m.protocol = 28;
+        m.reconnectKey.clear();
+        CHECK(Decode(Encode(m), o) && o.protocol == 28 && o.reconnectKey.empty());
     }
     {
         MsgSceneInfo m, o;

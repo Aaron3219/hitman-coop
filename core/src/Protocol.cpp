@@ -215,10 +215,15 @@ void MsgHello::Write(ByteWriter& w) const {
     w.Str(modVersion);
     w.Str(gameVersion);
     w.Str(playerName);
+
+    if (!reconnectKey.empty())
+        w.Str(reconnectKey);
 }
 
 bool MsgHello::Read(ByteReader& r) {
-    return r.U32(protocol) && r.Str(modVersion, 64) && r.Str(gameVersion, 64) && r.Str(playerName, 64);
+    reconnectKey.clear();
+    return r.U32(protocol) && r.Str(modVersion, 64) && r.Str(gameVersion, 64) && r.Str(playerName, 64) &&
+        (r.AtEnd() || (r.Str(reconnectKey, kReconnectKeyLength) && reconnectKey.size() == kReconnectKeyLength));
 }
 
 void MsgWelcome::Write(ByteWriter& w) const {

@@ -20,7 +20,9 @@ namespace coop {
 //     join it (it would share NPCs by other rules), and updates itself.
 // 22: body handling has its own ordered state and position stream.
 // 23: the host restores mission state when the peer becomes ready.
-constexpr uint32_t kProtocolVersion = 28;
+// 29: the joining player can identify a previous connection after restarting.
+constexpr uint32_t kProtocolVersion = 29;
+constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;
@@ -136,6 +138,7 @@ struct MsgHello {
     std::string modVersion;
     std::string gameVersion;
     std::string playerName;
+    std::string reconnectKey;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
