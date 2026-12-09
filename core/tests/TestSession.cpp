@@ -2094,27 +2094,56 @@ TEST(Session_LateEquipmentSnapshotCannotUndoAnAttachmentChange) {
     d.Start();
     REQUIRE(d.StepUntilSynced(3.0));
 
-    MsgPlayerState s_Drawn;
-    s_Drawn.equipment[Equipment_RightHand] = "weapon";
-    s_Drawn.equipment[Equipment_LeftHand] = "item";
+    d.hostWorld.localEquipment[Equipment_RightHand] = { 7, "weapon", { { 0.2f, -0.3f, 1.f }, {} } };
+    d.hostWorld.localEquipment[Equipment_LeftHand] = { 9, "item", {} };
+    d.Step(0.35);
+    REQUIRE(d.clientWorld.remoteEquipment[Equipment_RightHand].id == 7);
+
+    // Packets for the hand are sent first and overtake the transition on the way.
     d.net->config.minLatency = d.net->config.maxLatency = 0.4;
-    d.host.SetLocalPlayerState(s_Drawn);
     d.Step(0.2);
-
-    auto s_Stowed = s_Drawn;
-    s_Stowed.equipment[Equipment_Back] = std::move(s_Stowed.equipment[Equipment_RightHand]);
-    s_Stowed.equipment[Equipment_RightHand].clear();
+    auto& s_Equipment = d.hostWorld.localEquipment;
+    s_Equipment[Equipment_Back] = { 7, "weapon", { { 0.f, 0.2f, 1.2f }, {} } };
+    s_Equipment[Equipment_RightHand] = {};
     d.net->config.minLatency = d.net->config.maxLatency = 0.01;
-    d.host.SetLocalPlayerState(s_Stowed);
-    d.Step(0.19);
-    auto s_Peer = d.client.Status();
-    REQUIRE(s_Peer.peerStateKnown && s_Peer.peerState.equipment == s_Stowed.equipment);
-    CHECK(s_Peer.peerState.equipmentEpoch == s_Peer.epoch);
+    d.Step(0.6);
+    CHECK(d.client.Status().stats.unreliableLate > 0);
+    CHECK(d.clientWorld.remoteEquipment[Equipment_Back].id == 7);
+    CHECK(d.clientWorld.remoteEquipment[Equipment_RightHand].id == 0);
+    CHECK(d.clientWorld.remoteEquipment[Equipment_LeftHand].id == 9);
 
-    d.Step(0.2);
-    s_Peer = d.client.Status();
-    CHECK(s_Peer.stats.unreliableLate > 0);
-    CHECK(s_Peer.peerState.equipment == s_Stowed.equipment);
+    s_Equipment[Equipment_Back] = {};
+    d.Step(0.5);
+    CHECK(d.clientWorld.remoteEquipment[Equipment_Back].id == 0);
+}
+
+TEST(Session_EquipmentAndWorldUpdatesKeepTheSameIdAcrossRepeatedDrops) {
+    Duo d(203);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.net->config = { 0.02, 0.10, 0.07, 0.10, false };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+
+    constexpr uint64_t c_Item = 0x5ca7;
+    constexpr char c_Repo[] = "1066917F-2E04-4C54-B8CB-55CB1DCC2F26";
+    auto& s_Hand = d.hostWorld.localEquipment[Equipment_RightHand];
+
+    for (int i = 0; i < 3; ++i) {
+        s_Hand = { c_Item, c_Repo, { { 0.3f, 0.f, 1.f }, {} } };
+        d.hostWorld.itemChanges.push_back({ c_Item, ItemFlag_Taken, {} });
+        d.Step(1.0);
+        REQUIRE(!d.clientWorld.peerItems.empty());
+        CHECK(d.clientWorld.peerItems.back().id == c_Item && d.clientWorld.peerItems.back().Taken());
+        CHECK(d.clientWorld.remoteEquipment[Equipment_RightHand].id == c_Item);
+
+        s_Hand = {};
+        d.hostWorld.itemChanges.push_back({ c_Item, 0, { { static_cast<float>(i), 2.f, 0.f }, {} }, c_Repo });
+        d.hostWorld.itemChanges.push_back({ c_Item, ItemFlag_Rest, { { static_cast<float>(i), 2.5f, 0.f }, {} } });
+        d.Step(1.0);
+        CHECK(d.clientWorld.peerItems.back().id == c_Item && (d.clientWorld.peerItems.back().flags & ItemFlag_Rest));
+        CHECK(d.clientWorld.remoteEquipment[Equipment_RightHand].id == 0);
+    }
 }
 
 TEST(Session_ItemChangesReachPeer) {

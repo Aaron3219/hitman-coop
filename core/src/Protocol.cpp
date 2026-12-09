@@ -296,10 +296,61 @@ void MsgAvatarState::Write(ByteWriter& w) const {
     w.U32(epoch);
     w.U32(timeMs);
     WriteTransform(w, xf);
+
+    static_assert(Equipment_Count <= 8);
+    uint8_t s_Mask = 0;
+    for (size_t i = 0; i < equipment.size(); ++i)
+        if (equipment[i].id)
+            s_Mask |= static_cast<uint8_t>(1u << i);
+
+    w.U8(s_Mask);
+    for (const auto& s_Item : equipment) {
+        if (s_Item.id) {
+            w.U64(s_Item.id);
+            w.Str(s_Item.repositoryId);
+            WriteTransform(w, s_Item.relative);
+        }
+    }
 }
 
 bool MsgAvatarState::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U32(timeMs) && ReadTransform(r, xf);
+    uint8_t s_Mask = 0;
+    if (!r.U32(epoch) || !r.U32(timeMs) || !ReadTransform(r, xf) || !r.U8(s_Mask) || s_Mask >= (1u << Equipment_Count))
+        return false;
+
+    equipment = {};
+    for (size_t i = 0; i < equipment.size(); ++i) {
+        if (!(s_Mask & (1u << i)))
+            continue;
+
+        auto& s_Item = equipment[i];
+        if (!r.U64(s_Item.id) || !s_Item.id || !r.Str(s_Item.repositoryId, 64) || s_Item.repositoryId.empty() ||
+            !ReadTransform(r, s_Item.relative) || Length(s_Item.relative.pos) > 5.f)
+            return false;
+
+        for (size_t j = 0; j < i; ++j)
+            if (equipment[j].id == s_Item.id)
+                return false;
+    }
+
+    return true;
+}
+
+MsgAvatarState Lerp(const MsgAvatarState& p_From, const MsgAvatarState& p_To, float p_T) {
+    if (p_T >= 1.f)
+        return p_To;
+
+    MsgAvatarState s_Result = p_From;
+    s_Result.xf = Lerp(p_From.xf, p_To.xf, p_T);
+    for (auto& s_Item : s_Result.equipment) {
+        if (!s_Item.id)
+            continue;
+
+        const auto s_Next = std::ranges::find(p_To.equipment, s_Item.id, &EquipmentItem::id);
+        if (s_Next != p_To.equipment.end() && s_Next->repositoryId == s_Item.repositoryId)
+            s_Item.relative = Lerp(s_Item.relative, s_Next->relative, p_T);
+    }
+    return s_Result;
 }
 
 void MsgVictimPose::Write(ByteWriter& w) const {
@@ -620,9 +671,6 @@ void MsgPlayerState::Write(ByteWriter& w) const {
              stats.bodiesFound, stats.recorded, stats.challenges })
         w.U16(s_Value);
 
-    w.U32(equipmentEpoch);
-    for (const auto& s_Item : equipment)
-        w.Str(s_Item);
 }
 
 bool MsgPlayerState::Read(ByteReader& r) {
@@ -632,12 +680,6 @@ bool MsgPlayerState::Read(ByteReader& r) {
     for (uint16_t* s_Value : { &stats.kills, &stats.targets, &stats.knockouts, &stats.nonTargetKills, &stats.spotted,
              &stats.bodiesFound, &stats.recorded, &stats.challenges })
         if (!r.U16(*s_Value))
-            return false;
-
-    if (!r.U32(equipmentEpoch))
-        return false;
-    for (auto& s_Item : equipment)
-        if (!r.Str(s_Item, 64))
             return false;
 
     if ((flags & ~(PlayerFlag_Trespassing | PlayerFlag_EvidenceGone | PlayerFlag_Away)) || threat >= Threat_Count || menu > 32 || colour > 0xFFFFFF)

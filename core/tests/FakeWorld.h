@@ -51,8 +51,12 @@ public:
 
     void HideRemoteAvatar() override {
         remoteShown = false;
+        remoteEquipment = {};
         ++remoteHides;
     }
+
+    coop::Equipment GetLocalEquipment(const coop::Transform&) const override { return localEquipment; }
+    void ShowRemoteEquipment(const coop::Transform&, const coop::Equipment& p_Equipment) override { remoteEquipment = p_Equipment; }
 
     bool GetLocalPose(coop::Pose& p_Out) override {
         if (!inScene || pose.rotations.empty())
@@ -262,6 +266,8 @@ public:
     coop::Transform remoteXf;
     coop::OutfitDesc remoteOutfit;
     coop::Pose pose;
+    coop::Equipment localEquipment;
+    coop::Equipment remoteEquipment;
     coop::Pose remotePose;
     int remotePoses = 0;
 

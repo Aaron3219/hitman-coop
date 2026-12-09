@@ -194,14 +194,7 @@ TEST(Protocol_RoundTripAll) {
         m.stats.challenges = 65535;
         m.colour = 0x3080FF;
         m.flags |= PlayerFlag_Away;
-        m.equipmentEpoch = 5;
-        m.equipment[Equipment_RightHand] = "73875794-5A86-410E-84A4-1B5B2F7E5A54";
-        m.equipment[Equipment_LeftHand] = "E2CA3A04-15D2-43CB-8F98-B8757E421D04";
-        m.equipment[Equipment_Back] = "5CC4D1EA-B4FA-4667-BA3A-B6E859F03059";
         CHECK(Decode(Encode(m), o) && o == m);
-        m.equipment[Equipment_Rifle] = std::string(65, 'x'); // longer than any repository id
-        CHECK(!Decode(Encode(m), o));
-        m.equipment[Equipment_Rifle].clear();
         m.colour = 0x1000000;
         CHECK(!Decode(Encode(m), o));
         m.colour = 0;
@@ -488,6 +481,31 @@ TEST(BodyHandling_GameConfirmsAHideAfterTheBodyIsAlreadySettled) {
     sample.phase = BodyPhase::Dumping;
     CHECK(!handling.Observe(sample, 2.0));
     CHECK(handling.Latest().phase == BodyPhase::Hidden && handling.Latest().dead);
+}
+
+TEST(Equipment_AvatarPlaybackKeepsTheSameItemThroughAHandToBackMove) {
+    MsgAvatarState s_Hand, s_Back, s_RoundTrip;
+    s_Hand.equipment[Equipment_RightHand] = { 7, "weapon", { { 1.f, 0.f, 1.f }, {} } };
+    s_Hand.equipment[Equipment_LeftHand] = { 9, "item", { { -1.f, 0.f, 1.f }, {} } };
+    s_Back.equipment[Equipment_Back] = { 7, "weapon", { { 0.f, 1.f, 1.f }, {} } };
+
+    REQUIRE(Decode(Encode(s_Back), s_RoundTrip));
+    CHECK(s_RoundTrip.equipment[Equipment_Back].id == 7);
+    CHECK(s_RoundTrip.equipment[Equipment_Back].repositoryId == "weapon");
+    CHECK(s_RoundTrip.equipment[Equipment_RightHand].id == 0);
+
+    const auto s_Between = Lerp(s_Hand, s_Back, 0.5f);
+    CHECK(s_Between.equipment[Equipment_RightHand].id == 7);
+    CHECK(Distance(s_Between.equipment[Equipment_RightHand].relative.pos, { 0.5f, 0.5f, 1.f }) < 0.01f);
+    CHECK(s_Between.equipment[Equipment_LeftHand].id == 9);
+    CHECK(Lerp(s_Hand, s_Back, 1.f).equipment[Equipment_Back].id == 7);
+    CHECK(Lerp(s_Hand, s_Back, 1.f).equipment[Equipment_LeftHand].id == 0);
+
+    s_Back.equipment[Equipment_Rifle] = s_Back.equipment[Equipment_Back];
+    CHECK(!Decode(Encode(s_Back), s_RoundTrip));
+    s_Back.equipment[Equipment_Rifle] = {};
+    s_Back.equipment[Equipment_Back].relative.pos.z = 8.f;
+    CHECK(!Decode(Encode(s_Back), s_RoundTrip));
 }
 
 TEST(Protocol_RejectsAbsurdPositions) {

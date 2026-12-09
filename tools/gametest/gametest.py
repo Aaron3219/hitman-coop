@@ -818,20 +818,40 @@ def scenario_extras(g, r, ctx):
                 request or handled or "stand-in command result missing")
         g.command(f"standinitem {attach} 0 off")
 
-    # Items for the stand-in: given, taken, given again, hand and back (the 0.13.95 rifle crash was
-    # the second give after a take). What 47 has on him is used.
-    for i in range(4):
-        g.command("standinitem 0 1 mine")
-        time.sleep(2.5)
-        g.command("standinitem 3 1 mine")
-        time.sleep(2.5)
-        g.command("standinitem 0 1 off")
-        g.command("standinitem 3 1 off")
-        time.sleep(1.0)
-    held = [l for l in g.log()[start:] if "stand-in" in l]
-    r.metrics["stand-in items"] = [l.split("| ", 1)[-1][:90] for l in held[-4:]]
-    r.check("the stand-in is given and relieved of items again and again without a crash", g.running() and
-            sum("in the stand-in's hand" in l or "on the stand-in's back" in l for l in held) >= 4 and not any("faulted" in l for l in held), len(held))
+    partner = ctx["partner"]
+    repo = "1A11A060-358C-4054-98EC-D3491AF1D7C6"
+
+    def model_id(pattern):
+        deadline = time.monotonic() + 8
+        while g.running() and time.monotonic() < deadline:
+            since = len(g.log())
+            g.command("standinitem status")
+            line = g.wait_log(pattern, 1, since)
+            if line:
+                return re.search(pattern, line).group(1)
+        return None
+
+    partner.send(f"hold {repo}")
+    hand = model_id(rf"{repo} slot 0 entity (\d+) visible 1 pickup 0")
+    partner.send(f"hold back {repo}")
+    back = model_id(rf"{repo} slot 3 entity (\d+) visible 1 pickup 0")
+    r.check("hand to back keeps one visible, non-interactive model", hand is not None and back == hand, (hand, back))
+
+    partner.send(f"dropitem {repo}")
+    loose = model_id(r"world 1 entity (\d+) visible 1 pickup 1")
+    parked = model_id(rf"{repo} slot -1 entity (\d+) visible 0 pickup 0")
+    r.check("dropping leaves the world item as the visible, pickable model", loose is not None and parked == hand, (loose, parked))
+
+    partner.send("takeitem")
+    retired = model_id(r"world 1 entity (\d+) visible 0 pickup 0")
+    partner.send(f"hold {repo}")
+    redrawn = model_id(rf"{repo} slot 0 entity (\d+) visible 1 pickup 0")
+    r.check("picking up hides the world model and reuses the visible hand model",
+            loose is not None and retired == loose and hand is not None and redrawn == hand, (loose, retired, hand, redrawn))
+    partner.send(f"dropitem {repo}")
+    redropped = model_id(r"world 1 entity (\d+) visible 1 pickup 1")
+    r.check("dropping again reuses the same pickable world model", loose is not None and redropped == loose, (loose, redropped))
+    partner.send("takeitem")
 
     # The flight recorder: holds the detail the log leaves out, and saves.
     g.command("blackbox")
@@ -841,12 +861,6 @@ def scenario_extras(g, r, ctx):
     cats = {l[26:36].strip() for l in lines if len(l) > 38}
     r.metrics["flight recorder"] = f"{len(lines)} lines, categories {sorted(cats)[:14]}"
     r.check("the flight recorder saves, with more than the log has", len(lines) > 100 and {"standin", "npctable"} <= cats, sorted(cats)[:12])
-    stale = [l for l in lines if "stale refs cleared" in l]
-    cleared = [numbers(l, r"\((-?\d+) stale refs cleared") for l in stale]
-    r.metrics["stale item references cleared"] = [int(c[0]) for c in cleared if c][:8]
-    # (Usually the game lets go of everything itself, and there is nothing left to clear: 0.)
-    r.check("taking an item from the stand-in looks through what the game still holds of it (its memory as expected)",
-            len(cleared) > 0 and all(c and c[0] >= 0 for c in cleared), stale[:2])
 
     # The level's interactions, for the script sync, and NPCs by repository id.
     s0 = len(g.log())

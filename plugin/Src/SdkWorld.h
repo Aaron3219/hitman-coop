@@ -222,6 +222,7 @@ public:
     // Called by the plugin.
     void OnSceneLoading(const coop::SceneDesc& p_Scene);
     void OnSceneCleared(bool p_TraceLifetime);
+    void ForgetItemEntity(const ZEntityRef& p_Entity);
     void TraceSceneLifetime(const char* p_Phase) const;
 
     // Polls whether the local 47 now exists. Returns true on the frame the mission becomes playable.
@@ -473,22 +474,10 @@ public:
     std::string ItemSyncTest() const;
     // The game set an actor's outfit (ZActor_SetOutfit, hooked): a body's, told to the partner.
     void OnActorOutfitSet(ZActor* p_Actor, ZGlobalOutfitKit* p_Kit, int32_t p_Charset, int32_t p_Variation, bool p_Nude);
-    void SetPartnerEquipment(const coop::Equipment& p_Equipment);
-    const coop::Equipment& LocalEquipment() const;
+    coop::Equipment GetLocalEquipment(const coop::Transform& p_Avatar) const override;
+    void ShowRemoteEquipment(const coop::Transform& p_Avatar, const coop::Equipment& p_Equipment) override;
     std::string HeldItemsTest() const;
     std::string StandInItemTest(const std::string& p_Arg);
-    // One cosmetic copy at each native attachment point.
-    struct StandInSlot {
-        std::string wanted;
-        std::string shown; // what it carries, or was asked for (ticket pending)
-        TEntityRef<IItem> item;
-        uint32_t ticket = 0;
-        double askedAt = -1.0;
-        double failedAt = -100.0;
-        std::string failedFor;
-        std::optional<bool> weaponOverride;
-    };
-    std::array<StandInSlot, coop::Equipment_Count> m_StandInSlots;
     // Where each puppet was last put (see SetNpcTransform), for the pose hook's world pins.
     struct NpcPin {
         void* animator = nullptr;
@@ -606,15 +595,26 @@ public:
     double m_NextNpcTable = 0.0;
     void NoteNpcTable();
     void FlushNpcPins();
-    bool m_StandInItemsOff = false; // the game faulted attaching one: none until the next mission
-    double m_StandInChangedAt = -100.0; // the stand-in last shown, hidden or given an item (see UpdateRestart)
-    int ForgetStandInItem(const ZEntityRef& p_Item);
-    void UpdateStandInItem();
-    void UpdateStandInSlot(size_t p_Index);
-    void DropStandInItem(StandInSlot& p_Slot);
+    struct StandInItem {
+        uint64_t id = 0;
+        std::string repositoryId;
+        ZEntityRef entity;
+        std::optional<uint32_t> ticket;
+        double retryAt = 0.0;
+        bool shown = false;
+    };
+    void UpdateStandInItems();
+    void RequestStandInItem(StandInItem& p_Model);
     void OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item);
+    double m_StandInChangedAt = -100.0;
+    coop::Transform m_EquipmentAvatar;
+    coop::Equipment m_PartnerEquipment;
+    std::optional<coop::Equipment> m_TestEquipment;
+    std::vector<StandInItem> m_StandInItems;
+    std::vector<std::pair<uint32_t, ZEntityRef>> m_ReadyStandInItems;
+    std::unordered_set<const void*> m_StandInItemRefs;
     mutable double m_NextEquipmentRead = 0.0;
-    mutable coop::Equipment m_LocalEquipment;
+    mutable coop::Equipment m_EquipmentFallback;
     uint64_t m_ItemTestId = 0;
     coop::Transform m_ItemTestXf;
     // True for an event about an NPC we killed only to mirror the partner's game.
@@ -781,27 +781,28 @@ private:
     bool m_ItemKeysReady = false;
     uint64_t ItemKeyOf(const ZEntityRef& p_Ref) const;
     template <class F>
-    void ForEachItem(F&& p_Do, bool p_All = false) const;
+    void ForEachItem(F&& p_Do) const;
+    uint64_t WorldItemId(const ZEntityRef& p_Ref) const;
     // Placed items within reach of our 47 at the last scan: one gone from the world since (picked
     // up into a stack, used up) was taken by us.
     std::unordered_map<uint64_t, std::string> m_NearItems;
-    // Our own items that the partner's game doesn't have (our loadout's, thrown ones): told with
-    // their repository id when we let go of them, so a copy appears there.
-    std::unordered_set<uint64_t> m_DynamicTold;
+    // Items we put into the shared world, until someone picks them up or they are consumed.
+    std::unordered_set<uint64_t> m_LocalDrops;
     // Copies of the partner's such items, by the partner's id for them.
     struct ItemCopy {
-        uint32_t ticket = 0; // the game making it (as the stand-in's own items are made)
+        std::optional<uint32_t> ticket;
         ZEntityRef item;
-        coop::Transform xf;
-        std::string repo;
+        coop::ItemChange placement;
         double askedAt = 0.0;
         bool hidden = false;
+        bool released = false;
     };
     std::unordered_map<uint64_t, ItemCopy> m_Copies;
     void OnCopyCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item);
     std::unordered_map<const void*, uint64_t> m_CopyByItem;
     void UpdateCopies();
-    void RemoveCopy(uint64_t p_Id);
+    void UpdateWorldCopy(ItemCopy& p_Copy, bool p_VisibilityChanged);
+    std::vector<std::pair<uint32_t, ZEntityRef>> m_ReadyWorldItems;
     std::string ItemRepository(const class ZHM5Item* p_Item) const;
 
     // The stand-in's skeleton against the partner's pose, after each outfit change.

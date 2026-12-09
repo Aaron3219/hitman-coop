@@ -101,6 +101,7 @@ private:
 
     DECLARE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext*, SSceneInitParameters&);
     DECLARE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext*, bool p_FullyUnloadScene);
+    DECLARE_PLUGIN_DETOUR(HitmanCoop, void, OnDeleteEntity, ZEntityManager*, const ZEntityRef&, const SExternalReferences&);
     DECLARE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data);
     DECLARE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalInputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data);
     // Our mission restarted (or a save of it loaded): the partner's restarts too.
@@ -128,7 +129,6 @@ private:
     DECLARE_PLUGIN_DETOUR(HitmanCoop, bool, OnTryOpenMenu, ZGameUIManagerEntity* th, EGameUIMenu p_Menu, bool p_Force);
     std::atomic<int> m_LevelState { -1 };
     int m_LevelStateTold = -1;
-    coop::Equipment m_PartnerEquipment;
     std::atomic<int> m_LastMenu { -1 };
     void UpdateLoadStage(double p_Now);
     // Our game's window in front or not (the game's own notice): the partner sees us as away.

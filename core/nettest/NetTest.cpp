@@ -656,11 +656,26 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
             Log("Away (tabbed out), colour green.");
         }
         else if (p_Command.rfind("hold", 0) == 0) {
-            // hold <repository id>: the bot's 47 has that item in hand (the host's stand-in should too).
-            MsgPlayerState s_State;
-            s_State.equipment[Equipment_RightHand] = p_Command.size() > 5 ? p_Command.substr(5) : std::string();
-            s_Session.SetLocalPlayerState(s_State);
-            Log("Holding '%s'.", s_State.equipment[Equipment_RightHand].c_str());
+            // hold <repository id>, or hold back <repository id>.
+            std::string s_Repo = p_Command.size() > 5 ? p_Command.substr(5) : std::string();
+            const bool s_Back = s_Repo.starts_with("back ");
+            if (s_Back)
+                s_Repo.erase(0, 5);
+
+            s_World.localEquipment = {};
+            if (!s_Repo.empty())
+                s_World.localEquipment[s_Back ? Equipment_Back : Equipment_RightHand] = {
+                    1, s_Repo, { { 0.25f, s_Back ? 0.2f : -0.3f, 1.15f }, {} }
+                };
+            Log("Holding '%s'.", s_Repo.c_str());
+        }
+        else if (p_Command.starts_with("dropitem ")) {
+            s_World.localEquipment = {};
+            const coop::Transform s_DropPose { s_World.player.pos + coop::Vec3 { 0.2f, 0.f, 0.1f }, {} };
+            s_World.itemChanges.push_back({ 1, ItemFlag_Rest, s_DropPose, p_Command.substr(9) });
+        }
+        else if (p_Command == "takeitem") {
+            s_World.itemChanges.push_back({ 1, ItemFlag_Taken, {} });
         }
         else if (p_Command == "ping") {
             s_Session.SendMissionEvent("Coop_Ping", "");
@@ -1011,7 +1026,7 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
                 const auto& s_S = s_LastHostState;
                 Log("Host state: threat %u, menu %u, trespassing %d, kills %u (targets %u), knocked out %u, spotted %u, bodies %u, challenges %u, in hand '%s'",
                     s_S.threat, s_S.menu, (s_S.flags & PlayerFlag_Trespassing) ? 1 : 0, s_S.stats.kills, s_S.stats.targets,
-                    s_S.stats.knockouts, s_S.stats.spotted, s_S.stats.bodiesFound, s_S.stats.challenges, s_S.equipment[Equipment_RightHand].c_str());
+                    s_S.stats.knockouts, s_S.stats.spotted, s_S.stats.bodiesFound, s_S.stats.challenges, s_World.remoteEquipment[Equipment_RightHand].repositoryId.c_str());
             }
 
             const uint8_t s_Stage = s_Status.peerBusy ? s_Status.peerBusyStage : static_cast<uint8_t>(LoadStage_None);

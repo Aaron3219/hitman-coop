@@ -235,17 +235,21 @@ void SdkWorld::OnSceneCleared(bool p_TraceLifetime) {
     // Copies of the partner's items, and the stand-in's, are the scene's: freed with it.
     m_Copies.clear();
     m_CopyByItem.clear();
-    m_DynamicTold.clear();
+    m_LocalDrops.clear();
+    m_ReadyWorldItems.clear();
     m_NearItems.clear();
     m_ItemKeys.clear();
     m_SceneItemKeys.clear();
     m_ItemKeysReady = false;
     m_PendingBodyOutfits.clear();
     m_PendingSharedKills.clear();
-    m_StandInSlots = {};
-    m_LocalEquipment = {};
+    m_PartnerEquipment = {};
+    m_TestEquipment.reset();
+    m_StandInItems.clear();
+    m_StandInItemRefs.clear();
+    m_ReadyStandInItems.clear();
+    m_EquipmentFallback = {};
     m_NextEquipmentRead = 0.0;
-    m_StandInItemsOff = false;
     WorldScript::Clear();
     MissionPresence::ClearScene();
     m_Presence.clear();
@@ -1378,7 +1382,8 @@ void SdkWorld::UpdatePoses() {
     void* s_Source = nullptr;
     void* s_Target = nullptr;
 
-    UpdateStandInItem();
+    UpdateCopies();
+    UpdateStandInItems();
     FlushNpcPins();
     NoteNpcTable();
 
@@ -2900,6 +2905,8 @@ void SdkWorld::ShowRemoteAvatar(const coop::Transform& p_Xf) {
 }
 
 void SdkWorld::HideRemoteAvatar() {
+    m_PartnerEquipment = {};
+    m_TestEquipment.reset();
     if (!m_Partner || m_PartnerHidden)
         return;
 
@@ -3772,29 +3779,54 @@ struct Owner47 {
     bool Has(const ZEntityRef& p_Owner) const { return Which(p_Owner) >= 0; }
 };
 
-// Hidden: invisible and can't be picked up. Shown: both back.
+bool ItemModelVisible(const ZSpatialEntity* p_Model) {
+    return p_Model && p_Model->m_bVisible && !p_Model->m_bParentHidden;
+}
+
+ZSpatialEntity* ItemModel(const ZHM5Item& p_Item) {
+    auto* s_Primary = p_Item.m_rGeomentity.m_pInterfaceRef;
+    auto* s_Other = p_Item.m_pGeomEntity.m_pInterfaceRef;
+    return s_Other && (!s_Primary || (!ItemModelVisible(s_Primary) && ItemModelVisible(s_Other))) ? s_Other : s_Primary;
+}
+
+bool ItemInPhysicsWorld(const ZHM5Item& p_Item) {
+    const auto& s_Switch = p_Item.m_rItemInPhysicsWorld.m_entityRef;
+    return s_Switch && s_Switch.GetProperty<bool>("m_bValue").Get();
+}
+
+void SetItemGeometryVisible(const ZHM5Item& p_Item, bool p_Visible) {
+    if (ZEntityRef s_Visible = p_Item.m_rItemVisible.m_entityRef)
+        s_Visible.SetProperty("m_bValue", p_Visible);
+
+    ZEntityRef s_Geometry = p_Item.m_rGeomentity.m_entityRef;
+    ZEntityRef s_Other = p_Item.m_pGeomEntity.m_entityRef;
+    if (s_Geometry)
+        s_Geometry.SetProperty("m_bVisible", p_Visible);
+
+    if (s_Other && s_Other != s_Geometry)
+        s_Other.SetProperty("m_bVisible", p_Visible);
+}
+
+void SetItemPresentation(const ZHM5Item& p_Item, ZEntityRef p_Ref, bool p_Visible) {
+    if (p_Ref)
+        p_Ref.SetProperty("m_bVisible", p_Visible);
+    SetItemGeometryVisible(p_Item, p_Visible);
+}
+
+void SetItemPickup(const ZHM5Item& p_Item, const ZEntityRef& p_Ref, bool p_Enabled) {
+    if (ZEntityRef s_Pickup = p_Item.m_rItemPickupEnabled.m_entityRef)
+        s_Pickup.SetProperty("m_bValue", p_Enabled);
+
+    if (p_Ref)
+        p_Ref.SignalInputPin(ZString(std::string_view(p_Enabled ? "EnablePickup" : "DisablePickup")));
+}
+
 void SetItemShown(ZHM5Item* p_Item, ZEntityRef p_Ref, bool p_Shown) {
-    if (p_Item->m_rGeomentity.m_entityRef)
-        p_Item->m_rGeomentity.m_entityRef.SetProperty("m_bVisible", p_Shown);
-
-    // Some items are drawn through their other geometry reference, or this switch rather than
-    // their geometry (players saw the ones on the table at the start of Freeform Training stay
-    // after the partner took them).
-    if (p_Item->m_pGeomEntity.m_entityRef && p_Item->m_pGeomEntity.m_entityRef != p_Item->m_rGeomentity.m_entityRef)
-        p_Item->m_pGeomEntity.m_entityRef.SetProperty("m_bVisible", p_Shown);
-
-    if (p_Item->m_rItemVisible.m_entityRef)
-        p_Item->m_rItemVisible.m_entityRef.SetProperty("m_bValue", p_Shown);
-
-    if (p_Item->m_rItemPickupEnabled.m_entityRef)
-        p_Item->m_rItemPickupEnabled.m_entityRef.SetProperty("m_bValue", p_Shown);
-
-    // And the item itself, where it has the switch (a no-op where it hasn't).
-    if (p_Ref) {
-        p_Ref.SetProperty("m_bVisible", p_Shown);
+    if (p_Ref)
         p_Ref.SignalInputPin(ZString(std::string_view(p_Shown ? "MakeVisible" : "MakeInvisible")));
-        p_Ref.SignalInputPin(ZString(std::string_view(p_Shown ? "EnablePickup" : "DisablePickup")));
-    }
+
+    SetItemPresentation(*p_Item, p_Ref, p_Shown);
+    SetItemPickup(*p_Item, p_Ref, p_Shown);
 }
 
 uint64_t Mix(uint64_t p_A, uint64_t p_B) {
@@ -4000,7 +4032,7 @@ void SdkWorld::HidePeerQuestItem(const ZRepositoryID& p_Id, uint64_t p_Spawner) 
         s_Only = p_Item;
         s_OnlyRef = p_Ref;
         s_OnlyId = p_WorldId;
-    }, true);
+    });
 
     if (!s_Spawner && s_Only && !s_Ambiguous)
         s_Hide(s_OnlyId, s_Only, s_OnlyRef);
@@ -4113,58 +4145,43 @@ uint64_t SdkWorld::ItemKeyOf(const ZEntityRef& p_Ref) const {
     return s_Repo && *s_Repo == s_Item->m_pItemConfigDescriptor->m_ItemID ? PlacedItemKey(s_Spawner->second) : 0;
 }
 
-// Every item in the world, with the id both games know it by: a placed item's key, the partner's
-// id for a copy of their item, else its own entity id when that is unique (our loadout, thrown
-// items). p_All: also items whose id says nothing to the partner (for what only we look at).
+uint64_t SdkWorld::WorldItemId(const ZEntityRef& p_Ref) const {
+    if (const auto s_Copy = m_CopyByItem.find(p_Ref.m_pObj); s_Copy != m_CopyByItem.end())
+        return s_Copy->second;
+
+    if (const uint64_t s_Placed = ItemKeyOf(p_Ref))
+        return s_Placed;
+
+    // Templates can reuse the same entity ID for multiple instances.
+    return DynamicItemKey(Mix(p_Ref->GetType()->m_nEntityID, reinterpret_cast<uintptr_t>(p_Ref.m_pObj)));
+}
+
 template <class F>
-void SdkWorld::ForEachItem(F&& p_Do, bool p_All) const {
+void SdkWorld::ForEachItem(F&& p_Do) const {
     const ItemList s_Items = WorldItems();
-
-    if (!s_Items.begin)
-        return;
-
-    std::unordered_map<uint64_t, int> s_Count;
-    for (auto* s_Entry = s_Items.begin; s_Entry != s_Items.end; ++s_Entry)
-        if (ItemUsable(*s_Entry) && !m_ItemKeys.contains(s_Entry->m_entityRef.m_pObj))
-            ++s_Count[s_Entry->m_entityRef->GetType()->m_nEntityID];
-
-    for (auto* s_It = s_Items.begin; s_It != s_Items.end; ++s_It) {
-        const auto& s_Entry = *s_It;
-
-        if (!ItemUsable(s_Entry))
+    for (auto* s_Entry = s_Items.begin; s_Entry != s_Items.end; ++s_Entry) {
+        const auto& s_Ref = s_Entry->m_entityRef;
+        if (m_StandInItemRefs.contains(s_Ref.m_pObj) || !ItemUsable(*s_Entry))
             continue;
 
-        uint64_t s_Id = 0;
-
-        if (const auto s_Copy = m_CopyByItem.find(s_Entry.m_entityRef.m_pObj); s_Copy != m_CopyByItem.end())
-            s_Id = s_Copy->second;
-        else if (const uint64_t s_Key = ItemKeyOf(s_Entry.m_entityRef))
-            s_Id = s_Key;
-        else {
-            s_Id = s_Entry.m_entityRef->GetType()->m_nEntityID;
-
-            if (s_Count[s_Id] != 1 && !p_All)
-                continue;
-
-            // Both players can start with the same loadout and the same generated engine IDs.
-            s_Id = DynamicItemKey(s_Id);
-        }
-
-        if (auto* s_Item = s_Entry.m_entityRef.QueryInterface<ZHM5Item>())
-            p_Do(s_Id, s_Item, s_Entry.m_entityRef);
+        if (auto* s_Item = s_Ref.QueryInterface<ZHM5Item>())
+            p_Do(WorldItemId(s_Ref), s_Item, s_Ref);
     }
 }
 
 ZHM5Item* SdkWorld::FindItem(uint64_t p_Id, ZEntityRef& p_Ref) const {
-    ZHM5Item* s_Found = nullptr;
+    if (const auto s_Copy = m_Copies.find(p_Id); s_Copy != m_Copies.end() && s_Copy->second.item) {
+        p_Ref = s_Copy->second.item;
+        return p_Ref.QueryInterface<ZHM5Item>();
+    }
 
+    ZHM5Item* s_Found = nullptr;
     ForEachItem([&](uint64_t p_ItemId, ZHM5Item* p_Item, const ZEntityRef& p_ItemRef) {
         if (!s_Found && p_ItemId == p_Id) {
             s_Found = p_Item;
             p_Ref = p_ItemRef;
         }
     });
-
     return s_Found;
 }
 
@@ -4183,11 +4200,10 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
     HoldPinnedItems();
     CollectDoorChanges(p_Out);
     RetryPeerBodyOutfits();
-    UpdateCopies();
 
     // Items wait for their keys (found with the doors, a few seconds in): before that both games
     // would name them differently.
-    if (!m_ItemKeysReady)
+    if (!m_ItemKeysReady || !WorldItems().begin)
         return;
 
     const Owner47 s_Owner;
@@ -4197,14 +4213,14 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
     if (s_Owner.refs.empty() || !GetLocalAvatar(s_Local))
         return;
 
-    for (const uint64_t s_Id : m_SpawnerPickups) {
-        if (!m_PeerHeldItems.contains(s_Id) && (!m_Items.contains(s_Id) || !m_Items.at(s_Id).ours)) {
-            m_Items.erase(s_Id);
-            p_Out.push_back({ s_Id, coop::ItemFlag_Taken, {} });
-        }
-    }
-
-    m_SpawnerPickups.clear();
+    const auto s_Carried = GetLocalEquipment(s_Local);
+    std::unordered_set<uint64_t> s_Taken;
+    const auto s_Take = [&](uint64_t p_Id) {
+        m_LocalDrops.erase(p_Id);
+        m_PinnedItems.erase(p_Id);
+        if (s_Taken.insert(p_Id).second)
+            p_Out.push_back({ p_Id, coop::ItemFlag_Taken, {} });
+    };
 
     std::unordered_set<uint64_t> s_Present;
     std::unordered_map<uint64_t, std::string> s_Near;
@@ -4212,19 +4228,21 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
     ForEachItem([&](uint64_t p_Id, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
         s_Present.insert(p_Id);
 
-        if (m_PeerHeldItems.contains(p_Id)) {
-            if (!s_Owner.Has(p_Item->m_pOwner) && m_HiddenItemObjects[p_Id] != p_Ref.m_pObj) {
+        const bool s_Ours = s_Owner.Has(p_Item->m_pOwner) ||
+            std::ranges::find(s_Carried, p_Id, &coop::EquipmentItem::id) != s_Carried.end();
+        const auto s_Copy = m_Copies.find(p_Id);
+        const bool s_ExtraOriginal = s_Copy != m_Copies.end() && s_Copy->second.item && s_Copy->second.item != p_Ref;
+        if (!s_Ours && (m_PeerHeldItems.contains(p_Id) || s_ExtraOriginal)) {
+            if (m_HiddenItemObjects[p_Id] != p_Ref.m_pObj || ItemModelVisible(ItemModel(*p_Item))) {
                 SetItemShown(p_Item, p_Ref, false);
                 m_HiddenItemObjects[p_Id] = p_Ref.m_pObj;
             }
-
             return;
         }
 
         if (m_SceneItemKeys.contains(p_Id))
             m_ItemKeys.try_emplace(p_Ref.m_pObj, p_Id);
 
-        const bool s_Ours = s_Owner.Has(p_Item->m_pOwner);
         auto s_It = m_Items.find(p_Id);
         const bool s_NewlyHeld = s_Ours && (s_It == m_Items.end() || !s_It->second.ours);
 
@@ -4245,8 +4263,8 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
         if (s_NewlyHeld) {
             m_Items[p_Id] = { true, 0.0, {} };
 
-            if (m_SceneItemKeys.contains(p_Id) || m_Copies.contains(p_Id) || m_WorldItems.contains(p_Id))
-                p_Out.push_back({ p_Id, coop::ItemFlag_Taken, {} });
+            if (m_SceneItemKeys.contains(p_Id) || m_Copies.contains(p_Id) || m_WorldItems.contains(p_Id) || m_LocalDrops.contains(p_Id))
+                s_Take(p_Id);
 
             if (m_Trace && m_SceneItemKeys.contains(p_Id))
                 m_Trace("item: " + ItemRepository(p_Item) + " taken by us, told to the partner");
@@ -4263,12 +4281,12 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
 
         // A placed item lying within reach, nobody's: watched, in case it is gone next time.
         // (Placed items name their spawner as their owner.)
-        const bool s_Loose = !p_Item->m_pOwner || p_Item->m_pOwner.m_pObj == p_Item->m_rSpawner.m_pObj;
+        const bool s_Loose = ItemInPhysicsWorld(*p_Item) || !p_Item->m_pOwner || p_Item->m_pOwner == p_Item->m_rSpawner;
 
         if (!s_Ours && s_Loose && m_SceneItemKeys.contains(p_Id) && coop::Distance(s_Xf.pos, s_Local.pos) < 2.5f)
             s_Near[p_Id] = coop::GameEvents::NormalizeRepositoryId(ItemRepository(p_Item));
 
-        if (s_Ours || s_It == m_Items.end())
+        if (s_Ours || !s_Loose || s_It == m_Items.end())
             return;
 
         auto& s_Tracked = s_It->second;
@@ -4280,16 +4298,8 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
             s_Tracked = { false, m_Now + 4.0, s_Xf };
             s_Tracked.from = s_Tracked.last = s_Xf.pos;
 
-            coop::ItemChange s_Drop { p_Id, 0, s_Xf };
-
-            if (!m_SceneItemKeys.contains(p_Id)) {
-                s_Drop.repositoryId = ItemRepository(p_Item);
-
-                if (!s_Drop.repositoryId.empty())
-                    m_DynamicTold.insert(p_Id);
-            }
-
-            p_Out.push_back(std::move(s_Drop));
+            m_LocalDrops.insert(p_Id);
+            p_Out.push_back({ p_Id, 0, s_Xf, ItemRepository(p_Item) });
             return;
         }
 
@@ -4328,14 +4338,19 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
 
     m_QuestInventoryScanned |= s_RepositoryReady;
 
+    // An authored pickup can remove the item outright. Inventory scans handle surviving items.
+    for (const uint64_t s_Id : m_SpawnerPickups)
+        if (!s_Present.contains(s_Id) && !m_PeerHeldItems.contains(s_Id))
+            s_Take(s_Id);
+    m_SpawnerPickups.clear();
+
     // Placed items that were within reach and are gone from the world now: our 47 took them in a
     // way that leaves no item (coins into a stack, say), or used them up. Taken for the partner too.
     for (const auto& [s_Id, s_Repo] : m_NearItems) {
         if (s_Present.contains(s_Id) || m_PeerHeldItems.contains(s_Id))
             continue;
 
-        m_Items[s_Id] = { true, 0.0, {} };
-        p_Out.push_back({ s_Id, coop::ItemFlag_Taken, {} });
+        s_Take(s_Id);
 
         if (m_Trace)
             m_Trace("item: " + std::to_string(s_Id) + " gone from beside our 47, taken for the partner too");
@@ -4343,18 +4358,13 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
 
     m_NearItems = std::move(s_Near);
 
-    // Our items told to the partner as copies, gone from the world since (used up, blown up, or
-    // picked up by us again): their copy goes too.
-    for (auto s_It = m_DynamicTold.begin(); s_It != m_DynamicTold.end();) {
-        if (s_Present.contains(*s_It) && !(m_Items.contains(*s_It) && m_Items[*s_It].ours)) {
-            ++s_It;
-            continue;
+    // A dropped item may get consumed or merged into a stack before it reaches the inventory scan.
+    for (auto s_It = m_LocalDrops.begin(); s_It != m_LocalDrops.end();) {
+        const uint64_t s_Id = *s_It++;
+        if (!s_Present.contains(s_Id)) {
+            m_Items.erase(s_Id);
+            s_Take(s_Id);
         }
-
-        if (!s_Present.contains(*s_It))
-            p_Out.push_back({ *s_It, coop::ItemFlag_Taken, {} });
-
-        s_It = m_DynamicTold.erase(s_It);
     }
 
     for (const auto& s_Change : p_Out)
@@ -4383,98 +4393,98 @@ void SdkWorld::ApplyPeerItem(const coop::ItemChange& p_Change) {
 }
 
 void SdkWorld::RememberItemChange(const coop::ItemChange& p_Change) {
-    if (m_SceneItemKeys.contains(p_Change.id) || (p_Change.flags & coop::ItemFlag_Door)) {
+    const bool s_Placed = m_SceneItemKeys.contains(p_Change.id) || m_ItemSpawners.contains(p_Change.id);
+    if (p_Change.flags & coop::ItemFlag_Door) {
         m_WorldItems.insert_or_assign(p_Change.id, p_Change);
-    }
-    else if (p_Change.Taken()) {
-        m_WorldItems.erase(p_Change.id);
-    }
-    else if (!p_Change.repositoryId.empty()) {
+    } else if (p_Change.Taken()) {
+        // A returning peer can still have a world copy of an earlier dynamic drop.
+        if (s_Placed || m_WorldItems.contains(p_Change.id) || m_Copies.contains(p_Change.id))
+            m_WorldItems.insert_or_assign(p_Change.id, p_Change);
+    } else if (!p_Change.repositoryId.empty()) {
         m_WorldItems.insert_or_assign(p_Change.id, p_Change);
-    }
-    else if (const auto s_It = m_WorldItems.find(p_Change.id); s_It != m_WorldItems.end()) {
-        s_It->second.xf = p_Change.xf;
-        s_It->second.flags = p_Change.flags;
+    } else if (const auto s_State = m_WorldItems.find(p_Change.id); s_State != m_WorldItems.end()) {
+        s_State->second.xf = p_Change.xf;
+        s_State->second.flags = p_Change.flags;
+    } else if (s_Placed) {
+        m_WorldItems.insert_or_assign(p_Change.id, p_Change);
     }
 }
 
 bool SdkWorld::TryApplyPeerItem(const coop::ItemChange& p_Change) {
     const WorldScript::ReplayScope s_Replay;
-
     if (p_Change.flags & coop::ItemFlag_Door) {
         ApplyPeerDoor(p_Change);
         return true;
     }
 
-    // A copy of the partner's own item that hasn't appeared yet: where it is going to be.
-    if (const auto s_Copy = m_Copies.find(p_Change.id); s_Copy != m_Copies.end() && !s_Copy->second.item) {
-        if (p_Change.Taken())
-            RemoveCopy(p_Change.id);
-        else
-            s_Copy->second.xf = p_Change.xf;
-
-        return true;
-    }
-
-    ZEntityRef s_Ref;
-    ZHM5Item* s_Item = FindItem(p_Change.id, s_Ref);
-
+    auto s_Copy = m_Copies.find(p_Change.id);
     const auto s_Spawner = m_ItemSpawners.find(p_Change.id);
+    ZEntityRef s_Ref;
+    ZHM5Item* s_Item = s_Copy != m_Copies.end() && !s_Copy->second.item ? nullptr : FindItem(p_Change.id, s_Ref);
 
-    if (s_Item && Owner47().Has(s_Item->m_pOwner))
+    if (s_Item && Owner47().Has(s_Item->m_pOwner)) {
+        // A pickup in this game already took ownership of the model.
+        if (s_Copy != m_Copies.end()) {
+            m_ItemKeys.insert_or_assign(s_Ref.m_pObj, p_Change.id);
+            m_CopyByItem.erase(s_Ref.m_pObj);
+            m_Copies.erase(s_Copy);
+        }
+        m_PeerHeldItems.erase(p_Change.id);
         return true;
+    }
 
-    if (s_Spawner != m_ItemSpawners.end() && (p_Change.Taken() || m_PeerHeldItems.contains(p_Change.id))) {
+    const bool s_WasHeld = m_PeerHeldItems.contains(p_Change.id);
+    if (s_Spawner != m_ItemSpawners.end() && (p_Change.Taken() || s_WasHeld))
         SignalMissionPin(s_Spawner->second, Hash::Crc32(p_Change.Taken() ? "MakeInvisible" : "MakeVisible"), {}, true);
-    }
-
-    if (!s_Item && p_Change.Taken() && s_Spawner != m_ItemSpawners.end()) {
-        m_PeerHeldItems.insert(p_Change.id);
-        return true;
-    }
-
-    if (!s_Item && !p_Change.Taken()) {
-        const auto s_State = m_WorldItems.find(p_Change.id);
-
-        if (s_State != m_WorldItems.end() && !s_State->second.repositoryId.empty())
-            return SpawnPeerItem(s_State->second);
-    }
-
-    if (!s_Item)
-        return false;
 
     if (p_Change.Taken()) {
-        // Their item, gone from their world: its copy here goes for good.
-        if (m_Copies.contains(p_Change.id)) {
-            RemoveCopy(p_Change.id);
+        m_LocalDrops.erase(p_Change.id);
+        m_Items.erase(p_Change.id);
+        m_NearItems.erase(p_Change.id);
+        m_PinnedItems.erase(p_Change.id);
+
+        if (s_Item || s_Copy != m_Copies.end() || s_Spawner != m_ItemSpawners.end() || m_SceneItemKeys.contains(p_Change.id))
+            m_PeerHeldItems.insert(p_Change.id);
+
+        if (s_Copy != m_Copies.end()) {
+            auto& s_Model = s_Copy->second;
+            s_Model.hidden = true;
+            UpdateWorldCopy(s_Model, true);
+        } else if (s_Item) {
+            SetItemShown(s_Item, s_Ref, false);
+            m_HiddenItemObjects[p_Change.id] = s_Ref.m_pObj;
+        }
+
+        return true;
+    }
+
+    m_PeerHeldItems.erase(p_Change.id);
+    m_HiddenItemObjects.erase(p_Change.id);
+    if (s_Copy != m_Copies.end()) {
+        auto& s_Model = s_Copy->second;
+        const bool s_Show = std::exchange(s_Model.hidden, false);
+        s_Model.placement.xf = p_Change.xf;
+        s_Model.placement.flags = p_Change.flags;
+        if (s_Model.item) {
+            UpdateWorldCopy(s_Model, s_Show);
             return true;
         }
 
-        m_PeerHeldItems.insert(p_Change.id);
-        m_NearItems.erase(p_Change.id);
-        SetItemShown(s_Item, s_Ref, false);
-        m_HiddenItemObjects[p_Change.id] = s_Ref.m_pObj;
-
-        if (m_Trace)
-            m_Trace("item: " + ItemRepository(s_Item) + " (" + std::to_string(p_Change.id) + ") taken by the partner");
-
-        return true;
+        if (s_Model.ticket)
+            return true;
     }
 
-    if (m_PeerHeldItems.erase(p_Change.id)) {
-        m_HiddenItemObjects.erase(p_Change.id);
+    if (!s_Item) {
+        const auto s_State = m_WorldItems.find(p_Change.id);
+        return s_State != m_WorldItems.end() && !s_State->second.repositoryId.empty() && SpawnPeerItem(s_State->second);
+    }
+
+    if (s_WasHeld)
         SetItemShown(s_Item, s_Ref, true);
-
-        if (m_Trace)
-            m_Trace("item: " + std::to_string(p_Change.id) + " put back by the partner");
-    }
 
     if (auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>())
         s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Change.xf));
 
-    // Held there a moment against our own physics: between the partner's words it fell, rolled or
-    // slid its own way here, and players found items lying in different places. At rest there, a
-    // couple of seconds more.
     m_PinnedItems[p_Change.id] = { p_Change.xf, m_Now + ((p_Change.flags & coop::ItemFlag_Rest) ? 2.5 : 0.5) };
     return true;
 }
@@ -4508,19 +4518,17 @@ void SdkWorld::HoldPinnedItems() {
 
 bool SdkWorld::SpawnPeerItem(const coop::ItemChange& p_Change) {
     const std::string s_Repo = coop::GameEvents::NormalizeRepositoryId(p_Change.repositoryId);
-
     if (s_Repo.empty())
         return true;
 
-    if (m_Copies.size() >= 48)
+    if (!m_Copies.contains(p_Change.id) && std::ranges::count_if(m_Copies, [](const auto& p_Entry) {
+            return !p_Entry.second.hidden;
+        }) >= 48)
         return false;
 
-    // Made the way the stand-in's own items are (the game's world inventory, for an actor), then
-    // let go of where the partner's lies. The item spawner the SDK's Assets mod uses isn't loaded
-    // in every mission (Freeform Training), and nothing came of it there.
-    ZEntityRef s_ActorRef = m_PartnerActor && m_PartnerActor->m_pInventoryHandler ? m_PartnerActor->m_pInventoryHandler->m_rActor.m_entityRef : ZEntityRef();
-
-    if (!s_ActorRef || !Globals::WorldInventory)
+    ZEntityRef s_ActorRef = m_PartnerActor && m_PartnerActor->m_pInventoryHandler ?
+        m_PartnerActor->m_pInventoryHandler->m_rActor.m_entityRef : ZEntityRef {};
+    if (!s_ActorRef || !Globals::WorldInventory || !Globals::EntityManager)
         return false;
 
     const uint64_t s_NewId = Functions::ZEntityManager_GenerateDynamicObjectID->Call(Globals::EntityManager, s_ActorRef,
@@ -4532,82 +4540,110 @@ bool SdkWorld::SpawnPeerItem(const coop::ItemChange& p_Change) {
     if (s_Ticket == *Globals::WorldInventory_InvalidTicket) {
         if (m_Trace)
             m_Trace("item: the partner's " + s_Repo + " can't be made here");
-
         return true;
     }
 
     auto& s_Copy = m_Copies[p_Change.id];
     s_Copy.ticket = s_Ticket;
-    s_Copy.xf = p_Change.xf;
-    s_Copy.repo = s_Repo;
+    s_Copy.placement = p_Change;
     s_Copy.askedAt = m_Now;
-
-    if (m_Trace)
-        m_Trace("item: the partner let go of their " + s_Repo + ", a copy asked for here");
-
+    s_Copy.hidden = false;
+    s_Copy.released = false;
     return true;
 }
 
 void SdkWorld::OnCopyCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item) {
-    auto s_It = std::find_if(m_Copies.begin(), m_Copies.end(), [&](const auto& p_Copy) { return p_Ticket && p_Copy.second.ticket == p_Ticket; });
+    if (auto* s_Item = p_Item.m_entityRef.QueryInterface<ZHM5Item>())
+        SetItemShown(s_Item, p_Item.m_entityRef, false);
 
-    if (s_It == m_Copies.end() || !p_Item.m_entityRef) {
-        // Given up on meanwhile: not left lying at the world's origin.
-        DestroyItemWatched(p_Item, "a partner item copy given up on");
+    m_ReadyWorldItems.emplace_back(p_Ticket, p_Item.m_entityRef);
+}
+
+void SdkWorld::UpdateWorldCopy(ItemCopy& p_Copy, bool p_VisibilityChanged) {
+    auto* s_Item = p_Copy.item.QueryInterface<ZHM5Item>();
+    if (!s_Item)
+        return;
+
+    if (p_Copy.hidden) {
+        SetItemShown(s_Item, p_Copy.item, false);
         return;
     }
 
-    auto& s_Copy = s_It->second;
-    s_Copy.ticket = 0;
-    s_Copy.item = p_Item.m_entityRef;
-    m_CopyByItem[s_Copy.item.m_pObj] = s_It->first;
+    if (!p_Copy.released && m_PartnerActor) {
+        m_PartnerActor->ReleaseItem(TEntityRef<IItem>(p_Copy.item), true);
+        p_Copy.released = true;
+    }
 
-    // Into the world (its physics on), where the partner's lies.
-    if (m_PartnerActor)
-        m_PartnerActor->ReleaseItem(TEntityRef<IItem>(p_Item.m_entityRef), true);
+    if (auto* s_Spatial = p_Copy.item.QueryInterface<ZSpatialEntity>())
+        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Copy.placement.xf));
 
-    if (auto* s_Spatial = s_Copy.item.QueryInterface<ZSpatialEntity>())
-        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Copy.xf));
+    if (p_VisibilityChanged)
+        SetItemShown(s_Item, p_Copy.item, true);
 
-    if (auto* s_Item = s_Copy.item.QueryInterface<ZHM5Item>())
-        SetItemShown(s_Item, s_Copy.item, true);
-
-    if (m_Trace)
-        m_Trace("item: copy of the partner's " + s_Copy.repo + " in place");
+    m_PinnedItems[p_Copy.placement.id] = { p_Copy.placement.xf, m_Now + ((p_Copy.placement.flags & coop::ItemFlag_Rest) ? 2.5 : 0.5) };
 }
 
-// Copies requested from the game can time out independently of the connection.
 void SdkWorld::UpdateCopies() {
-    for (auto s_It = m_Copies.begin(); s_It != m_Copies.end();) {
-        if (!s_It->second.item && m_Now - s_It->second.askedAt > 10.0) {
-            if (m_Trace)
-                m_Trace("item: the partner's " + s_It->second.repo + " never came here, given up");
-
-            s_It = m_Copies.erase(s_It);
+    const WorldScript::ReplayScope s_Replay;
+    for (const auto& [s_Ticket, s_Entity] : m_ReadyWorldItems) {
+        const auto s_It = std::ranges::find_if(m_Copies, [&](const auto& p_Entry) { return p_Entry.second.ticket == s_Ticket; });
+        if (s_It == m_Copies.end()) {
+            DestroyItemWatched(TEntityRef<IItemBase>(s_Entity), "an expired world item request");
+            continue;
         }
-        else
+
+        auto& s_Copy = s_It->second;
+        s_Copy.ticket.reset();
+        if (s_Entity) {
+            s_Copy.item = s_Entity;
+            m_CopyByItem[s_Entity.m_pObj] = s_It->first;
+            UpdateWorldCopy(s_Copy, true);
+        }
+    }
+    m_ReadyWorldItems.clear();
+
+    // Keep an inactive copy by its world ID so the next drop uses the same native object.
+    // Failed or cancelled loads leave no native object to keep.
+    for (auto s_It = m_Copies.begin(); s_It != m_Copies.end();) {
+        auto& s_Copy = s_It->second;
+        if (s_Copy.item || m_Now - s_Copy.askedAt < 10.0) {
             ++s_It;
+            continue;
+        }
+
+        if (!s_Copy.hidden)
+            m_PendingItems.try_emplace(s_It->first, s_Copy.placement);
+        s_It = m_Copies.erase(s_It);
     }
 }
 
-void SdkWorld::RemoveCopy(uint64_t p_Id) {
-    const auto s_It = m_Copies.find(p_Id);
-
-    if (s_It == m_Copies.end())
+void SdkWorld::ForgetItemEntity(const ZEntityRef& p_Entity) {
+    if (!p_Entity)
         return;
 
-    if (s_It->second.item) {
-        m_CopyByItem.erase(s_It->second.item.m_pObj);
+    m_ItemKeys.erase(p_Entity.m_pObj);
+    if (const auto s_Copy = m_CopyByItem.find(p_Entity.m_pObj); s_Copy != m_CopyByItem.end()) {
+        if (const auto s_Model = m_Copies.find(s_Copy->second); s_Model != m_Copies.end()) {
+            s_Model->second.item = {};
+            s_Model->second.released = false;
+        }
+        m_CopyByItem.erase(s_Copy);
+    }
 
-        // Not if our 47 has it now: then it is ours.
-        if (auto* s_Item = s_It->second.item.QueryInterface<ZHM5Item>(); s_Item && !Owner47().Has(s_Item->m_pOwner)) {
-            SetItemShown(s_Item, s_It->second.item, false);
-            DestroyItemWatched(TEntityRef<IItemBase>(s_It->second.item), "a partner item copy");
+    if (m_StandInItemRefs.erase(p_Entity.m_pObj)) {
+        const auto s_Model = std::ranges::find(m_StandInItems, p_Entity, &StandInItem::entity);
+        if (s_Model != m_StandInItems.end()) {
+            s_Model->entity = {};
+            s_Model->shown = false;
         }
     }
 
-    m_PeerHeldItems.erase(p_Id);
-    m_Copies.erase(s_It);
+    for (auto& [s_Ticket, s_Entity] : m_ReadyWorldItems)
+        if (s_Entity == p_Entity)
+            s_Entity = {};
+    for (auto& [s_Ticket, s_Entity] : m_ReadyStandInItems)
+        if (s_Entity == p_Entity)
+            s_Entity = {};
 }
 
 std::string SdkWorld::ItemSyncTest() const {
@@ -4615,11 +4651,11 @@ std::string SdkWorld::ItemSyncTest() const {
 
     ForEachItem([&](uint64_t p_Id, ZHM5Item*, const ZEntityRef&) {
         (m_SceneItemKeys.contains(p_Id) ? s_Keyed : s_Unkeyed)++;
-    }, true);
+    });
 
     return "items: keys " + std::string(m_ItemKeysReady ? "ready" : "not yet") + ", " + std::to_string(m_SceneItemKeys.size()) + " placed keyed, " +
         std::to_string(s_Keyed) + " present keyed, " + std::to_string(s_Unkeyed) + " other, " + std::to_string(m_PeerHeldItems.size()) +
-        " held by the partner, " + std::to_string(m_Copies.size()) + " copies of theirs, " + std::to_string(m_DynamicTold.size()) +
+        " held by the partner, " + std::to_string(m_Copies.size()) + " copies of theirs, " + std::to_string(m_LocalDrops.size()) +
         " of ours told, " + std::to_string(m_NearItems.size()) + " within reach";
 }
 
@@ -6019,13 +6055,6 @@ bool ReadEquipmentAttachments(const ZHitman5* p_Player, std::array<ZEntityRef, c
     }
 }
 
-bool ItemDrawn(const ZHM5Item& p_Item) {
-    const auto s_Visible = [](const ZEntityRef& p_Geometry) {
-        return p_Geometry && p_Geometry.GetProperty<bool>("m_bVisible").Get();
-    };
-    return s_Visible(p_Item.m_rGeomentity.m_entityRef) || s_Visible(p_Item.m_pGeomEntity.m_entityRef) ||
-        (p_Item.m_rItemVisible && p_Item.m_rItemVisible.m_entityRef.GetProperty<bool>("m_bValue").Get());
-}
 }
 
 std::string SdkWorld::ItemRepository(const ZHM5Item* p_Item) const {
@@ -6037,117 +6066,95 @@ std::string SdkWorld::ItemRepository(const ZHM5Item* p_Item) const {
     return s_Text == "00000000-0000-0000-0000-000000000000" ? std::string() : s_Text;
 }
 
-const coop::Equipment& SdkWorld::LocalEquipment() const {
-    if (m_Now < m_NextEquipmentRead)
-        return m_LocalEquipment;
-
-    m_NextEquipmentRead = m_Now + 0.08;
-    m_LocalEquipment = {};
+coop::Equipment SdkWorld::GetLocalEquipment(const coop::Transform& p_Avatar) const {
+    coop::Equipment s_Equipment {};
     const auto s_Player = SDK()->GetLocalPlayer();
-    std::array<ZEntityRef, coop::Equipment_Count> s_Items;
-    if (!m_InScene || !s_Player || !ReadEquipmentAttachments(s_Player.m_pInterfaceRef, s_Items))
-        return m_LocalEquipment;
+    if (!m_InScene || !s_Player)
+        return s_Equipment;
 
-    for (size_t i = 0; i < s_Items.size(); ++i) {
-        if (!s_Items[i] || std::find(s_Items.begin(), s_Items.begin() + i, s_Items[i]) != s_Items.begin() + i)
-            continue;
-        if (const auto* s_Item = s_Items[i].QueryInterface<ZHM5Item>(); s_Item && ItemDrawn(*s_Item))
-            m_LocalEquipment[i] = ItemRepository(s_Item);
+    const auto s_Sample = [&](const ZEntityRef& p_Ref, const ZHM5Item& p_Item) -> coop::EquipmentItem {
+        const auto* s_Model = ItemModel(p_Item);
+        if (!ItemModelVisible(s_Model))
+            return {};
+
+        const auto s_World = ToTransform(s_Model->GetObjectToWorldMatrix());
+        const auto s_Relative = Rebase(s_World, p_Avatar, {});
+        if (!(coop::Length(s_Relative.pos) < 4.f))
+            return {};
+
+        auto s_Repo = ItemRepository(&p_Item);
+        if (s_Repo.empty())
+            return {};
+
+        return { WorldItemId(p_Ref), std::move(s_Repo), s_Relative };
+    };
+
+    std::array<ZEntityRef, coop::Equipment_Count> s_Items {};
+    if (ReadEquipmentAttachments(s_Player.m_pInterfaceRef, s_Items)) {
+        for (size_t i = 0; i < s_Items.size(); ++i) {
+            if (!s_Items[i] || std::find(s_Items.begin(), s_Items.begin() + i, s_Items[i]) != s_Items.begin() + i)
+                continue;
+
+            if (const auto* s_Item = s_Items[i].QueryInterface<ZHM5Item>())
+                s_Equipment[i] = s_Sample(s_Items[i], *s_Item);
+        }
     }
-    return m_LocalEquipment;
+
+    // Some holsters attach the geometry through the character's inventory. Pick up visible
+    // owned models there too, using the model's actual placement.
+    if (m_Now >= m_NextEquipmentRead) {
+        m_NextEquipmentRead = m_Now + 0.1;
+        m_EquipmentFallback = {};
+        const Owner47 s_Owner;
+        size_t s_Index = 0;
+        const ItemList s_List = WorldItems();
+        for (auto* s_Entry = s_List.begin; s_Entry != s_List.end && s_Index < m_EquipmentFallback.size(); ++s_Entry) {
+            if (m_StandInItemRefs.contains(s_Entry->m_entityRef.m_pObj) || !ItemUsable(*s_Entry))
+                continue;
+
+            const auto* s_Item = s_Entry->m_entityRef.QueryInterface<ZHM5Item>();
+            if (!s_Item || !s_Owner.Has(s_Item->m_pOwner) || ItemInPhysicsWorld(*s_Item))
+                continue;
+
+            auto s_Fallback = s_Sample(s_Entry->m_entityRef, *s_Item);
+            if (s_Fallback.id)
+                m_EquipmentFallback[s_Index++] = std::move(s_Fallback);
+        }
+    }
+
+    for (const auto& s_Model : m_EquipmentFallback) {
+        if (!s_Model.id || std::ranges::find(s_Equipment, s_Model.id, &coop::EquipmentItem::id) != s_Equipment.end())
+            continue;
+
+        const auto s_Free = std::ranges::find(s_Equipment, uint64_t { 0 }, &coop::EquipmentItem::id);
+        if (s_Free != s_Equipment.end())
+            *s_Free = s_Model;
+    }
+
+    return s_Equipment;
 }
 
 std::string SdkWorld::HeldItemsTest() const {
-    const auto s_Player = SDK()->GetLocalPlayer();
-    if (!s_Player)
+    coop::Transform s_Local;
+    if (!GetLocalAvatar(s_Local))
         return "held: no 47";
 
-    std::array<ZEntityRef, coop::Equipment_Count> s_Items;
-    if (!ReadEquipmentAttachments(s_Player.m_pInterfaceRef, s_Items))
-        return "held: native attachment table unavailable";
-
     m_NextEquipmentRead = 0.0;
-    const auto& s_Equipment = LocalEquipment();
+    const auto s_Equipment = GetLocalEquipment(s_Local);
     std::string s_Out = "held:";
     for (size_t i = 0; i < s_Equipment.size(); ++i)
-        s_Out += " " + std::string(c_EquipmentSlots[i]) + " [" + s_Equipment[i] + "]";
+        s_Out += " " + std::string(c_EquipmentSlots[i]) + " [" + s_Equipment[i].repositoryId + "]";
     return s_Out;
 }
 
-void SdkWorld::SetPartnerEquipment(const coop::Equipment& p_Equipment) {
-    for (size_t i = 0; i < p_Equipment.size(); ++i) {
-        m_StandInSlots[i].wanted = p_Equipment[i];
-        m_StandInSlots[i].weaponOverride.reset();
-    }
-}
+void SdkWorld::ShowRemoteEquipment(const coop::Transform& p_Avatar, const coop::Equipment& p_Equipment) {
+    if (m_TestEquipment && !std::ranges::equal(m_PartnerEquipment, p_Equipment, [](const auto& p_A, const auto& p_B) {
+            return p_A.id == p_B.id && p_A.repositoryId == p_B.repositoryId;
+        }))
+        m_TestEquipment.reset();
 
-namespace {
-    // Raw memory only, under SEH (no objects, nothing that unwinds): what the game still holds of
-    // an item after ReleaseItem. Its attachment table keeps one slot per attach location, each a
-    // pointer to the reference of the item attached there, and the handler keeps its weapon and
-    // its carried item. Left pointing at an item we then destroy, the next item's attach reads
-    // through the freed one: a guest's game went down when the host drew a rifle (0.13.95,
-    // HITMAN3+0x174eb05 from ZActorInventoryHandler::FinalizePendingItems).
-    // Returns how many references were cleared, or -1 when the memory wasn't as expected.
-    int ForgetItemRaw(void* p_AttachmentHandler, void** p_Refs, int p_RefCount, void* p_Item) noexcept {
-        int s_Cleared = 0;
-
-        __try {
-            for (int i = 0; i < p_RefCount; ++i) {
-                if (p_Refs[i * 2] == p_Item) {
-                    p_Refs[i * 2] = nullptr;
-                    p_Refs[i * 2 + 1] = nullptr;
-                    ++s_Cleared;
-                }
-            }
-
-            if (p_AttachmentHandler) {
-                auto* s_Base = static_cast<uint8_t*>(p_AttachmentHandler);
-
-                for (int s_Offset = 0x20; s_Offset <= 0x40; s_Offset += 8) {
-                    void** s_Slot = *reinterpret_cast<void***>(s_Base + s_Offset);
-
-                    if (s_Slot && s_Slot[0] == p_Item) {
-                        s_Slot[0] = nullptr;
-                        s_Slot[1] = nullptr;
-                        ++s_Cleared;
-                    }
-                }
-            }
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
-            s_Cleared = -1;
-        }
-
-        return s_Cleared;
-    }
-
-    // The game's own attach of what is pending, under SEH: false when it faulted.
-    bool FinalizePendingRaw(ZActorInventoryHandler* p_Handler) noexcept {
-        __try {
-            Functions::ZActorInventoryHandler_FinalizePendingItems->Call(p_Handler);
-            return true;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
-        }
-    }
-
-    void* RawEntity(const ZEntityRef& p_Ref) {
-        void* s_Raw = nullptr;
-        std::memcpy(&s_Raw, &p_Ref, sizeof(s_Raw));
-        return s_Raw;
-    }
-}
-
-int SdkWorld::ForgetStandInItem(const ZEntityRef& p_Item) {
-    if (!m_PartnerActor || !m_PartnerActor->m_pInventoryHandler || !p_Item)
-        return 0;
-
-    auto* s_Handler = m_PartnerActor->m_pInventoryHandler;
-    const BlackBox::Guarded s_Guard("clearing a taken item from the stand-in");
-    // m_rMainWeapon, m_rCarriedItem and the reference after them: three in a row.
-    return ForgetItemRaw(s_Handler->m_pAttachmentHandler, reinterpret_cast<void**>(&s_Handler->m_rMainWeapon), 3, RawEntity(p_Item));
+    m_EquipmentAvatar = p_Avatar;
+    m_PartnerEquipment = p_Equipment;
 }
 
 namespace {
@@ -6256,188 +6263,190 @@ void SdkWorld::UpdateInteractionWatch() {
     }
 }
 
-void SdkWorld::DropStandInItem(StandInSlot& p_Slot) {
-    if (p_Slot.item && m_PartnerActor) {
-        m_PartnerActor->ReleaseItem(p_Slot.item, false);
-        const int s_Forgotten = ForgetStandInItem(p_Slot.item.m_entityRef);
-        DestroyItemWatched(TEntityRef<IItemBase>(p_Slot.item.m_entityRef), "the stand-in's item");
-        BlackBox::Note("standin", "item %s taken (%d stale refs cleared%s)", p_Slot.shown.c_str(), s_Forgotten,
-            s_Forgotten < 0 ? ": layout not as expected" : "");
-        m_StandInChangedAt = m_Now;
+void SdkWorld::UpdateStandInItems() {
+    // Completions are applied after RequestNewItem returns its ticket, even for cached resources.
+    for (const auto& [s_Ticket, s_Entity] : m_ReadyStandInItems) {
+        const auto s_Model = std::ranges::find(m_StandInItems, std::optional(s_Ticket), &StandInItem::ticket);
+        if (s_Model != m_StandInItems.end()) {
+            s_Model->ticket.reset();
+            s_Model->entity = s_Entity;
+            continue;
+        }
 
-        if (m_Trace)
-            m_Trace("held item: " + p_Slot.shown + " taken from the stand-in");
+        m_StandInItemRefs.erase(s_Entity.m_pObj);
+        DestroyItemWatched(TEntityRef<IItemBase>(s_Entity), "an expired equipment request");
+    }
+    m_ReadyStandInItems.clear();
+
+    const coop::Equipment s_Empty {};
+    const auto& s_Wanted = !m_InScene || !m_Partner || m_PartnerHidden || m_RigHidden ? s_Empty :
+        m_TestEquipment ? *m_TestEquipment : m_PartnerEquipment;
+    const auto s_CanShow = [&](const coop::EquipmentItem& p_Item) {
+        if (!p_Item.id || StandInItems::VisualRepositoryId(p_Item.repositoryId).empty())
+            return false;
+
+        // A reliable drop can arrive before the corresponding avatar frame is played back.
+        const auto s_WorldItem = m_WorldItems.find(p_Item.id);
+        return s_WorldItem == m_WorldItems.end() || s_WorldItem->second.Taken();
+    };
+
+    // A model follows the item through hand and holster changes. Park unused models until the
+    // scene clears so repeated draws and stows never release them into the world.
+    for (auto& s_Model : m_StandInItems) {
+        if (s_Model.id && std::ranges::any_of(s_Wanted, [&](const auto& p_Item) {
+                return p_Item.id == s_Model.id && p_Item.repositoryId == s_Model.repositoryId && s_CanShow(p_Item);
+            }))
+            continue;
+
+        s_Model.id = 0;
+        if (const auto* s_Item = s_Model.entity.QueryInterface<ZHM5Item>();
+            s_Item && (s_Model.shown || ItemModelVisible(ItemModel(*s_Item))))
+            SetItemPresentation(*s_Item, s_Model.entity, false);
+
+        if (std::exchange(s_Model.shown, false)) {
+            m_StandInChangedAt = m_Now;
+            if (m_Trace)
+                m_Trace("held item: " + s_Model.repositoryId + " taken from the stand-in");
+        }
     }
 
-    p_Slot.item = {};
-    p_Slot.ticket = 0;
-    p_Slot.shown.clear();
-}
+    for (size_t i = 0; i < s_Wanted.size(); ++i) {
+        const auto& s_Want = s_Wanted[i];
+        if (!s_CanShow(s_Want))
+            continue;
 
-void SdkWorld::UpdateStandInItem() {
-    if (!m_InScene || !m_PartnerActor || !m_PartnerActor->m_pInventoryHandler || !Globals::WorldInventory)
-        return;
+        auto s_Model = std::ranges::find_if(m_StandInItems, [&](const auto& p_Model) {
+            return p_Model.id == s_Want.id && p_Model.repositoryId == s_Want.repositoryId;
+        });
+        if (s_Model == m_StandInItems.end()) {
+            s_Model = std::ranges::find_if(m_StandInItems, [&](const auto& p_Model) {
+                return !p_Model.id && p_Model.repositoryId == s_Want.repositoryId;
+            });
+            if (s_Model == m_StandInItems.end()) {
+                m_StandInItems.push_back({ s_Want.id, s_Want.repositoryId });
+                s_Model = std::prev(m_StandInItems.end());
+            }
+            s_Model->id = s_Want.id;
+        }
 
-    // Drop old copies before requesting new ones. A hand-to-back move is one update.
-    for (auto& s_Slot : m_StandInSlots) {
-        const auto s_Want = m_PartnerHidden ? std::string_view() : StandInItems::VisualRepositoryId(s_Slot.wanted);
-        if (s_Slot.shown != s_Want)
-            DropStandInItem(s_Slot);
+        if (!s_Model->entity) {
+            if (m_Now >= s_Model->retryAt)
+                RequestStandInItem(*s_Model);
+            continue;
+        }
+
+        const auto* s_Item = s_Model->entity.QueryInterface<ZHM5Item>();
+        auto* s_Geometry = s_Item ? ItemModel(*s_Item) : nullptr;
+        if (!s_Geometry)
+            continue;
+
+        const auto s_Pose = Rebase(s_Want.relative, {}, m_EquipmentAvatar);
+        s_Geometry->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Pose));
+        if (!s_Model->shown || !ItemModelVisible(s_Geometry)) {
+            SetItemPresentation(*s_Item, s_Model->entity, true);
+            SetItemPickup(*s_Item, s_Model->entity, false);
+        }
+
+        if (!s_Model->shown && ItemModelVisible(s_Geometry)) {
+            s_Model->shown = true;
+            m_StandInChangedAt = m_Now;
+            BlackBox::Note("standin", "showing equipment %s", s_Model->repositoryId.c_str());
+            if (m_Trace) {
+                const bool s_Back = i == coop::Equipment_Back || i == coop::Equipment_Rifle;
+                m_Trace("held item: " + s_Model->repositoryId + (s_Back ? " on the stand-in's " : " in the stand-in's ") + c_EquipmentSlots[i]);
+            }
+        }
     }
-
-    for (size_t i = 0; i < m_StandInSlots.size(); ++i)
-        UpdateStandInSlot(i);
 }
 
-void SdkWorld::UpdateStandInSlot(size_t p_Index) {
-    auto& s_Slot = m_StandInSlots[p_Index];
-    const std::string_view s_Want = m_PartnerHidden ? std::string_view() : StandInItems::VisualRepositoryId(s_Slot.wanted);
-
-    // Asked for already: the copy is on its way (a few frames while its resource loads). One that
-    // never came in 5 s is let go of (its late answer is ignored, see OnStandInItemCreated).
-    if (s_Slot.ticket && m_Now - s_Slot.askedAt < 5.0)
+void SdkWorld::RequestStandInItem(StandInItem& p_Model) {
+    p_Model.retryAt = m_Now + 10.0;
+    const auto* s_Context = Globals::Hitman5Module ? Globals::Hitman5Module->m_pEntitySceneContext : nullptr;
+    ZEntityRef s_Creator = s_Context ? s_Context->m_pScene.m_entityRef : ZEntityRef {};
+    if (!s_Creator || !Globals::WorldInventory || !Globals::EntityManager)
         return;
 
-    if (s_Slot.item)
-        return;
-
-    // An item the game can't make here (not in this mission's resources) is tried again later.
-    // After a fault in the game's attach, this stand-in is given nothing more.
-    s_Slot.ticket = 0;
-    if (s_Want.empty() || m_StandInItemsOff || (s_Want == s_Slot.failedFor && m_Now - s_Slot.failedAt < 10.0))
-        return;
-
-    ZEntityRef s_ActorRef = m_PartnerActor->m_pInventoryHandler->m_rActor.m_entityRef;
-
-    if (!s_ActorRef)
-        return;
-
-    const uint64_t s_NewId = Functions::ZEntityManager_GenerateDynamicObjectID->Call(Globals::EntityManager, s_ActorRef,
+    const uint64_t s_NewId = Functions::ZEntityManager_GenerateDynamicObjectID->Call(Globals::EntityManager, s_Creator,
         EDynamicEntityType::eDET_CharacterInventoryItem, 0);
     const ZMemberDelegate<SdkWorld, void(uint32_t, TEntityRef<IItemBase>)> s_Delegate(this, &SdkWorld::OnStandInItemCreated);
-    const uint32_t s_Ticket = Functions::ZWorldInventory_RequestNewItem->Call(Globals::WorldInventory, ZRepositoryID(ZString(s_Want)),
-        s_Delegate, s_NewId, false, {}, s_ActorRef);
+    const uint32_t s_Ticket = Functions::ZWorldInventory_RequestNewItem->Call(Globals::WorldInventory, ZRepositoryID(ZString(p_Model.repositoryId)),
+        s_Delegate, s_NewId, false, {}, s_Creator);
 
-    if (s_Ticket == *Globals::WorldInventory_InvalidTicket) {
-        s_Slot.failedAt = m_Now;
-        s_Slot.failedFor = s_Want;
-        s_Slot.shown.clear();
-
-        if (m_Trace)
-            m_Trace("held item: " + std::string(s_Want) + " can't be made here");
-
-        return;
-    }
-
-    s_Slot.ticket = s_Ticket;
-    s_Slot.askedAt = m_Now;
-    s_Slot.shown = s_Want;
+    p_Model.ticket.reset();
+    if (s_Ticket != *Globals::WorldInventory_InvalidTicket)
+        p_Model.ticket = s_Ticket;
 
     if (m_Trace)
-        m_Trace("held item: asked for " + s_Slot.shown + " (" + c_EquipmentSlots[p_Index] + ")");
+        m_Trace("held item: " + (p_Model.ticket ? "asked for " + p_Model.repositoryId : p_Model.repositoryId + " can't be made here"));
 }
 
 void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_Item) {
-    const auto s_Slot = std::ranges::find(m_StandInSlots, p_Ticket, &StandInSlot::ticket);
-    const bool s_Current = p_Ticket && s_Slot != m_StandInSlots.end() &&
-        s_Slot->shown == StandInItems::VisualRepositoryId(s_Slot->wanted);
-    const TEntityRef<IItem> s_Item(p_Item.m_entityRef);
-    if (!m_InScene || !m_PartnerActor || !m_PartnerActor->m_pInventoryHandler || m_PartnerHidden ||
-        m_StandInItemsOff || !s_Current || !s_Item) {
-        if (p_Ticket && s_Slot != m_StandInSlots.end()) {
-            s_Slot->ticket = 0;
-            if (s_Current && !s_Item) {
-                s_Slot->failedFor = s_Slot->shown;
-                s_Slot->failedAt = m_Now;
-            }
-            s_Slot->shown.clear();
-        }
-        // Given up on (or the stand-in gone): not left lying at the world's origin.
-        DestroyItemWatched(p_Item, "a stand-in item given up on");
+    const ZEntityRef s_Ref = p_Item.m_entityRef;
+    if (const auto* s_Item = s_Ref.QueryInterface<ZHM5Item>()) {
+        if (ZEntityRef s_Physics = s_Item->m_rItemInPhysicsWorld.m_entityRef)
+            s_Physics.SetProperty("m_bValue", false);
+        SetItemPickup(*s_Item, s_Ref, false);
+        SetItemPresentation(*s_Item, s_Ref, false);
+        m_StandInItemRefs.insert(s_Ref.m_pObj);
+        m_ReadyStandInItems.emplace_back(p_Ticket, s_Ref);
         return;
     }
 
-    const size_t s_Index = static_cast<size_t>(s_Slot - m_StandInSlots.begin());
-    // Publish to the native inventory only after the load returns for the current snapshot.
-    // The engine also reads a carried-item flag in the SDK struct's padding.
-    ZActorInventoryHandler::SPendingItemInfo s_Pending;
-    std::memset(static_cast<void*>(&s_Pending), 0, sizeof(s_Pending));
-    s_Pending.m_nTicket = p_Ticket;
-    s_Pending.m_rItem = s_Item;
-    s_Pending.m_eAttachLocation = static_cast<EAttachLocation>(s_Index);
-    s_Pending.m_eMaxTension = EGameTension::EGT_Undefined;
-    s_Pending.m_bLeftHand = s_Index == coop::Equipment_LeftHand;
-    s_Pending.m_bWeapon = s_Slot->weaponOverride.value_or(p_Item.m_entityRef.QueryInterface<IItemWeapon>() != nullptr);
-    m_PartnerActor->m_pInventoryHandler->m_aPendingItems.push_back(s_Pending);
-    s_Slot->item = s_Item;
-
-    BlackBox::Note("standin", "attaching %s (%s, weapon %d)", s_Slot->shown.c_str(),
-        c_EquipmentSlots[s_Index], s_Pending.m_bWeapon ? 1 : 0);
-    m_StandInChangedAt = m_Now;
-
-    bool s_Attached = false;
-    {
-        const BlackBox::Guarded s_Guard("the game attaching an item to the stand-in");
-        s_Attached = FinalizePendingRaw(m_PartnerActor->m_pInventoryHandler);
-    }
-
-    if (!s_Attached) {
-        // The game faulted attaching it. What was pending is dropped (never looked at again) and
-        // the stand-in carries nothing for the rest of this mission: better than a crash.
-        auto& s_PendingItems = m_PartnerActor->m_pInventoryHandler->m_aPendingItems;
-        std::memset(static_cast<void*>(&s_PendingItems), 0, sizeof(s_PendingItems));
-        m_StandInItemsOff = true;
-        s_Slot->ticket = 0;
-        s_Slot->item = {};
-        s_Slot->failedAt = m_Now;
-        s_Slot->failedFor = s_Slot->shown;
-        s_Slot->shown.clear();
-        CoopLog::Fmt(coop::LogLevel::Warn, "standin", "the game faulted attaching %s to the stand-in: it carries nothing until the next mission",
-            s_Slot->failedFor.c_str());
-        return;
-    }
-
-    s_Slot->ticket = 0;
-
-    // Never picked up from it, by our 47 or anyone, and never taken for one of the level's items.
-    if (auto* s_Item = p_Item.m_entityRef.QueryInterface<ZHM5Item>())
-        if (s_Item->m_rItemPickupEnabled.m_entityRef)
-            s_Item->m_rItemPickupEnabled.m_entityRef.SetProperty("m_bValue", false);
-
-    if (m_Trace) {
-        const bool s_OnBack = s_Index == coop::Equipment_Back || s_Index == coop::Equipment_Rifle;
-        m_Trace("held item: " + s_Slot->shown + (s_OnBack ? " on the stand-in's " : " in the stand-in's ") + c_EquipmentSlots[s_Index]);
-    }
+    DestroyItemWatched(p_Item, "an equipment model that could not be created");
+    m_ReadyStandInItems.emplace_back(p_Ticket, ZEntityRef {});
 }
 
 std::string SdkWorld::StandInItemTest(const std::string& p_Arg) {
+    if (p_Arg == "status") {
+        std::string s_Status = "standinitem: models";
+        const auto s_Describe = [&](const ZEntityRef& p_Ref, const std::string& p_Label) {
+            const auto* s_Item = p_Ref.QueryInterface<ZHM5Item>();
+            if (!s_Item)
+                return;
+
+            const auto& s_Pickup = s_Item->m_rItemPickupEnabled.m_entityRef;
+            s_Status += " | " + p_Label + " entity " + std::to_string(p_Ref->GetType()->m_nEntityID) +
+                " visible " + std::to_string(ItemModelVisible(ItemModel(*s_Item))) +
+                " pickup " + std::to_string(s_Pickup && s_Pickup.GetProperty<bool>("m_bValue").Get());
+        };
+        const auto& s_Equipment = m_TestEquipment ? *m_TestEquipment : m_PartnerEquipment;
+        for (const auto& s_Model : m_StandInItems) {
+            const auto s_Slot = std::ranges::find(s_Equipment, s_Model.id, &coop::EquipmentItem::id);
+            const auto s_Index = !s_Model.id || s_Slot == s_Equipment.end() ? -1 : std::distance(s_Equipment.begin(), s_Slot);
+            s_Describe(s_Model.entity, s_Model.repositoryId + " slot " + std::to_string(s_Index));
+        }
+        for (const auto& [s_Id, s_Copy] : m_Copies)
+            s_Describe(s_Copy.item, "world " + std::to_string(s_Id));
+        return s_Status;
+    }
+
     // standinitem <attach> <weapon 0/1> <repository id | mine | off>
     std::istringstream s_Args(p_Arg);
     std::string s_What;
     size_t s_Attach = coop::Equipment_RightHand;
     int s_Weapon = 0;
-    if (!(s_Args >> s_Attach >> s_Weapon >> s_What) || s_Attach >= m_StandInSlots.size())
+    if (!(s_Args >> s_Attach >> s_Weapon >> s_What) || s_Attach >= coop::Equipment_Count)
         return "standinitem: expected attach 0-4, weapon 0/1 and an item id, mine or off";
 
+    if (!m_TestEquipment)
+        m_TestEquipment = m_PartnerEquipment;
+
     if (s_What == "mine") {
-        const auto s_Player = SDK()->GetLocalPlayer();
         const Owner47 s_Owner;
         s_What.clear();
-
         ForEachItem([&](uint64_t, ZHM5Item* p_Item, const ZEntityRef&) {
-            if (s_What.empty() && s_Player && s_Owner.Has(p_Item->m_pOwner) && p_Item->m_pItemConfigDescriptor)
+            if (s_What.empty() && s_Owner.Has(p_Item->m_pOwner))
                 s_What = ItemRepository(p_Item);
-        }, true);
+        });
+    } else if (s_What == "off") {
+        s_What.clear();
     }
 
-    if (s_What == "off")
-        s_What.clear();
-
-    StandInSlot& s_Slot = m_StandInSlots[s_Attach];
-    DropStandInItem(s_Slot);
-    s_Slot.failedAt = -100.0;
-    s_Slot.weaponOverride = s_Weapon != 0;
-    s_Slot.wanted = s_What;
+    const float s_Y = s_Attach == coop::Equipment_Back || s_Attach == coop::Equipment_Rifle ? 0.2f : -0.3f;
+    const float s_X = s_Attach == coop::Equipment_LeftHand ? -0.25f : 0.25f;
+    auto& s_Item = (*m_TestEquipment)[s_Attach];
+    s_Item = s_What.empty() ? coop::EquipmentItem {} :
+        coop::EquipmentItem { std::numeric_limits<uint64_t>::max() - s_Attach, s_What, { { s_X, s_Y, 1.15f }, {} } };
     return "standinitem: attach " + std::to_string(s_Attach) + " weapon " + std::to_string(s_Weapon) + " [" + s_What + "]";
 }
 

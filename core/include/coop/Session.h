@@ -44,6 +44,8 @@ public:
     // Spawns the partner's stand-in on first call, then moves it.
     virtual void ShowRemoteAvatar(const Transform& p_Xf) = 0;
     virtual void HideRemoteAvatar() = 0;
+    virtual Equipment GetLocalEquipment(const Transform& /*p_Avatar*/) const { return {}; }
+    virtual void ShowRemoteEquipment(const Transform& /*p_Avatar*/, const Equipment& /*p_Equipment*/) {}
     virtual void SetRemoteOutfit(const OutfitDesc& p_Outfit) = 0;
     virtual void ClearRemoteOutfit() {}
 
@@ -501,7 +503,7 @@ private:
 
     // Avatar
     double m_NextAvatarSend = 0.0;
-    SnapshotBuffer m_RemoteAvatar;
+    TimedBuffer<MsgAvatarState> m_RemoteAvatar;
     PoseBuffer m_RemotePose;
     std::optional<double> m_RemotePlaybackTime;
     Pose m_PoseScratch;

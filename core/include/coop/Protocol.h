@@ -22,7 +22,8 @@ namespace coop {
 // 23: the host restores mission state when the peer becomes ready.
 // 29: the joining player can identify a previous connection after restarting.
 // 30: a fresh connection ID accompanies each session packet.
-constexpr uint32_t kProtocolVersion = 30;
+// 31: visible equipment is sampled with the avatar and carries the model's relative transform.
+constexpr uint32_t kProtocolVersion = 31;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -191,14 +192,29 @@ struct MsgSceneReady {
     bool Read(ByteReader& r);
 };
 
+enum EquipmentSlot : size_t {
+    Equipment_RightHand, Equipment_LeftHand, Equipment_FreeBone, Equipment_Back, Equipment_Rifle, Equipment_Count
+};
+
+struct EquipmentItem {
+    uint64_t id = 0;
+    std::string repositoryId;
+    Transform relative; // the displayed model relative to the avatar root
+};
+
+using Equipment = std::array<EquipmentItem, Equipment_Count>;
+
 struct MsgAvatarState {
     uint32_t epoch = 0;
     uint32_t timeMs = 0; // sender clock
     Transform xf;
+    Equipment equipment;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
 };
+
+MsgAvatarState Lerp(const MsgAvatarState& p_From, const MsgAvatarState& p_To, float p_T);
 
 // The sender's 47's skeleton pose, sent unreliably at the avatar rate.
 struct MsgPose {
@@ -508,19 +524,12 @@ struct PlayerStats {
     bool operator==(const PlayerStats&) const = default;
 };
 
-enum EquipmentSlot : size_t {
-    Equipment_RightHand, Equipment_LeftHand, Equipment_FreeBone, Equipment_Back, Equipment_Rifle, Equipment_Count
-};
-using Equipment = std::array<std::string, Equipment_Count>;
-
 struct MsgPlayerState {
     uint8_t flags = 0;
     uint8_t threat = Threat_Calm;
     uint8_t menu = 0;            // the game menu they have open (EGameUIMenu + 1), 0: none
     uint32_t colour = 0;         // the colour they picked for themselves (0xRRGGBB), 0: the default
     PlayerStats stats;
-    uint32_t equipmentEpoch = 0;
-    Equipment equipment;        // one snapshot of the visible attachments, by repository id
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

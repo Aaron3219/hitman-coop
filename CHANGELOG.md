@@ -5,6 +5,10 @@ Both players always need the same version.
 
 ## Unreleased
 
+- Keeps the partner's equipment visible through draw and holster transitions by sampling model
+  transforms with the avatar pose. Picked-up world copies are hidden by their item ID, including
+  copies that finish streaming after the pickup. Both players need network protocol 31.
+
 - Reloading the same mission after returning to the main menu can still crash (observed in Dartmoor,
   game 3.300). The next load can access the previous partner stand-in. The investigation is recorded
   in `docs/rc-e-standin-render-node.md`.

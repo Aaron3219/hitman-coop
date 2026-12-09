@@ -366,7 +366,6 @@ void Session::UpdatePlayerState(double p_Now) {
         return;
 
     // Twice a second, and soon after a change (unreliable: a lost one is replaced by the next).
-    m_LocalState.equipmentEpoch = SyncedEpoch();
     const bool s_Changed = !(m_LocalState == m_LocalStateSent);
 
     if (p_Now < m_NextStateSend && !(s_Changed && p_Now - m_LastStateSend > 0.15))
@@ -811,7 +810,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             MsgAvatarState s_State;
 
             if (Decode(p_Msg.payload, s_State) && IsSynced() && s_State.epoch == m_Epoch) {
-                m_RemoteAvatar.Push(p_Now, s_State.timeMs, s_State.xf);
+                m_RemoteAvatar.Push(p_Now, s_State.timeMs, s_State);
 
                 if (!p_Msg.late) {
                     m_RemoteAvatarLast = s_State.xf;
@@ -1432,6 +1431,7 @@ void Session::UpdateAvatar(double p_Now) {
         s_State.timeMs = static_cast<uint32_t>(static_cast<uint64_t>(p_Now * 1000.0));
 
         if (m_World.GetLocalAvatar(s_State.xf)) {
+            s_State.equipment = m_World.GetLocalEquipment(s_State.xf);
             m_Conn->SendUnreliable(MsgType::AvatarState, Encode(s_State));
 
             // The pose goes with the same timestamp, so both play back in step.
@@ -1467,10 +1467,11 @@ void Session::UpdateAvatar(double p_Now) {
         m_RemoteAvatar.Retarget(std::max(m_RemoteAvatar.Wanted(m_Config.interpolationMin, m_Config.interpolationMax),
             m_RemotePose.Empty() ? 0.0 : m_RemotePose.Wanted(m_Config.interpolationMin, m_Config.interpolationMax)));
     m_RemotePlaybackTime = m_RemoteAvatar.PlaybackTime(p_Now);
-    Transform s_Xf;
+    MsgAvatarState s_State;
 
-    if (m_RemotePlaybackTime && m_RemoteAvatar.SampleAt(*m_RemotePlaybackTime, s_Xf)) {
-        m_World.ShowRemoteAvatar(s_Xf);
+    if (m_RemotePlaybackTime && m_RemoteAvatar.SampleAt(*m_RemotePlaybackTime, s_State)) {
+        m_World.ShowRemoteAvatar(s_State.xf);
+        m_World.ShowRemoteEquipment(s_State.xf, s_State.equipment);
         m_RemoteAvatarShown = true;
 
         if (m_RemotePose.SampleAt(*m_RemotePlaybackTime, m_PoseScratch))

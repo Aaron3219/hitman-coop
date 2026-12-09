@@ -328,6 +328,9 @@ void HitmanCoop::Init() {
 
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &HitmanCoop::OnLoadScene);
     Hooks::ZEntitySceneContext_ClearScene->AddDetour(this, &HitmanCoop::OnClearScene);
+    if (Hooks::ZEntityManager_DeleteEntity)
+        Hooks::ZEntityManager_DeleteEntity->AddDetour(this, &HitmanCoop::OnDeleteEntity);
+
     Hooks::ZActor_YouGotHit->AddDetour(this, &HitmanCoop::OnActorHit);
     Hooks::ZHM5ItemWeapon_FireProjectiles->AddDetour(this, &HitmanCoop::OnFireProjectiles);
     Hooks::ZActor_SetOutfit->AddDetour(this, &HitmanCoop::OnActorSetOutfit);
@@ -1277,7 +1280,6 @@ void HitmanCoop::UpdatePlayerState() {
         s_State.flags |= coop::PlayerFlag_Away;
 
     s_State.colour = m_ColourSetting;
-    s_State.equipment = m_World.LocalEquipment();
     m_Session->SetLocalPlayerState(s_State);
 }
 
@@ -1900,15 +1902,6 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
 
     if (m_TailscaleCopied.exchange(false))
         m_World.Notify("Your Tailscale address is copied: send it to your partner, they JOIN with it.");
-
-    // Keep a test-channel attachment until a real equipment change arrives.
-    const coop::Equipment s_EmptyEquipment;
-    const auto& s_PeerEquipment = m_FrameStatus.synced && m_FrameStatus.peerStateKnown &&
-        m_FrameStatus.peerState.equipmentEpoch == m_FrameStatus.epoch ? m_FrameStatus.peerState.equipment : s_EmptyEquipment;
-    if (s_PeerEquipment != m_PartnerEquipment) {
-        m_PartnerEquipment = s_PeerEquipment;
-        m_World.SetPartnerEquipment(s_PeerEquipment);
-    }
 
     m_World.UpdatePoses();
     PublishStatus();
@@ -2604,6 +2597,12 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalInputPin, ZEntityRef p_Entity, ui
         WorldScript::StopPeerVoice(p_Entity.m_pObj);
     NoteScriptPin(p_Entity, p_PinId, p_Data, true);
     return HookResult<bool>(HookAction::Continue());
+}
+
+DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnDeleteEntity, ZEntityManager* th, const ZEntityRef& p_Entity, const SExternalReferences& p_ExternalRefs) {
+    std::lock_guard s_Lock(m_SessionMutex);
+    m_World.ForgetItemEntity(p_Entity);
+    return HookResult<void>(HookAction::Continue());
 }
 
 DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bool p_FullyUnloadScene) {
