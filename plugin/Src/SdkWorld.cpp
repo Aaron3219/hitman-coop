@@ -1,4 +1,5 @@
 #include "SdkWorld.h"
+#include "ActorLifecycle.h"
 
 #include "CrashGuards.h"
 #include "BlackBox.h"
@@ -1279,6 +1280,13 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
     m_LastStandInRuntimeId = s_Actor->m_nActorRuntimeId;
     CrashGuards::SetActor(s_Actor);
     CrashGuards::SetKnowledge(s_Actor->m_pKnowledge);
+
+    if (ActorLifecycle::Installed()) {
+        char s_Label[48];
+        std::snprintf(s_Label, sizeof(s_Label), "stand-in %p", static_cast<void*>(s_Actor));
+        ActorLifecycle::Watch(s_Actor, s_Label);
+    }
+
     ResetPartnerRig(0.5);
     m_RigHidden = false; // spawned visible; hidden on its first pose until matched
     m_RigBody = m_RigAnimator = nullptr;

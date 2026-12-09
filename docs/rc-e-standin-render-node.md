@@ -140,6 +140,52 @@ actor from `ZActorManager`.
 | Normal node release | `0x12398c0`: zeroes the entry in the 8-byte table `0x31674d8`, sets renderable+0xC8 to -1 |
 | Type-2 producers | `0x11d5c30` (vtable slot 45 of ZGeomEntity and five other classes; uses this+0xC8) and `0x1235a50` (ZLinkedProxyEntity; target at +0x328) |
 
+## Static reading of 3.300.0 (2026-12-09)
+
+Read from the binary only; nothing here was run in game.
+
+- `ZActor::Deactivate` (vtable slot 7, `0x14d830`) sets the actor's state to 4 (`+0x1188`) and
+  calls the actor state function `0x14e300` (at `0x14da07`). For state 4 that function calls set
+  enabled (`0x14efc0`) and set alive (`0x14f040`) with "off" (`0x14e46f`, `0x14e479`). It is the
+  only caller of set enabled; set alive has one other (`0xbff4b`). So Deactivate is the engine's
+  own way off the enabled and alive lists.
+- Set enabled with "off" does not take the actor off `m_enabledActors` at once: it adds it to
+  `m_disabledActors` and queues it in `m_aOutgoingEnabledActors` (`0x16b400`). Only the pass
+  `0x16b4c0` (from the manager's update and from the clear) takes it off the enabled list.
+- Releasing the runtime id (`0x16abd0`, from Deactivate) clears the id's actor slot and then looks
+  the actor up in `m_disabledActors` (not read further).
+- The teardown on `wip/standin-teardown` ran disable, then the pass, then Deactivate, then
+  checked the lists. If Deactivate is what queues the actor, the pass ran before anything was
+  queued, which would explain run 4. The alive and activated lists in run 4 are not explained by
+  this; the trace below is meant to show which calls the game makes for its own NPCs.
+- The second crash of the decal guard experiment (`+0x16dc48`) is the manager's frame update
+  walking `m_enabledActors` and reaching the stand-in.
+
+## Actor lifecycle trace
+
+`[debug] actor_lifecycle = true` (`plugin/Src/ActorLifecycle.*`) installs observe-only probes on
+the entries above (state, set enabled, set alive, allocate and release id, the outgoing pass,
+render node release) and, once an actor exists, takes over ZActor's vtable slots 0, 6 and 7
+(destructor, Activate, Deactivate) to record them with their two callers. It follows the
+stand-ins and two of each mission's own NPCs (picked on entering the mission) line by line.
+
+At every marker it writes a summary of what happened to every actor since the last one, and
+where each followed actor stands in the actor manager. The markers are: loading, clearing
+(before the mod lets go), after the mod let go (from here the game's own clear runs), level state
+changes, the first frame after the clear, and entering a mission.
+
+The run that answers the open question: host with a partner (or the test bot), Dartmoor, exit to
+the menu, nothing else. In the phase after "the mod let go; the game's clear runs now", compare
+the lines of one `npc ...` with the `stand-in ...` lines:
+
+- the calls the NPC gets and the stand-in does not (Deactivate, state, set enabled, set alive,
+  release id, the outgoing pass, delete, destroy, render node release), in order, with callers;
+- the snapshot at "first frame after the clear": which lists still hold the stand-in.
+
+That order is what the stand-in's teardown should reproduce. Write the teardown's tests from it
+(`StandInTeardown` on `wip/standin-teardown` has the test harness to reuse), then verify with
+Dartmoor -> menu -> Dartmoor and Restart Mission.
+
 ## Next steps for the root fix
 
 Offline reversing first; no in-game run until step 2 gives a concrete removal path.

@@ -153,6 +153,14 @@ text. IP addresses are masked (`203.0.x.x`) unless `[log] show_addresses = true`
 CO-OP > About > Save bug report zips both logs, crash reports, the settings (masked) and the
 diagnostics into `Retail\mods\HitmanCoop-reports\`.
 
+### Actor lifecycle trace (diagnostic)
+
+`[debug] actor_lifecycle = true` in `HitmanCoop.ini` records how the game takes actors through
+their lifetime, into `Retail\mods\HitmanCoop-lifecycle.txt` (`<test_control>.lifecycle` when
+testing; the last session's is kept as `-previous`). Off for players. It only observes: each
+probe records its arguments and runs the game's code unchanged. See
+`docs/rc-e-standin-render-node.md` for why and how to read it.
+
 ### The flight recorder and crash reports
 
 `plugin/Src/BlackBox.cpp` keeps the last 8192 entries of everything the log would say at debug
