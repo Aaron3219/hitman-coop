@@ -125,6 +125,28 @@ TEST(Session_HandshakeAndFollowHostMission) {
     CHECK(HasNote(d.clientWorld, "Co-op active"));
 }
 
+// The host's answer to the Hello is lost on the way. The joining game, still waiting, keeps
+// sending; that once read as an ack of the answer, which was never sent again, and the join ended
+// in "No answer from the host".
+TEST(Session_JoinSurvivesALostWelcome) {
+    Duo d(115);
+    d.HostLoads(c_Miami, 10);
+    d.Start(); // the Hello is on its way
+    d.net->config.cut = true; // and the host's answer is lost
+
+    while (d.host.Status().peerName.empty() && d.t < 1.0)
+        d.Step(d.dt);
+
+    d.net->config.cut = false; // the joining game's next packets get there, before the answer is due again
+    CHECK(d.host.Status().peerName == "Client");
+    CHECK(d.client.Status().state == SessionState::Connecting);
+
+    d.Step(2.0);
+    CHECK(d.client.Status().state == SessionState::Connected);
+    SceneDesc s_HostScene;
+    CHECK(d.client.GetHostScene(s_HostScene) && s_HostScene.SameAs(c_Miami));
+}
+
 TEST(Session_WrongMissionIsNotSynced) {
     Duo d(11);
     d.HostLoads(c_Paris, 4);
@@ -1239,6 +1261,237 @@ TEST(Session_ReconnectTakesTheOldPlace) {
     CHECK(s_Again.Status().state == SessionState::Connected);
     CHECK(d.host.Status().state == SessionState::Connected);
     CHECK(HasNote(d.hostWorld, "lost connection"));
+}
+
+// The Duo's client game is gone: only the host ticks, and p_Joiner (another game) if given.
+static void StepWithoutClient(Duo& d, double p_Seconds, Session* p_Joiner = nullptr) {
+    for (const double s_End = d.t + p_Seconds; d.t < s_End;) {
+        d.t += d.dt;
+        d.net->SetTime(d.t);
+        d.host.Tick(d.t, static_cast<float>(d.dt));
+
+        if (p_Joiner)
+            p_Joiner->Tick(d.t, static_cast<float>(d.dt));
+    }
+}
+
+// The Duo's client says it is loading, and its game crashes in the load: the host holds its place
+// past the usual timeout. True if it does.
+static bool ClientCrashesWhileLoading(Duo& d) {
+    d.client.NotifyBusy(d.t, 120, LoadStage_Loading, c_Miami.scene);
+    d.Step(0.3);
+
+    if (!d.host.Status().peerBusy)
+        return false;
+
+    StepWithoutClient(d, 30.0); // the game restarts: three times the timeout, well inside the 120 s asked for
+    return d.host.Status().state == SessionState::Connected && d.host.Status().peerBusy;
+}
+
+static constexpr char c_ReconnectKey[] = "825e69af287bf73bb352fb3af2741d1b";
+
+// A game joins the Duo's host from p_From as p_Name, while the Duo's client is gone. Its status after 2 s.
+static SessionStatus JoinWithoutClient(Duo& d, const Endpoint& p_From, const char* p_Name, const Endpoint& p_To = c_HostEp,
+    SessionConfig p_Config = {}) {
+    FakeWorld s_World("joiner");
+    p_Config.playerName = p_Name;
+    Session s_Joiner(s_World, p_Config);
+    s_Joiner.Join(d.net->Open(p_From), p_To, d.t);
+    StepWithoutClient(d, 2.0, &s_Joiner);
+    return s_Joiner.Status();
+}
+
+// The client's game crashed while it loaded a mission and the player joins again from the
+// restarted game: same machine, new port. The host takes them back at once, instead of turning
+// them away ("already has two players") until the crashed game's loading time runs out.
+TEST(Session_PartnerWhoCrashedWhileLoadingGetsBackIn) {
+    SessionConfig s_Config;
+    s_Config.reconnectKey = c_ReconnectKey;
+    Duo d(108, {}, s_Config);
+    d.HostLoads(c_Paris, 2);
+    d.ClientLoads(c_Paris, 2, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    REQUIRE(ClientCrashesWhileLoading(d));
+
+    const Endpoint s_Restarted { c_ClientEp.ip, 50001 };
+    const SessionStatus s_Joiner = JoinWithoutClient(d, s_Restarted, "Client", c_HostEp, s_Config);
+    CHECK_MSG(s_Joiner.state == SessionState::Connected, "joiner: %s", s_Joiner.message.c_str());
+
+    const SessionStatus s_Host = d.host.Status();
+    CHECK(s_Host.state == SessionState::Connected);
+    CHECK(s_Host.peerAddress == s_Restarted.ToString());
+    CHECK(s_Host.peerName == "Client");
+    CHECK(!s_Host.peerBusy); // the crashed game's loading is over with it
+}
+
+// A returning player can get a different relay ID and change their name. Their reconnect key
+// preserves their place, including when they start retrying before the brief silence has elapsed.
+TEST(Session_PartnerWhoCrashedWhileLoadingGetsBackInThroughTheRelay) {
+    SessionConfig s_Config;
+    s_Config.reconnectKey = c_ReconnectKey;
+    Duo d(109, {}, s_Config);
+    const Endpoint s_HostRelay = Endpoint::Relay(1);
+    d.HostLoads(c_Paris, 2);
+    d.ClientLoads(c_Paris, 2, 0.f);
+    d.host.Host(std::make_unique<MultiSocket>(d.net->Open(c_HostEp), d.net->Open(s_HostRelay)));
+    d.client.Join(d.net->Open(Endpoint::Relay(2)), s_HostRelay, d.t);
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.client.NotifyBusy(d.t, 120, LoadStage_Loading, c_Miami.scene);
+    d.Step(0.3);
+    REQUIRE(d.host.Status().peerBusy);
+
+    SessionConfig s_Stranger;
+    s_Stranger.reconnectKey = "f1b3cfa9c228b3b2211f77a430caaa04";
+    const SessionStatus s_TurnedAway = JoinWithoutClient(d, Endpoint::Relay(3), "Client", s_HostRelay, s_Stranger);
+    CHECK(s_TurnedAway.state == SessionState::Failed);
+    CHECK(s_TurnedAway.message.find("two players") != std::string::npos);
+
+    FakeWorld s_World("reconnect");
+    s_Config.playerName = "Renamed";
+    Session s_Joiner(s_World, s_Config);
+    s_Joiner.Join(d.net->Open(Endpoint::Relay(4)), s_HostRelay, d.t);
+    StepWithoutClient(d, 0.1, &s_Joiner);
+    CHECK(s_Joiner.Status().state == SessionState::Connecting);
+    CHECK(d.host.Status().peerAddress == Endpoint::Relay(2).ToString());
+    StepWithoutClient(d, 4.0, &s_Joiner);
+
+    const SessionStatus s_Status = s_Joiner.Status();
+    CHECK_MSG(s_Status.state == SessionState::Connected, "joiner: %s", s_Status.message.c_str());
+    CHECK(d.host.Status().state == SessionState::Connected);
+    CHECK(d.host.Status().peerAddress == Endpoint::Relay(4).ToString());
+    CHECK(d.host.Status().peerName == "Renamed");
+}
+
+// Over Steam the restarted game comes back at the very same address (the Steam ID), and Steam
+// hands it what the host still sent the crashed game. The host takes the player back all the
+// same, and they play on: nothing of the old connection gets mixed into the new one.
+TEST(Session_PartnerWhoCrashedWhileLoadingGetsBackInOverSteam) {
+    Duo d(113);
+    const Endpoint s_HostSteam = Endpoint::Steam(76561198000000001ull);
+    const Endpoint s_ClientSteam = Endpoint::Steam(76561198000000002ull);
+    d.HostLoads(c_Paris, 2);
+    d.ClientLoads(c_Paris, 2, 0.f);
+    d.host.Host(std::make_unique<MultiSocket>(d.net->Open(c_HostEp), nullptr, d.net->Open(s_HostSteam)));
+    d.client.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(5.0); // a while together: the old connection's sequence numbers are well past a new one's
+    REQUIRE(ClientCrashesWhileLoading(d));
+
+    FakeWorld s_World("again");
+    Session s_Again(s_World, Duo::WithName({}, "Client"));
+    s_Again.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    StepWithoutClient(d, 2.0, &s_Again);
+
+    CHECK_MSG(s_Again.Status().state == SessionState::Connected, "joiner: %s", s_Again.Status().message.c_str());
+    const SessionStatus s_Host = d.host.Status();
+    CHECK(s_Host.state == SessionState::Connected && s_Host.peerName == "Client" && !s_Host.peerBusy);
+
+    // And they play on: the restarted game loads the mission and both sync.
+    s_World.LoadScene(c_Paris, 2, 0.f);
+    s_Again.OnLocalSceneLoaded();
+    bool s_Synced = false;
+
+    for (int i = 0; i < 240 && !s_Synced; ++i) {
+        StepWithoutClient(d, d.dt, &s_Again);
+        s_Synced = d.host.Synced() && s_Again.Synced();
+    }
+
+    CHECK(s_Synced);
+}
+
+// The same when the game crashes in the first load, right after joining: the crashed game had sent
+// few packets, so the restarted one's numbers come close to them. They aren't taken for late
+// packets of the crashed game's, which would keep its connection alive and the player out.
+TEST(Session_PartnerWhoCrashedInTheFirstLoadGetsBackInOverSteam) {
+    Duo d(117);
+    const Endpoint s_HostSteam = Endpoint::Steam(76561198000000001ull);
+    const Endpoint s_ClientSteam = Endpoint::Steam(76561198000000002ull);
+    d.HostLoads(c_Paris, 2);
+    d.host.Host(std::make_unique<MultiSocket>(d.net->Open(c_HostEp), nullptr, d.net->Open(s_HostSteam)));
+    d.client.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+
+    while (d.client.Status().state != SessionState::Connected && d.t < 2.0)
+        d.Step(d.dt);
+
+    REQUIRE(ClientCrashesWhileLoading(d)); // it loads the host's mission at once, and crashes
+
+    FakeWorld s_World("again");
+    Session s_Again(s_World, Duo::WithName({}, "Client"));
+    s_Again.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    StepWithoutClient(d, 2.0, &s_Again);
+
+    CHECK_MSG(s_Again.Status().state == SessionState::Connected, "joiner: %s", s_Again.Status().message.c_str());
+    const SessionStatus s_Host = d.host.Status();
+    CHECK(s_Host.state == SessionState::Connected && s_Host.peerName == "Client" && !s_Host.peerBusy);
+
+    s_World.LoadScene(c_Paris, 2, 0.f);
+    s_Again.OnLocalSceneLoaded();
+    bool s_Synced = false;
+
+    for (int i = 0; i < 240 && !s_Synced; ++i) {
+        StepWithoutClient(d, d.dt, &s_Again);
+        s_Synced = d.host.Synced() && s_Again.Synced();
+    }
+
+    CHECK(s_Synced);
+}
+
+// The same address back soon (the mod retries 2 s after a dropped connection): over Steam that is
+// the same Steam ID, so it's the partner, not a third player, even while their old connection's
+// last packets are fresh. It isn't turned away, and gets in once that has been silent a moment.
+TEST(Session_SameAddressBackSoonIsNotTurnedAway) {
+    Duo d(114);
+    const Endpoint s_HostSteam = Endpoint::Steam(76561198000000001ull);
+    const Endpoint s_ClientSteam = Endpoint::Steam(76561198000000002ull);
+    d.HostLoads(c_Paris, 2);
+    d.ClientLoads(c_Paris, 2, 0.f);
+    d.host.Host(std::make_unique<MultiSocket>(d.net->Open(c_HostEp), nullptr, d.net->Open(s_HostSteam)));
+    d.client.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(5.0);
+
+    StepWithoutClient(d, 1.0); // the client's session is gone, its last packets a second old
+
+    FakeWorld s_World("again");
+    Session s_Again(s_World, Duo::WithName({}, "Client"));
+    s_Again.Join(d.net->Open(s_ClientSteam), s_HostSteam, d.t);
+    StepWithoutClient(d, 4.0, &s_Again);
+
+    CHECK_MSG(s_Again.Status().state == SessionState::Connected, "joiner: %s", s_Again.Status().message.c_str());
+    CHECK(d.host.Status().state == SessionState::Connected && d.host.Status().peerName == "Client");
+}
+
+// Anyone else is still turned away while the partner loads: their place is kept. The host listens
+// on every way in; the partner joined directly.
+TEST(Session_OnlyThePartnerTakesTheLoadingPartnersPlace) {
+    const Endpoint s_HostRelay = Endpoint::Relay(1);
+    const Endpoint s_HostSteam = Endpoint::Steam(76561198000000001ull);
+
+    const auto s_TurnedAway = [&](uint32_t p_Seed, const Endpoint& p_From, const char* p_Name, const Endpoint& p_To = c_HostEp) {
+        Duo d(p_Seed);
+        d.HostLoads(c_Paris, 2);
+        d.ClientLoads(c_Paris, 2, 0.f);
+        d.host.Host(std::make_unique<MultiSocket>(d.net->Open(c_HostEp), d.net->Open(s_HostRelay), d.net->Open(s_HostSteam)));
+        d.client.Join(d.net->Open(c_ClientEp), c_HostEp, d.t);
+
+        if (!d.StepUntilSynced(2.0) || !ClientCrashesWhileLoading(d))
+            return false;
+
+        const SessionStatus s_Joiner = JoinWithoutClient(d, p_From, p_Name, p_To);
+        const SessionStatus s_Host = d.host.Status();
+        return s_Joiner.state == SessionState::Failed && s_Joiner.message.find("two players") != std::string::npos &&
+            s_Host.state == SessionState::Connected && s_Host.peerName == "Client" && s_Host.peerBusy &&
+            s_Host.peerAddress == c_ClientEp.ToString();
+    };
+
+    CHECK(s_TurnedAway(110, { 0x0A000003, 50000 }, "Third"));             // someone else
+    CHECK(s_TurnedAway(111, { c_ClientEp.ip, 50001 }, "Housemate"));      // behind the same router, another name
+    CHECK(s_TurnedAway(112, { 0x0A000003, 50000 }, "Client"));            // the partner's name from another address
+    CHECK(s_TurnedAway(120, { c_ClientEp.ip, 50001 }, "Client"));         // same name and IP, no matching key
+    // The partner's name another way in: nothing there to tell whether it's the same player.
+    CHECK(s_TurnedAway(118, Endpoint::Steam(76561198000000003ull), "Client", s_HostSteam));
+    CHECK(s_TurnedAway(119, Endpoint::Relay(3), "Client", s_HostRelay));
 }
 
 // Playback lag follows the link: small on a steady one, larger when packets come unevenly.
