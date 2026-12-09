@@ -226,11 +226,12 @@ public:
     // The scene clear, with the game's own clear (p_GameClear) run in the middle: the mod lets go of
     // the scene (OnSceneCleared) before it, and deletes the stand-in inside it, when the game's
     // clear calls the callback p_GameClear is given (StandInRetire.h).
-    void ClearScene(bool p_TraceLifetime, const std::function<void(const std::function<void()>&)>& p_GameClear);
+    void ClearScene(const std::function<void(const std::function<void()>&)>& p_GameClear);
     // Everything the mod holds of the scene, the stand-in included (it is only forgotten here).
-    void OnSceneCleared(bool p_TraceLifetime);
+    void OnSceneCleared();
     void ForgetItemEntity(const ZEntityRef& p_Entity);
-    void TraceSceneLifetime(const char* p_Phase) const;
+    // Test channel: enabled runtime ids whose actor slot is empty (tools/gametest's restart check).
+    void TraceActorSlots(const char* p_Phase) const;
 
     // Polls whether the local 47 now exists. Returns true on the frame the mission becomes playable.
     bool UpdateSceneState();
@@ -281,8 +282,7 @@ public:
     // Test channel: the stand-in's actor disabled or enabled the way level scripts do it
     // (ZActorPickerEffectState), or its geometry shown.
     std::string StandInTest(const std::string& p_What);
-    // Test channel: track survival after deleting helpers and look for references to destroyed items.
-    void UpdateRetireTrace();
+    // Test channel: look for references to destroyed items.
     void UpdateInteractionWatch();
     // Test channel: the next stand-in spawns without its behaviour tree (1), its HTN domain (2) or both (3).
     void SetBrainless(int p_Mask) { m_Brainless = p_Mask; }
@@ -828,13 +828,9 @@ private:
     bool m_GuardOnSpawn = true; // test: off with "noguards", added later with "guards"
     ZEntityRef m_PartnerAi;
     ZEntityRef m_PartnerUnseen;
-    int m_LastStandInRuntimeId = -1; // kept through scene clear to identify the outgoing actor in tests
-    double m_RetireDoneAt = -1.0;
-    int m_LastRetiredHelpers = 0;
-    int m_RetireReported = 0;
     // Before every scene clear: the stand-in's helpers are deleted, then the templates they were
     // built from released if nothing built from them is left (FactoryLifetime.h).
-    void RetireHelpers(bool p_TraceLifetime);
+    void RetireHelpers();
     // Every item copy the mod destroys goes through here, so the interaction manager can be
     // checked for entries still naming its entities: right after, a frame later and 2 s later.
     void DestroyItemWatched(const TEntityRef<IItemBase>& p_Item, const char* p_Why);

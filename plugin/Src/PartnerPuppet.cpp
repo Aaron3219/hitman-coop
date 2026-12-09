@@ -276,18 +276,6 @@ void PartnerPuppet::Pause() {
     m_Paused = true;
 }
 
-std::vector<std::pair<const char*, int>> PartnerPuppet::FactoryIndices() const {
-    if (!m_Factories)
-        return {};
-
-    return {
-        { "steering spatial factory", m_Factories->spatial.m_nResourceIndex.val },
-        { "steering patrol factory", m_Factories->patrol.m_nResourceIndex.val },
-        { "steering promoter factory", m_Factories->promoter.m_nResourceIndex.val },
-        { "steering look-at factory", m_Factories->lookAt.m_nResourceIndex.val },
-    };
-}
-
 bool PartnerPuppet::Steer(
     const coop::Transform& p_Target, const coop::Vec3& p_Velocity, const coop::Vec3& p_Actor, const coop::Vec3& p_LookAt,
     double p_Now

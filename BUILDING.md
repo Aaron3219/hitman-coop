@@ -158,7 +158,8 @@ diagnostics into `Retail\mods\HitmanCoop-reports\`.
 `[debug] actor_lifecycle = true` in `HitmanCoop.ini` records how the game takes actors through
 their lifetime, into `Retail\mods\HitmanCoop-lifecycle.txt` (`<test_control>.lifecycle` when
 testing; the last session's is kept as `-previous`). Off for players. It only observes: each
-probe records its arguments and runs the game's code unchanged. See
+probe records its arguments and runs the game's code unchanged. Save bug report includes both
+files. See
 `docs/rc-e-standin-render-node.md` for why and how to read it.
 
 ### The flight recorder and crash reports

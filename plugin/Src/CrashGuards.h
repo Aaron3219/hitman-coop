@@ -54,9 +54,9 @@ namespace CrashGuards {
     uint32_t AllLines(); // lines spoken by any actor (test)
     uint32_t SkippedThinks();
     // A stand-in a scene clear left behind, with the runtime id it holds then. The mod deletes the
-    // stand-in after the game's clear (StandInRetire.h); this is only for one it had to keep
-    // because the clear left it in the actor manager's lists (or the legacy SDK, which can't
-    // check). MITIGATION: on 3.300.0, restart guard 2 then stops ZActor::Activate for it while it
+    // stand-in inside the game's clear (StandInRetire.h); this is only for one it had to keep:
+    // the clear hook is off in this game build, the clear left it in the actor manager's lists,
+    // or the legacy SDK can't check. MITIGATION: on 3.300.0, restart guard 2 then stops ZActor::Activate for it while it
     // still holds that id (the clear releases it, Activate would publish it again with an empty
     // manager slot). The last 16 are kept, until another mission is loaded (ForgetRetiredActors) or
     // a new stand-in is set at the same address: a freed actor's address and id are handed out again.
@@ -65,8 +65,6 @@ namespace CrashGuards {
     // A stand-in the mod deleted: freed, so its address may go to any actor next. No guard treats
     // that address as a stand-in any more.
     void ForgetActor(void* p_Actor);
-    // The retired stand-ins with the ids they were retired with (diagnostics).
-    std::vector<std::pair<void*, int32_t>> RetiredActors();
     // An actor's runtime id, -1 if unknown (read at the offset restart guard 2's pattern names).
     int32_t RuntimeIdOf(const void* p_Actor);
     // How often a retired stand-in was kept from activating, and whether that check is installed.

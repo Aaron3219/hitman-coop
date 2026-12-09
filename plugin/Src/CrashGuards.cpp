@@ -480,16 +480,6 @@ void CrashGuards::ForgetRetiredActors() {
         g_Retired[i].actor = c_Forgotten;
 }
 
-std::vector<std::pair<void*, int32_t>> CrashGuards::RetiredActors() {
-    std::vector<std::pair<void*, int32_t>> s_Out;
-
-    for (size_t i = 0; i < c_MaxGuarded && g_Retired[i].actor; ++i)
-        if (void* s_Actor = g_Retired[i].actor; s_Actor != c_Forgotten)
-            s_Out.emplace_back(s_Actor, static_cast<int32_t>(g_Retired[i].id.load()));
-
-    return s_Out;
-}
-
 uint32_t CrashGuards::BlockedActivates() { return g_BlockedActivates; }
 
 std::vector<uintptr_t> CrashGuards::BlockedCallers(uint32_t p_From, uint32_t p_To) {
