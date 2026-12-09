@@ -1,9 +1,8 @@
 # RC-E: crash on loading a mission again after leaving it to the menu
 
-The same-mission reload still crashes. The experimental decal guard skipped one invalid render
-node during verification, and the actor manager crashed five seconds later on the same surviving
-stand-in. The experiment is recorded here to help investigate how the game removes an actor from
-the scene and its manager.
+**Fixed:** the stand-in is now deleted inside the game's scene clear, at the step where the game
+deletes its own NPCs (see "Resolution" at the end). The sections before it are the investigation
+that led there.
 
 Addresses are Steam 3.300.0 RVAs (`HITMAN3.exe+...`) unless marked otherwise.
 
@@ -140,70 +139,72 @@ actor from `ZActorManager`.
 | Normal node release | `0x12398c0`: zeroes the entry in the 8-byte table `0x31674d8`, sets renderable+0xC8 to -1 |
 | Type-2 producers | `0x11d5c30` (vtable slot 45 of ZGeomEntity and five other classes; uses this+0xC8) and `0x1235a50` (ZLinkedProxyEntity; target at +0x328) |
 
-## Static reading of 3.300.0 (2026-12-09)
+## Resolution (2026-12-09/10)
 
-Read from the binary only; nothing here was run in game.
+### Cause
 
-- `ZActor::Deactivate` (vtable slot 7, `0x14d830`) sets the actor's state to 4 (`+0x1188`) and
-  calls the actor state function `0x14e300` (at `0x14da07`). For state 4 that function calls set
-  enabled (`0x14efc0`) and set alive (`0x14f040`) with "off" (`0x14e46f`, `0x14e479`). It is the
-  only caller of set enabled; set alive has one other (`0xbff4b`). So Deactivate is the engine's
-  own way off the enabled and alive lists.
-- Set enabled with "off" does not take the actor off `m_enabledActors` at once: it adds it to
-  `m_disabledActors` and queues it in `m_aOutgoingEnabledActors` (`0x16b400`). Only the pass
-  `0x16b4c0` (from the manager's update and from the clear) takes it off the enabled list.
-- Releasing the runtime id (`0x16abd0`, from Deactivate) clears the id's actor slot and then looks
-  the actor up in `m_disabledActors` (not read further).
-- The teardown on `wip/standin-teardown` ran disable, then the pass, then Deactivate, then
-  checked the lists. If Deactivate is what queues the actor, the pass ran before anything was
-  queued, which would explain run 4. The alive and activated lists in run 4 are not explained by
-  this; the trace below is meant to show which calls the game makes for its own NPCs.
-- The second crash of the decal guard experiment (`+0x16dc48`) is the manager's frame update
-  walking `m_enabledActors` and reaching the stand-in.
+Found with the actor lifecycle trace (below), comparing the stand-in with the mission's own NPCs
+through Dartmoor -> menu:
 
-## Actor lifecycle trace
+- The game's clear deactivates the stand-in exactly like its NPCs (the activation registry's
+  deactivate pass, then the actor manager's outgoing pass). After that it is in no list of the
+  actor manager.
+- The NPCs are then destroyed by their brick; the stand-in, spawned with `NewEntity` and owned by
+  no scene, never is. It stays in the global activation registry, and every later scene activates
+  and deactivates it again (what restart guard 2 hid) until the render thread reaches its freed
+  render objects: RC-E.
+- Only the entity factory's teardown takes an entity out of that registry, and
+  `ZEntityManager::DeleteEntity` runs it.
+- Deleting it after the game's whole clear destroyed it cleanly, but the render thread crashed a
+  frame later (`VCRUNTIME140+0x4cc6` via `+0x123d4c7 <- +0x119977b`). It has to go inside the
+  clear, where the NPCs' render nodes are released.
 
-`[debug] actor_lifecycle = true` (`plugin/Src/ActorLifecycle.*`) installs observe-only probes on
-the entries above (state, set enabled, set alive, allocate and release id, the outgoing pass,
-render node release) and, once an actor exists, takes over ZActor's vtable slots 0, 6 and 7
-(destructor, Activate, Deactivate) to record them with their two callers. It follows the
-stand-ins and two of each mission's own NPCs (picked on entering the mission) line by line.
+### Fix
 
-At every marker it writes a summary of what happened to every actor since the last one, and
-where each followed actor stands in the actor manager. The markers are: loading, clearing
-(before the mod lets go), after the mod let go (from here the game's own clear runs), level state
-changes, the first frame after the clear, and entering a mission.
+`SceneClearHook` redirects one call site in `ZEntitySceneContext::ClearScene`: the step that
+deletes the scene's entities in one batch (`+0xb2061 call +0xb3600`; the batch holds the actor
+manager, whose destructor runs the outgoing pass, and the NPC bricks). The 15 bytes at `+0xb205a`
+(Epic `+0xb197a`; pattern at `+0xb2045`, one match) jump to a stub that makes the same call, then
+calls the mod, then resumes. `StandInRetire` deletes the stand-in from that callback with
+`DeleteEntity`, unless an actor manager list still holds it. If the step is not reached (another
+game build), the stand-in is kept with the retire mitigation (restart guard 2), never deleted late.
 
-The run that answers the open question: host with a partner (or the test bot), Dartmoor, exit to
-the menu, nothing else. In the phase after "the mod let go; the game's clear runs now", compare
-the lines of one `npc ...` with the `stand-in ...` lines:
+Order in the clear, from the trace's stacks (RVAs):
 
-- the calls the NPC gets and the stand-in does not (Deactivate, state, set enabled, set alive,
-  release id, the outgoing pass, delete, destroy, render node release), in order, with callers;
-- the snapshot at "first frame after the clear": which lists still hold the stand-in.
+| Step | Where |
+|---|---|
+| Deactivate pass | `+0xb1fbe call +0xf15ea0` -> ... -> `+0x95170` -> `+0xf15310` (the registry's deactivate pass) |
+| Batch delete | `+0xb2061 call +0xb3600` -> `+0xf221b0`; NPCs destroyed via `+0xf1a133 -> +0xf1e071` |
+| **Stand-in deleted** | right after the batch delete returns |
+| Render-side teardown | the rest of the clear, e.g. `+0xb21bb call +0x1291aa0` |
 
-That order is what the stand-in's teardown should reproduce. Write the teardown's tests from it
-(`StandInTeardown` on `wip/standin-teardown` has the test harness to reuse), then verify with
-Dartmoor -> menu -> Dartmoor and Restart Mission.
+Other addresses read on the way: activation registry `+0x31974c0` (activate pass `+0xf15030`,
+remove `+0xf14f10`), factory slot 7 `+0xf1e4e0` (unregister) and slot 9 `+0xf1df40` (destroy),
+`DeleteEntity` `+0xf22090`, `NewEntity` `+0xf20c40`.
 
-## Next steps for the root fix
+### Verified
 
-Offline reversing first; no in-game run until step 2 gives a concrete removal path.
+- Test bot, Dartmoor -> menu -> Dartmoor: no crash. The trace shows the stand-in destroyed at the
+  batch delete by the NPCs' own path, and never touched again by the menu.
+- Two players, about 30 minutes, Steam and Epic 3.300.0: exits to the menu, Restart Mission (three
+  times), Dartmoor and `mission_gecko`. The stand-in was deleted in all 7 clears on each PC, no
+  crash, no warning, and the retire mitigation never had to stop an activation.
+- Not covered: about 97 puppets at once, and game builds other than 3.300.0 (the hook is off there).
 
-1. What `IActor` vtable[2] (the "disable" the mod calls) actually does. Run 4 shows it does not queue the
-   stand-in in m_aOutgoingEnabledActors, or the settle pass would have removed it from m_enabledActors.
-2. Which of the candidate functions above remove from m_activatedActors, m_enabledActors, m_aliveActors,
-   m_aliveHm5Characters and the m_aActors slots, and which ZActor method (deactivate, OnUnregister,
-   destructor) reaches them. The game removes NPCs it despawns, so that path exists.
-3. Rewrite the teardown's disable/deactivate steps to use that path (tests first), then one verification
-   run of Dartmoor -> menu -> Dartmoor.
+## Actor lifecycle trace (for the next crash like this)
 
-Alternative at the origin, not investigated: spawn the stand-in so the scene owns it (for example under a
-brick or entity the clear deletes), so the game's own clear removes it.
+`[debug] actor_lifecycle = true` in `HitmanCoop.ini` (`plugin/Src/ActorLifecycle.*`, off by
+default) writes `mods\HitmanCoop-lifecycle.txt`. It installs observe-only probes on the actor's
+state, set enabled, set alive, runtime id allocate/release, the outgoing pass and render node
+release, and ZActor's Activate, Deactivate and destructor. It follows the stand-ins and two of each
+mission's own NPCs line by line, with the whole call stack when one is deactivated or destroyed.
+At every marker (load, clear, after the mod let go, after the batch delete, level state, first
+frame after the clear) it writes a summary of every actor and which actor manager lists hold the
+followed ones.
 
-After the stand-in retirement is implemented, verify both Restart Mission and Dartmoor → menu →
-Dartmoor with a stand-in present. Check actor manager registration and render node release during
-the clear before removing restart guard 2's retired-actor check (`CrashGuards::RetireActor`).
+To read it: compare a followed `npc ...` with the `stand-in ...` lines in the same phase. What the
+NPC gets and the stand-in doesn't, with callers, is where the stand-in leaves the game's own path.
+The bug report (CO-OP > About) includes the file.
 
-The run tooling (automated reload script, reversing helpers) and the run folders with logs and dumps
-are kept outside the repository, in the local handoff folder `local/scene-resource-lifetimes/`.
+Limits: the ring can overflow in a large clear (the summary says how many events were lost), and
+a snapshot may list a destroyed NPC's address once a new NPC is built there.
