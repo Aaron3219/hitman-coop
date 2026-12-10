@@ -842,7 +842,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                     m_VictimId = s_Victim.id;
                 }
 
-                m_VictimMotion.Push(p_Now, s_Victim.body.timeMs, { s_Victim.xf, std::move(s_Victim.body.pose), s_Victim.flags });
+                if (!s_Victim.body.pose.rotations.empty())
+                    m_VictimMotion.Push(p_Now, s_Victim.body.timeMs, { s_Victim.xf, std::move(s_Victim.body.pose), s_Victim.flags });
                 m_VictimLastReceive = p_Now;
 
                 // The client's 47 on a standing NPC: the client's game runs it (unless our 47 is
@@ -1301,7 +1302,6 @@ void Session::OnSyncChanged(bool p_Synced) {
         m_HasLocalOutfitSent = false;
         m_HasLocalSkeletonSent = false;
         m_NextAvatarSend = 0.0;
-        m_NextBodySend = 0.0;
         m_NextNpcSend = 0.0;
         m_WorldStateEvents = 0;
         m_World.BeginWorldSync(m_Role == SessionRole::Host);
@@ -1402,6 +1402,9 @@ void Session::UpdateSkeleton(double p_Now) {
 }
 
 void Session::UpdateAvatar(double p_Now) {
+    m_AvatarSentThisTick = false;
+    m_LocalPairedFrame.reset();
+    m_RemotePairedFrame.reset();
     if (!IsSynced())
         return;
 
@@ -1411,6 +1414,7 @@ void Session::UpdateAvatar(double p_Now) {
         s_State.timeMs = static_cast<uint32_t>(static_cast<uint64_t>(p_Now * 1000.0));
 
         if (m_World.GetLocalAvatar(s_State.xf)) {
+            m_AvatarSentThisTick = true;
             s_State.equipment = m_World.GetLocalEquipment(s_State.xf);
             m_Conn->SendUnreliable(MsgType::AvatarState, Encode(s_State));
 
@@ -1419,13 +1423,16 @@ void Session::UpdateAvatar(double p_Now) {
             s_Pose.epoch = m_Epoch;
             s_Pose.timeMs = s_State.timeMs;
 
-            if (m_World.GetLocalPose(s_State.xf, s_Pose.pose))
+            if (m_World.GetLocalPose(s_State.xf, s_Pose.pose) && !s_Pose.pose.rotations.empty()) {
                 m_Conn->SendUnreliable(MsgType::Pose, Encode(s_Pose));
+                m_LocalPairedFrame = PoseRootInWorld(s_State.xf, s_Pose.pose);
+            }
 
             m_VictimSend.body.epoch = m_Epoch;
             m_VictimSend.body.timeMs = s_State.timeMs;
 
-            if (m_World.GetLocalVictim(m_VictimSend.id, m_VictimSend.xf, m_VictimSend.body.pose, m_VictimSend.flags)) {
+            const auto* s_Frame = m_LocalPairedFrame ? &*m_LocalPairedFrame : nullptr;
+            if (m_World.GetLocalVictim(s_Frame, m_VictimSend.id, m_VictimSend.xf, m_VictimSend.body.pose, m_VictimSend.flags)) {
                 m_Conn->SendUnreliable(MsgType::VictimPose, Encode(m_VictimSend));
 
                 // Standing (not yet down): ours to run while we are on it.
@@ -1433,10 +1440,13 @@ void Session::UpdateAvatar(double p_Now) {
                     const bool s_New = m_VictimSend.id != m_ContactId || !InContact(m_ContactId);
                     m_ContactId = m_VictimSend.id;
                     m_ContactUntil = p_Now + 1.5;
+                    m_ContactPlacement = m_VictimSend.xf;
 
                     if (s_New && m_Role == SessionRole::Client)
                         ReconcilePuppets();
                 }
+                else if (m_VictimSend.id == m_ContactId)
+                    m_ContactUntil = p_Now + 1.5;
             }
         }
 
@@ -1447,6 +1457,8 @@ void Session::UpdateAvatar(double p_Now) {
         double s_Delay = m_RemoteAvatar.Wanted(m_Config.interpolationMin, m_Config.interpolationMax);
         if (!m_RemotePose.Empty())
             s_Delay = std::max(s_Delay, m_RemotePose.Wanted(m_Config.interpolationMin, m_Config.interpolationMax));
+        if (!m_VictimMotion.Empty())
+            s_Delay = std::max(s_Delay, m_VictimMotion.Wanted(m_Config.interpolationMin, m_Config.interpolationMax));
         for (const auto& [s_Id, s_Phases] : m_PeerBodies) {
             const auto& s_Phase = s_Phases.front();
             if (!s_Phase.motion.Empty() && p_Now - s_Phase.lastMotion <= 0.75)
@@ -1457,35 +1469,46 @@ void Session::UpdateAvatar(double p_Now) {
     m_RemotePlaybackTime = m_RemoteAvatar.PlaybackTime(p_Now);
     MsgAvatarState s_State;
 
-    if (m_RemotePlaybackTime && m_RemoteAvatar.SampleAt(*m_RemotePlaybackTime, s_State)) {
+    const bool s_HaveAvatar = m_RemotePlaybackTime && m_RemoteAvatar.SampleAt(*m_RemotePlaybackTime, s_State);
+    if (s_HaveAvatar) {
         m_World.ShowRemoteAvatar(s_State.xf);
         m_World.ShowRemoteEquipment(s_State.xf, s_State.equipment);
         m_RemoteAvatarShown = true;
 
-        if (m_RemotePose.SampleAt(*m_RemotePlaybackTime, m_PoseScratch))
+        if (m_RemotePose.SampleAt(*m_RemotePlaybackTime, m_PoseScratch) && !m_PoseScratch.rotations.empty()) {
             m_World.ShowRemotePose(m_PoseScratch);
+            m_RemotePairedFrame = PoseRootInWorld(s_State.xf, m_PoseScratch);
+        }
     }
 
     // The partner's takedown victim, played back on the same delay as the partner.
     if (m_VictimId != 0 && p_Now - m_VictimLastReceive > 0.6)
         ResetVictim();
-    else if (m_VictimId != 0 && m_RemotePlaybackTime && m_VictimMotion.SampleAt(*m_RemotePlaybackTime, m_VictimScratch)) {
-        m_World.ShowRemoteVictim(m_VictimId, m_VictimScratch.xf, m_VictimScratch.pose, m_VictimScratch.flags);
+    else if (m_VictimId != 0 && m_RemotePairedFrame && m_VictimMotion.SampleAt(*m_RemotePlaybackTime, m_VictimScratch)) {
+        m_World.ShowRemoteVictim(m_VictimId, m_VictimScratch.xf, *m_RemotePairedFrame, m_VictimScratch.pose, m_VictimScratch.flags);
         m_VictimShown = true;
     }
 }
 
+MsgNpcDied Session::MakeNpcOutcome(uint64_t p_Id, uint32_t p_TimeMs) const {
+    MsgNpcDied s_Outcome { m_Epoch, p_Id, p_TimeMs };
+    if (p_Id == m_ContactId && m_TickNow < m_ContactUntil)
+        s_Outcome.placement = m_ContactPlacement;
+    return s_Outcome;
+}
+
 void Session::QueueNpcOutcome(const MsgNpcDied& p_Outcome, bool p_Dead, double p_Now) {
-    const auto [s_It, s_New] = m_NpcOutcomes.try_emplace(p_Outcome.id, NpcOutcome { p_Outcome.timeMs, p_Now, p_Dead });
+    const NpcOutcome s_Outcome { p_Outcome.timeMs, p_Now, p_Dead, p_Outcome.placement };
+    const auto [s_It, s_New] = m_NpcOutcomes.try_emplace(p_Outcome.id, s_Outcome);
     if (!s_New && p_Dead && !s_It->second.dead)
-        s_It->second = { p_Outcome.timeMs, p_Now, true };
+        s_It->second = s_Outcome;
 }
 
 void Session::UpdateNpcOutcomes(double p_Now) {
     for (auto s_It = m_NpcOutcomes.begin(); s_It != m_NpcOutcomes.end();) {
-        const auto [s_Time, s_Received, s_Dead] = s_It->second;
+        const auto [s_Time, s_Received, s_Dead, s_Placement] = s_It->second;
         const bool s_Ready = m_RemotePlaybackTime && *m_RemotePlaybackTime >= UnwrapSenderTime(s_Time / 1000.0, *m_RemotePlaybackTime);
-        const bool s_PairedHere = s_It->first == m_ContactId && p_Now < m_ContactUntil;
+        const bool s_PairedHere = s_It->first == m_World.LocalPairedNpc();
         if ((!s_Ready && p_Now - s_Received < m_Config.interpolationMax + 0.15) || s_PairedHere) {
             ++s_It;
             continue;
@@ -1493,8 +1516,6 @@ void Session::UpdateNpcOutcomes(double p_Now) {
 
         const uint64_t s_Id = s_It->first;
         s_It = m_NpcOutcomes.erase(s_It);
-        if (m_VictimId == s_Id)
-            ResetVictim();
         m_World.ClearNpcPose(s_Id);
         if (m_Puppeted.erase(s_Id))
             m_World.SetNpcPuppet(s_Id, false);
@@ -1503,11 +1524,13 @@ void Session::UpdateNpcOutcomes(double p_Now) {
         if (s_Dead) {
             if (m_Role == SessionRole::Client)
                 m_HostDead.insert(s_Id);
-            else
-                m_World.KillNpc(s_Id);
+            if (m_Role == SessionRole::Host || s_Placement)
+                m_World.ApplyNpcOutcome(s_Id, true, s_Placement);
         }
         else if (m_KnownDown.insert(s_Id).second)
-            m_World.KnockOutNpc(s_Id);
+            m_World.ApplyNpcOutcome(s_Id, false, s_Placement);
+        if (m_VictimId == s_Id)
+            ResetVictim();
         m_NpcCacheValid = false;
     }
 }
@@ -1550,10 +1573,8 @@ void Session::UpdateBodies(double p_Now) {
             m_SentBodyPhases.erase(s_Change.id);
     }
 
-    if (p_Now < m_NextBodySend)
+    if (!m_AvatarSentThisTick)
         return;
-
-    m_NextBodySend = std::max(m_NextBodySend + m_Config.avatarInterval, p_Now);
 
     for (const auto& s_Held : m_HeldBodies) {
         // After reconnect we can already be in the middle of a local drag.
@@ -1562,7 +1583,7 @@ void Session::UpdateBodies(double p_Now) {
             s_Phase->second = s_SendTransition(s_Held);
 
         MsgBody s_Frame { m_Epoch, s_Phase->second, s_Held, s_TimeMs, MsgBody::Motion };
-        if (!m_World.GetLocalBodyPose(s_Held.id, s_Frame.change.xf, s_Frame.pose))
+        if (!m_LocalPairedFrame || !m_World.GetLocalBodyPose(s_Held.id, *m_LocalPairedFrame, s_Frame.pose))
             s_Frame.pose = {};
         m_Conn->SendUnreliable(MsgType::Body, Encode(s_Frame));
     }
@@ -1586,8 +1607,12 @@ void Session::ReceiveBody(const MsgBody& p_Body, double p_Now) {
                 static_cast<int32_t>(p_Body.timeMs - s_Phase.timeMs) < 0)
                 continue;
 
-            s_Phase.motion.Push(p_Now, p_Body.timeMs, { s_Change.xf, p_Body.pose });
+            s_Phase.motion.Push(p_Now, p_Body.timeMs, s_Change.xf);
             s_Phase.lastMotion = p_Now;
+            if (!p_Body.pose.rotations.empty()) {
+                s_Phase.poses.Push(p_Now, p_Body.timeMs, p_Body.pose);
+                s_Phase.lastPose = p_Now;
+            }
             break;
         }
         return;
@@ -1634,11 +1659,12 @@ void Session::PlayPeerBodies(double p_Now) {
                 continue;
             }
 
+            auto s_Change = s_Phase.change;
             if (m_RemotePlaybackTime && p_Now - s_Phase.lastMotion <= 0.75 &&
-                s_Phase.motion.SampleAt(*m_RemotePlaybackTime, m_BodyFrameScratch)) {
-                auto s_Change = s_Phase.change;
-                s_Change.xf = m_BodyFrameScratch.xf;
-                m_World.ShowPeerBody(s_Change, m_BodyFrameScratch.pose);
+                s_Phase.motion.SampleAt(*m_RemotePlaybackTime, s_Change.xf)) {
+                if (!m_RemotePairedFrame || p_Now - s_Phase.lastPose > 0.75 || !s_Phase.poses.SampleAt(*m_RemotePlaybackTime, m_BodyPoseScratch))
+                    m_BodyPoseScratch = {};
+                m_World.ShowPeerBody(s_Change, m_RemotePairedFrame.value_or(Transform {}), m_BodyPoseScratch);
             }
             break;
         }
@@ -1706,7 +1732,10 @@ void Session::UpdateNpcsHost(double p_Now) {
         return;
 
     const auto s_Time = static_cast<uint32_t>(static_cast<uint64_t>(p_Now * 1000.0));
+    const uint64_t s_LocalPair = m_World.LocalPairedNpc();
     for (const auto& s_Npc : Npcs()) {
+        if (s_Npc.id == s_LocalPair)
+            continue;
         const bool s_Alive = s_Npc.Alive();
         // Alive until a death is told (or settled as not ours to tell); one dead at first sight too.
         auto [s_It, s_Inserted] = m_HostNpcAlive.try_emplace(s_Npc.id, true);
@@ -1719,7 +1748,7 @@ void Session::UpdateNpcsHost(double p_Now) {
             bool s_Decided = false;
 
             if (MayTellDeath(s_Npc.id, s_Inserted, p_Now, NpcOwner_Host, s_Decided))
-                m_Conn->SendReliable(MsgType::NpcDied, Encode(MsgNpcDied { m_Epoch, s_Npc.id, s_Time }));
+                m_Conn->SendReliable(MsgType::NpcDied, Encode(MakeNpcOutcome(s_Npc.id, s_Time)));
 
             if (s_Decided)
                 s_It->second = false;
@@ -1736,7 +1765,10 @@ void Session::UpdateNpcsClient(float p_Dt) {
     (void)p_Dt;
 
     const auto s_Time = static_cast<uint32_t>(static_cast<uint64_t>(m_TickNow * 1000.0));
+    const uint64_t s_LocalPair = m_World.LocalPairedNpc();
     for (const auto& s_Npc : Npcs()) {
+        if (s_Npc.id == s_LocalPair)
+            continue;
         const bool s_Alive = s_Npc.Alive();
         const bool s_HostDead = m_HostDead.count(s_Npc.id) != 0;
 
@@ -1753,7 +1785,7 @@ void Session::UpdateNpcsClient(float p_Dt) {
                 bool s_Decided = false;
 
                 if (MayTellDeath(s_Npc.id, false, m_TickNow, NpcOwner_Client, s_Decided) && m_KillRequested.insert(s_Npc.id).second)
-                    m_Conn->SendReliable(MsgType::NpcKillRequest, Encode(MsgNpcDied { m_Epoch, s_Npc.id, s_Time }));
+                    m_Conn->SendReliable(MsgType::NpcKillRequest, Encode(MakeNpcOutcome(s_Npc.id, s_Time)));
 
                 if (!s_Decided)
                     continue; // still alive to us until settled
@@ -1777,7 +1809,7 @@ void Session::ReportNpcKnockout(const NpcState& p_Npc, uint32_t p_TimeMs) {
         return;
     }
     if (m_KnownDown.insert(p_Npc.id).second)
-        m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MsgNpcDied { m_Epoch, p_Npc.id, p_TimeMs }));
+        m_Conn->SendReliable(MsgType::NpcKnockedOut, Encode(MakeNpcOutcome(p_Npc.id, p_TimeMs)));
 }
 
 void Session::UpdateLink(double p_Now) {
@@ -1967,6 +1999,7 @@ void Session::ReleasePuppets() {
     m_ClaimToldUntil.clear();
     m_ContactId = 0;
     m_ContactUntil = -1.0;
+    m_ContactPlacement.reset();
     m_NpcSent.clear();
     m_PoseSent.clear();
     m_HaveRemoteAvatar = false;

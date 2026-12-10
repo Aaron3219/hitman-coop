@@ -364,7 +364,8 @@ void MsgVictimPose::Write(ByteWriter& w) const {
 }
 
 bool MsgVictimPose::Read(ByteReader& r) {
-    return body.Read(r) && r.U64(id) && ReadTransform(r, xf) && r.U8(flags);
+    return body.Read(r) && body.pose.rotations.size() != 1 && r.U64(id) && id != 0 &&
+        ReadTransform(r, xf) && r.U8(flags) && !(flags & ~(NpcFlag_Alive | NpcFlag_Pacified));
 }
 
 namespace {
@@ -700,10 +701,17 @@ void MsgNpcDied::Write(ByteWriter& w) const {
     w.U32(epoch);
     w.U64(id);
     w.U32(timeMs);
+    w.U8(placement.has_value());
+    if (placement)
+        WriteTransform(w, *placement);
 }
 
 bool MsgNpcDied::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U64(id) && id != 0 && r.U32(timeMs);
+    uint8_t s_Placed = 0;
+    if (!r.U32(epoch) || !r.U64(id) || id == 0 || !r.U32(timeMs) || !r.U8(s_Placed) || s_Placed > 1)
+        return false;
+    placement.reset();
+    return !s_Placed || ReadTransform(r, placement.emplace());
 }
 
 void MsgItem::Write(ByteWriter& w) const {

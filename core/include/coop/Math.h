@@ -71,6 +71,25 @@ struct Pose {
     Vec3 pelvisPos;
 };
 
+// The pose must contain a root rotation.
+inline Transform PoseRootInWorld(const Transform& p_Frame, const Pose& p_Pose) {
+    const auto& q = p_Frame.rot;
+    const Vec3 v { q.x, q.y, q.z };
+    const auto s_Cross = [](Vec3 a, Vec3 b) {
+        return Vec3 { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+    };
+    const Vec3 s_Offset = p_Pose.rootPos;
+    const Vec3 s_TwiceCross = s_Cross(v, s_Offset) * 2.f;
+    const auto& b = p_Pose.rotations.front();
+    return {
+        p_Frame.pos + s_Offset + s_TwiceCross * q.w + s_Cross(v, s_TwiceCross),
+        Normalize({ q.w * b.x + q.x * b.w + q.y * b.z - q.z * b.y,
+            q.w * b.y - q.x * b.z + q.y * b.w + q.z * b.x,
+            q.w * b.z + q.x * b.y - q.y * b.x + q.z * b.w,
+            q.w * b.w - q.x * b.x - q.y * b.y - q.z * b.z }),
+    };
+}
+
 inline Pose Lerp(const Pose& a, const Pose& b, float t) {
     if (a.rotations.size() != b.rotations.size())
         return t < 0.5f ? a : b;

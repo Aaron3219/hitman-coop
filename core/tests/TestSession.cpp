@@ -327,6 +327,7 @@ TEST(Session_VictimStreamsAndReleases) {
     REQUIRE(d.StepUntilSynced(2.0));
 
     // The client's 47 chokes an NPC: its pose and place reach the host while it lasts.
+    d.clientWorld.pose.rotations.resize(2);
     d.clientWorld.victim.id = 77;
     d.clientWorld.victim.pose.rotations.assign(231, Quat {});
     d.clientWorld.victim.xf.pos = { 2.f, 1.f, 0.f };
@@ -1071,6 +1072,7 @@ TEST(Session_KnockoutCommitsOnTheVictimsPlaybackTimeline) {
     REQUIRE(d.StepUntilSynced(2.0));
 
     constexpr uint64_t c_Victim = 0x1001;
+    d.hostWorld.pose.rotations.resize(2);
     d.hostWorld.victim = { c_Victim, d.hostWorld.npcs[c_Victim].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
     d.Step(0.7, false);
     REQUIRE(d.clientWorld.remoteVictim.id == c_Victim);
@@ -1081,11 +1083,23 @@ TEST(Session_KnockoutCommitsOnTheVictimsPlaybackTimeline) {
     CHECK(d.clientWorld.remoteVictim.flags == NpcFlag_Alive);
     CHECK(!d.clientWorld.knockOuts.count(c_Victim));
 
+    d.Step(0.30, false);
+    CHECK(d.clientWorld.remoteVictim.flags == (NpcFlag_Alive | NpcFlag_Pacified));
+    CHECK(!d.clientWorld.knockOuts.count(c_Victim));
+
+    const auto s_Placement = d.hostWorld.victim.xf;
     d.hostWorld.victim = {};
     d.Step(0.36, false);
     CHECK(d.clientWorld.knockOuts[c_Victim] == 1);
+    REQUIRE(d.clientWorld.outcomePlacement);
+    CHECK(Distance(d.clientWorld.outcomePlacement->pos, s_Placement.pos) < 0.001f);
     CHECK(!d.clientWorld.remoteVictim.id && !d.clientWorld.puppets.count(c_Victim));
     CHECK(!d.clientWorld.shownNpcPoses.count(c_Victim));
+
+    d.hostWorld.npcs[c_Victim].flags = 0;
+    d.Step(1.8, false);
+    CHECK(d.clientWorld.killCalls[c_Victim] == 1);
+    CHECK(d.clientWorld.knockOuts[c_Victim] == 1);
 }
 
 TEST(Session_ChatAndMarksReachThePartner) {
@@ -2261,9 +2275,14 @@ TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
     world.bodyChanges.push_back(body);
     const double start = d.t;
     double dumpStart = 0.0;
+    world.pose.rotations.resize(2);
+    world.pose.rootPos = { 0.4f, 0.f, 0.f };
+    world.pose.rotations.front() = { 0.f, 0.f, 1.f, 0.f };
     world.localBodyPose.rotations.resize(2);
     d.onStep = [&](double now) {
         world.player.pos.x = static_cast<float>(2.0 * (now - start));
+        // A missing body capture must preserve the attachment through a network frame.
+        world.localBodyPose.rotations.resize(now - dumpStart > 0.36 && now - dumpStart < 0.48 ? 0 : 2);
         if (body.Held()) {
             body.xf.pos.x = world.player.pos.x - 1.f;
             body.xf.pos.z = body.phase == BodyPhase::Dumping ? static_cast<float>(now - dumpStart) : 0.f;
@@ -2291,11 +2310,19 @@ TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
     REQUIRE(watch.peerBodies.size() == 3);
     CHECK(watch.peerBodies.back().phase == BodyPhase::Hidden && watch.peerBodies.back().container == body.container);
     CHECK(std::count_if(watch.peerBodyFrames.begin(), watch.peerBodyFrames.end(), [](const auto& frame) {
-        // Mid-dump frames must have the animated root and still be one metre from the avatar.
+        // Mid-dump frames use the animated hero root, including its half-turn.
         return frame.change.phase == BodyPhase::Dumping && frame.change.xf.pos.z > 0.15f && frame.change.xf.pos.z < 0.75f &&
             std::abs(frame.change.xf.pos.z * 0.5f - frame.pose.rootPos.z) < 0.005f &&
-            std::abs(frame.avatar.pos.x - frame.change.xf.pos.x - 1.f) < 0.025f;
+            std::abs(frame.avatar.pos.x - frame.change.xf.pos.x - 1.4f) < 0.025f &&
+            AngleBetween(frame.avatar.rot, { 0.f, 0.f, 1.f, 0.f }) < 0.015f;
     }) > 20);
+    const auto s_CaptureGap = [](const auto& frame) {
+        return frame.change.phase == BodyPhase::Dumping && frame.change.xf.pos.z > 0.37f && frame.change.xf.pos.z < 0.48f;
+    };
+    REQUIRE(std::ranges::any_of(watch.peerBodyFrames, s_CaptureGap));
+    CHECK(std::ranges::none_of(watch.peerBodyFrames, [&](const auto& frame) {
+        return s_CaptureGap(frame) && frame.pose.rotations.empty();
+    }));
     const auto frames = watch.peerBodyFrames.size();
     d.Step(0.4);
     CHECK(watch.peerBodyFrames.size() == frames);

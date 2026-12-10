@@ -24,7 +24,7 @@ namespace coop {
 // 30: a fresh connection ID accompanies each session packet.
 // 31: visible equipment is sampled with the avatar and carries the model's relative transform.
 // 32: body transitions and skeleton samples play on the avatar's timeline.
-constexpr uint32_t kProtocolVersion = 33;
+constexpr uint32_t kProtocolVersion = 34;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -228,12 +228,11 @@ struct MsgPose {
     bool Read(ByteReader& r);
 };
 
-// An NPC the sender's 47 is taking down or dragging: its pose and place, so the other machine
-// plays the same choke, kill or drag on its copy of that NPC. Unreliable, at the avatar rate.
+// An NPC in a paired animation. Its pose root is relative to 47's animated root.
 struct MsgVictimPose {
-    MsgPose body; // epoch, sender time and the NPC's pose
+    MsgPose body; // epoch, sender time and the NPC's pose when a capture is available
     uint64_t id = 0;
-    Transform xf;
+    Transform xf; // actor placement for the handoff to local physics
     uint8_t flags = 0; // NpcFlag_* as the sender sees the NPC
 
     void Write(ByteWriter& w) const;
@@ -288,6 +287,7 @@ struct MsgNpcDied {
     uint32_t epoch = 0;
     uint64_t id = 0;
     uint32_t timeMs = 0;
+    std::optional<Transform> placement; // supplied for a paired takedown
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -348,7 +348,7 @@ struct MsgBody {
     BodyChange change;
     uint32_t timeMs = 0;
     enum Update : uint8_t { Transition, Motion, Snapshot } update = Transition;
-    Pose pose; // motion only, from the animator after physics and animation
+    Pose pose; // motion only, with the final skeleton root relative to 47's animated root
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

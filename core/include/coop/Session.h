@@ -58,16 +58,23 @@ public:
     virtual void SetRemoteSkeleton(const std::vector<int16_t>& /*p_Parents*/) {}
     virtual void ShowRemotePose(const Pose& /*p_Pose*/) {}
 
-    // An NPC the local 47 is taking down (flags are NpcFlag_*), and the partner's
-    // one shown here. Release comes once the partner's stream stops.
-    virtual bool GetLocalVictim(uint64_t& /*p_Id*/, Transform& /*p_Xf*/, Pose& /*p_Pose*/, uint8_t& /*p_Flags*/) { return false; }
-    virtual void ShowRemoteVictim(uint64_t /*p_Id*/, const Transform& /*p_Xf*/, const Pose& /*p_Pose*/, uint8_t /*p_Flags*/) {}
+    // Paired motion relative to 47's animated root. The victim's identity and state
+    // also travel when the animator has no fresh pose.
+    virtual uint64_t LocalPairedNpc() const { return 0; }
+    virtual bool GetLocalVictim(const Transform* /*p_Avatar*/, uint64_t& /*p_Id*/, Transform& /*p_Xf*/, Pose& /*p_Pose*/, uint8_t& /*p_Flags*/) { return false; }
+    virtual void ShowRemoteVictim(uint64_t /*p_Id*/, const Transform& /*p_Xf*/, const Transform& /*p_Avatar*/, const Pose& /*p_Pose*/, uint8_t /*p_Flags*/) {}
     virtual void ReleaseRemoteVictim() {}
 
     // Mission NPCs only; the partner's stand-in must not be listed.
     virtual void ListNpcs(std::vector<NpcState>& p_Out) const = 0;
     virtual void SetNpcTransform(uint64_t p_Id, const Transform& p_Xf, std::optional<Quat> p_Root = {}) = 0;
     virtual void KillNpc(uint64_t p_Id) = 0;
+    virtual void ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<Transform>& /*p_Placement*/) {
+        if (p_Dead)
+            KillNpc(p_Id);
+        else
+            KnockOutNpc(p_Id);
+    }
     // The game itself said the NPC was killed here, a moment ago (its Kill event). A world that
     // can't tell says yes.
     virtual bool KilledHere(uint64_t p_Id) const { (void)p_Id; return true; }
@@ -97,9 +104,9 @@ public:
     virtual void ResetItems() {}
     // Body transitions are reliable. While held, rendered poses go on the avatar cadence.
     virtual void CollectBodyChanges(std::vector<BodyChange>& /*p_Changes*/, std::vector<BodyChange>& /*p_Held*/) {}
-    virtual bool GetLocalBodyPose(uint64_t /*p_Id*/, const Transform& /*p_Xf*/, Pose& /*p_Pose*/) { return false; }
+    virtual bool GetLocalBodyPose(uint64_t /*p_Id*/, const Transform& /*p_Avatar*/, Pose& /*p_Pose*/) { return false; }
     virtual void ApplyPeerBody(const BodyChange& /*p_Change*/) {}
-    virtual void ShowPeerBody(const BodyChange& p_Change, const Pose& /*p_Pose*/) { ApplyPeerBody(p_Change); }
+    virtual void ShowPeerBody(const BodyChange& p_Change, const Transform& /*p_Avatar*/, const Pose& /*p_Pose*/) { ApplyPeerBody(p_Change); }
     virtual void ResetBodySync() {}
     // NPCs alert in our game by its own doing (not alerts we copied from the partner).
     virtual void CollectAlerts(std::vector<NpcAlert>& p_Out) { (void)p_Out; }
@@ -513,6 +520,9 @@ private:
     TimedBuffer<MsgAvatarState> m_RemoteAvatar;
     PoseBuffer m_RemotePose;
     std::optional<double> m_RemotePlaybackTime;
+    std::optional<Transform> m_RemotePairedFrame;
+    std::optional<Transform> m_LocalPairedFrame;
+    bool m_AvatarSentThisTick = false;
     Pose m_PoseScratch;
     uint64_t m_PosesReceived = 0;
     struct VictimMotion {
@@ -549,7 +559,8 @@ private:
     std::unordered_map<uint64_t, bool> m_HostNpcAlive;      // host: last seen alive state
     std::unordered_map<uint64_t, NpcState> m_HostNpcs;      // client: latest host state
     std::unordered_set<uint64_t> m_HostDead;                // client: deaths announced by the host
-    struct NpcOutcome { uint32_t timeMs; double received; bool dead; };
+    struct NpcOutcome { uint32_t timeMs; double received; bool dead; std::optional<Transform> placement; };
+    MsgNpcDied MakeNpcOutcome(uint64_t p_Id, uint32_t p_TimeMs) const;
     std::unordered_map<uint64_t, NpcOutcome> m_NpcOutcomes;
     std::unordered_map<uint64_t, bool> m_ClientNpcAlive;    // client: last seen local alive state
     std::unordered_map<uint64_t, double> m_DeadSince;      // NPCs reading as dead here, not told yet: since when
@@ -618,6 +629,7 @@ private:
     // handed to it (and its own copy stops being a puppet at once).
     uint64_t m_ContactId = 0;
     double m_ContactUntil = -1.0;
+    std::optional<Transform> m_ContactPlacement;
     // NPCs our 47 hit (ClaimNpc), ours to run until then.
     std::unordered_map<uint64_t, double> m_ClaimedUntil;
     std::unordered_map<uint64_t, double> m_ClaimToldUntil; // client: what the host was last told
@@ -637,28 +649,21 @@ private:
     std::vector<ItemChange> m_ItemScratch;
     std::vector<BodyChange> m_BodyChanges;
     std::vector<BodyChange> m_HeldBodies;
-    struct BodyFrame {
-        Transform xf;
-        Pose pose;
-
-        friend BodyFrame Lerp(const BodyFrame& a, const BodyFrame& b, float t) {
-            return { coop::Lerp(a.xf, b.xf, t), coop::Lerp(a.pose, b.pose, t) };
-        }
-    };
     struct PeerBodyPhase {
         BodyChange change;
         uint32_t sequence;
         uint32_t timeMs;
         double received;
         double lastMotion;
+        double lastPose = -100.0;
         bool applied = false;
-        TimedBuffer<BodyFrame> motion { 0.1, 24 };
+        TimedBuffer<Transform> motion { 0.1, 24 };
+        PoseBuffer poses { 0.1, 24 };
     };
     std::unordered_map<uint64_t, std::deque<PeerBodyPhase>> m_PeerBodies;
     std::unordered_map<uint64_t, uint32_t> m_SentBodyPhases;
-    BodyFrame m_BodyFrameScratch;
+    Pose m_BodyPoseScratch;
     uint32_t m_NextBodySequence = 0;
-    double m_NextBodySend = 0.0;
     MsgAlerts m_AlertSend;
     double m_NextAlertSend = 0.0;
     std::vector<std::vector<uint8_t>> m_OutScratch;

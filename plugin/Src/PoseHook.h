@@ -53,7 +53,7 @@ void SetTargetMap(const std::vector<int32_t>& p_Map);
 
 // Extra targets (the partner's takedown victims): each animator is given its pose every frame
 // until cleared. False when all slots are in use.
-bool SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose);
+bool SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose, const coop::Transform* p_Frame = nullptr);
 void ClearPoseFor(void* p_Animator);
 // Animators whose own pose is recorded (our NPCs near the partner, sent to them), and the latest.
 void SetWatched(const std::vector<void*>& p_Animators);
@@ -63,8 +63,8 @@ bool WatchedPose(void* p_Animator, const coop::Transform& p_Frame, std::vector<B
 void* BodyAnimator(const void* p_Character);
 void WatchAvatar(void* p_Animator);
 void WatchBody(void* p_Animator);
-bool BodyPose(void* p_Animator, coop::Transform& p_Frame, std::vector<Bone>& p_Out);
-void SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose);
+bool BodyPose(void* p_Animator, const coop::Transform& p_Frame, std::vector<Bone>& p_Out);
+void SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release = false);
 void ReleaseBodyPose(void* p_Animator);
 void ClearBodyPose(void* p_Animator);
 void ClearBodyPoses();

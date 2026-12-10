@@ -71,18 +71,20 @@ public:
         ++remotePoses;
     }
 
-    bool GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override {
+    uint64_t LocalPairedNpc() const override { return victim.id; }
+
+    bool GetLocalVictim(const coop::Transform* p_Avatar, uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override {
         if (!inScene || !victim.id)
             return false;
 
         p_Id = victim.id;
         p_Xf = victim.xf;
-        p_Pose = victim.pose;
+        p_Pose = p_Avatar ? victim.pose : coop::Pose {};
         p_Flags = victim.flags;
         return true;
     }
 
-    void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override {
+    void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Transform&, const coop::Pose& p_Pose, uint8_t p_Flags) override {
         remoteVictim = { p_Id, p_Xf, p_Pose, p_Flags };
         ++remoteVictimPoses;
     }
@@ -153,6 +155,13 @@ public:
             s_It->second.flags &= ~coop::NpcFlag_Alive;
     }
 
+    void ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<coop::Transform>& p_Placement) override {
+        outcomePlacement = p_Placement;
+        IGameWorld::ApplyNpcOutcome(p_Id, p_Dead, p_Placement);
+    }
+
+    std::optional<coop::Transform> outcomePlacement;
+
     void CollectItemChanges(std::vector<coop::ItemChange>& p_Out) override {
         p_Out.insert(p_Out.end(), itemChanges.begin(), itemChanges.end());
         itemChanges.clear();
@@ -171,8 +180,8 @@ public:
         return !p_Out.rotations.empty();
     }
     void ApplyPeerBody(const coop::BodyChange& p_Change) override { peerBodies.push_back(p_Change); }
-    void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Pose& p_Pose) override {
-        peerBodyFrames.push_back({ p_Change, p_Pose, remoteXf });
+    void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transform& p_Avatar, const coop::Pose& p_Pose) override {
+        peerBodyFrames.push_back({ p_Change, p_Pose, p_Avatar });
     }
     void CollectAlerts(std::vector<coop::NpcAlert>& p_Out) override { p_Out = alerts; }
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override {

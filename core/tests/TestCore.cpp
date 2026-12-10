@@ -135,6 +135,12 @@ TEST(Protocol_RoundTripAll) {
     {
         MsgNpcDied m { 4, 0x1234, 1850 }, o;
         CHECK(Decode(Encode(m), o) && o.epoch == 4 && o.id == 0x1234 && o.timeMs == 1850);
+        m.placement = Transform { { 1.f, 2.f, 3.f }, { 0.f, 0.f, 1.f, 0.f } };
+        REQUIRE(Decode(Encode(m), o) && o.placement);
+        CHECK(Distance(o.placement->pos, m.placement->pos) < 0.001f);
+        CHECK(AngleBetween(o.placement->rot, m.placement->rot) < 0.001f);
+        m.placement.reset();
+        CHECK(Decode(Encode(m), o) && !o.placement);
     }
     {
         MsgMissionEvent m { "ContractEnd", "{\"x\":1}" }, o;

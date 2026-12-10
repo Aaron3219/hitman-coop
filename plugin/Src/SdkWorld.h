@@ -50,8 +50,9 @@ public:
     void ShowRemotePose(const coop::Pose& p_Pose) override;
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override;
     void SetRemoteSkeleton(const std::vector<int16_t>& p_Parents) override;
-    bool GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override;
-    void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override;
+    uint64_t LocalPairedNpc() const override { return m_LocalVictimId; }
+    bool GetLocalVictim(const coop::Transform* p_Avatar, uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override;
+    void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Transform& p_Avatar, const coop::Pose& p_Pose, uint8_t p_Flags) override;
     void ReleaseRemoteVictim() override;
     void ListNpcs(std::vector<coop::NpcState>& p_Out) const override;
     void SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override;
@@ -88,6 +89,7 @@ public:
     void ApplyPendingPuppets();
     std::vector<PoseHook::Bone> m_NpcPoseBones;
     void KillNpc(uint64_t p_Id) override;
+    void ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<coop::Transform>& p_Placement) override;
     void OnPeerMissionEvent(const std::string& p_Name, const std::string& p_Json) override;
     void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) override;
     void OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) override;
@@ -99,9 +101,9 @@ public:
     void ApplyPeerItem(const coop::ItemChange& p_Change) override;
     void ResetItems() override;
     void CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held) override;
-    bool GetLocalBodyPose(uint64_t p_Id, const coop::Transform& p_Xf, coop::Pose& p_Pose) override;
+    bool GetLocalBodyPose(uint64_t p_Id, const coop::Transform& p_Avatar, coop::Pose& p_Pose) override;
     void ApplyPeerBody(const coop::BodyChange& p_Change) override;
-    void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Pose& p_Pose) override;
+    void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transform& p_Avatar, const coop::Pose& p_Pose) override;
     void ResetBodySync() override;
     void CollectAlerts(std::vector<coop::NpcAlert>& p_Out) override;
     void ApplyPeerAlerts(const std::vector<coop::NpcAlert>& p_Alerts) override;
@@ -756,13 +758,12 @@ private:
     void PickLocalVictim();
     ZActor* m_LocalVictim = nullptr;
     uint64_t m_LocalVictimId = 0;
-    double m_LocalVictimDownAt = -1.0;
+    std::optional<coop::Transform> m_RemoteVictimFrame;
     std::vector<PoseHook::Bone> m_VictimBones;
     // The partner's victim, posed and placed as on their screen.
     ZActor* m_RemoteVictim = nullptr;
     uint64_t m_RemoteVictimId = 0;
     uint8_t m_RemoteVictimFlags = 0;
-    coop::Transform m_RemoteVictimFrame;
     void* m_RemoteVictimAnimator = nullptr;
     std::vector<PoseHook::Bone> m_RemoteVictimBones;
     uint64_t m_VictimPosesShown = 0;
@@ -902,9 +903,6 @@ private:
     // Its AI held still while the partner has it: standing beside our 47's takedown, it saw that
     // and raised the alarm, though the partner was taking it down at the same moment.
     bool m_RemoteVictimStilled = false;
-    // Knocked out by the partner. There is no way to knock an NPC out on command, so here it is
-    // killed without a ragdoll and held in the partner's last pose, but still reported as alive.
-    std::unordered_set<uint64_t> m_HeldDown;
     double m_RemotePoseTime = -100.0;
     double m_PartnerShownTime = 0.0;
     std::string m_TrackPath;
