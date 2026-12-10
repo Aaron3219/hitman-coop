@@ -40,7 +40,7 @@ std::mutex g_BodyMutex;
 std::atomic<void*> g_BodySource { nullptr };
 std::atomic<void*> g_AvatarAnimator { nullptr };
 std::atomic<void*> g_FinalTarget { nullptr };
-std::atomic<uint32_t> g_FinalTargetCount { 0 };
+std::atomic<uint64_t> g_FinalTargetFrame { 0 };
 std::atomic<uint64_t> g_Frame { 1 };
 std::array<PoseSample, 2> g_AvatarSamples;
 std::array<PoseSample, 2> g_BodySamples;
@@ -72,6 +72,8 @@ constexpr size_t c_Extras = 64;  // the partner's victim and their NPCs near us 
 constexpr size_t c_Watched = 40; // our NPCs near the partner, whose poses we send (Session's npcPoseMax and some)
 
 std::atomic<void*> g_Sources[c_Channels] {};
+std::atomic<void*> g_FinalVictimSource { nullptr };
+PoseSample g_FinalVictimPose;
 std::atomic<void*> g_Target { nullptr };
 std::atomic<void*> g_Extras[c_Extras] {};
 std::vector<PoseHook::Bone> g_ExtraPoses[c_Extras];
@@ -428,9 +430,11 @@ bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_
     XMStoreFloat4(&s_Rot, XMQuaternionNormalize(XMQuaternionRotationMatrix(s_New)));
     const float s_Q[4] = { s_Rot.x, s_Rot.y, s_Rot.z, s_Rot.w };
     WriteRotation(p_Root, s_Q);
-    p_Root.pos[0] = XMVectorGetX(s_New.r[3]);
-    p_Root.pos[1] = XMVectorGetY(s_New.r[3]);
-    p_Root.pos[2] = XMVectorGetZ(s_New.r[3]);
+    if (!p_Pin.rotationOnly) {
+        p_Root.pos[0] = XMVectorGetX(s_New.r[3]);
+        p_Root.pos[1] = XMVectorGetY(s_New.r[3]);
+        p_Root.pos[2] = XMVectorGetZ(s_New.r[3]);
+    }
     if (s_Aligned) {
         g_PinAligned.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -484,7 +488,7 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
 
     const int s_Watched = PoseSlot(p_This, g_Watched);
     const int s_Extra = PoseSlot(p_This, g_Extras);
-    const bool s_SourceVictim = p_This == g_Sources[1].load(std::memory_order_relaxed);
+    const bool s_SourceVictim = p_This == g_FinalVictimSource.load(std::memory_order_relaxed);
     const bool s_FinalTarget = p_This == g_FinalTarget.load(std::memory_order_relaxed);
     const bool s_BodyOrAvatar = p_This == g_BodySource.load(std::memory_order_relaxed) ||
         p_This == g_AvatarAnimator.load(std::memory_order_relaxed) || BodyBucket(p_This).load(std::memory_order_relaxed) != 0;
@@ -501,7 +505,7 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
     if (s_FinalTarget) {
         std::lock_guard s_Lock(g_Mutex);
         if (p_This == g_FinalTarget) {
-            g_FinalTargetCount = s_Count;
+            g_FinalTargetFrame = g_Frame.load(std::memory_order_relaxed);
             ApplyTargetPose(s_Bones, s_Count, p_World, s_Pinned ? &s_Pin : nullptr, g_BodyWorldLayout, s_Count == g_TargetCount);
         }
         return;
@@ -510,8 +514,8 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
     CaptureRoot(p_This, s_Bones[0], p_World, true);
     if (s_SourceVictim || s_Watched >= 0 || s_Extra >= 0) {
         std::lock_guard s_Lock(g_Mutex);
-        if (s_SourceVictim && p_This == g_Sources[1])
-            CapturePose(g_SourcePoses[1], s_Bones, s_Count, p_World, true);
+        if (s_SourceVictim && p_This == g_FinalVictimSource)
+            CapturePose(g_FinalVictimPose, s_Bones, s_Count, p_World, true);
         if (s_Watched >= 0 && p_This == g_Watched[s_Watched])
             CapturePose(g_WatchedPoses[s_Watched], s_Bones, s_Count, p_World, true);
         ApplyExtraPose(p_This, s_Extra, s_Bones, s_Count, p_World, g_BodyWorldLayout, s_Pinned);
@@ -635,8 +639,11 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
         g_TargetCalls.fetch_add(1, std::memory_order_relaxed);
         g_TargetCount = s_Count;
         g_TargetNative.assign(s_Bones, s_Bones + s_Count);
-        if (g_FinalTargetCount != s_Count)
-            ApplyTargetPose(s_Bones, s_Count, p_World, s_Pinned && !g_FinalTargetCount ? &s_Pin : nullptr, g_PinLayout);
+        const uint64_t s_LastFinal = g_FinalTargetFrame.load(std::memory_order_relaxed);
+        const bool s_FinalEvaluating = s_LastFinal && g_Frame.load(std::memory_order_relaxed) - s_LastFinal <= 1;
+        // Absolute root coordinates can be applied at either stage, even when both run.
+        const bool s_PinHere = s_Pinned && (!s_FinalEvaluating || (s_Pin.worldRotation && s_Pin.worldPosition));
+        ApplyTargetPose(s_Bones, s_Count, p_World, s_PinHere ? &s_Pin : nullptr, g_PinLayout);
     }
 }
 
@@ -911,7 +918,9 @@ void PoseHook::Uninstall() {
 
     g_Target = nullptr;
     g_FinalTarget = nullptr;
-    g_FinalTargetCount = 0;
+    g_FinalTargetFrame = 0;
+    g_FinalVictimSource = nullptr;
+    g_FinalVictimPose.capturedAt = 0;
     g_HasTargetPose = false;
 }
 
@@ -934,11 +943,21 @@ void PoseHook::SetTarget(void* p_Animator) {
     g_Target = p_Animator;
 }
 
+void PoseHook::SetVictimSource(void* p_Inner, void* p_Final) {
+    if (p_Inner == g_Sources[1] && p_Final == g_FinalVictimSource)
+        return;
+    std::lock_guard s_Lock(g_Mutex);
+    g_Sources[1] = p_Inner;
+    g_FinalVictimSource = p_Final;
+    g_SourcePoses[1].capturedAt = 0;
+    g_FinalVictimPose.capturedAt = 0;
+}
+
 void PoseHook::SetFinalTarget(void* p_Animator) {
     if (p_Animator == g_FinalTarget)
         return;
     std::lock_guard s_Lock(g_Mutex);
-    g_FinalTargetCount = 0;
+    g_FinalTargetFrame = 0;
     g_FinalTarget = p_Animator;
 }
 
@@ -973,6 +992,9 @@ bool PoseHook::SourcePoseInFrame(const coop::Transform& p_Frame, std::vector<Bon
             s_FinalRoot = s_Root;
     }
     std::lock_guard s_Lock(g_Mutex);
+    if (p_Channel == 1 && g_FinalVictimPose.capturedAt + 50 >= g_SourcePoses[1].capturedAt &&
+        PoseInFrame(g_FinalVictimPose, p_Frame, p_Out))
+        return true;
     if (!PoseInFrame(g_SourcePoses[p_Channel], p_Frame, p_Out))
         return false;
     if (s_FinalRoot)
@@ -1115,29 +1137,38 @@ void PoseHook::SetRootSources(const std::vector<void*>& p_Animators) {
     g_ReadRoots.store(!g_RootSources.empty(), std::memory_order_relaxed);
 }
 
-std::optional<coop::Quat> PoseHook::WorldRootRotation(void* p_Animator, const coop::Transform& p_Frame) {
-    AnimatedRoot s_Root;
+std::optional<coop::Quat> PoseHook::WorldRootRotation(void* p_Animator, const coop::Transform& p_Frame, void* p_Fallback) {
+    std::array<AnimatedRoot, 2> s_Samples {};
     {
         std::lock_guard s_Lock(g_RootMutex);
-        const auto s_It = g_RootSources.find(p_Animator);
-        if (s_It == g_RootSources.end() || !s_It->second.capturedAt || GetTickCount64() - s_It->second.capturedAt > 350)
-            return std::nullopt;
-        s_Root = s_It->second;
+        if (const auto s_It = g_RootSources.find(p_Animator); s_It != g_RootSources.end())
+            s_Samples[0] = s_It->second;
+        if (p_Fallback && p_Fallback != p_Animator)
+            if (const auto s_It = g_RootSources.find(p_Fallback); s_It != g_RootSources.end())
+                s_Samples[1] = s_It->second;
     }
 
-    const float s_Pos[] { p_Frame.pos.x, p_Frame.pos.y, p_Frame.pos.z };
-    float s_Rows[4][3];
-    if (!WorldRows(s_Root.world, s_Pos, s_Rows, true, s_Root.final ? g_BodyWorldLayout : g_PinLayout))
-        return std::nullopt;
-
     using namespace DirectX;
-    const XMVECTOR s_Bone = XMLoadFloat4(reinterpret_cast<const XMFLOAT4*>(s_Root.root.rot));
-    if (!std::isfinite(XMVectorGetX(XMVector4LengthSq(s_Bone))) || XMVectorGetX(XMVector4LengthSq(s_Bone)) < 0.1f)
-        return std::nullopt;
-    const XMVECTOR s_Animated = XMQuaternionRotationMatrix(WorldMatrix(s_Rows));
-    XMFLOAT4 s_Result;
-    XMStoreFloat4(&s_Result, XMQuaternionNormalize(XMQuaternionMultiply(s_Bone, s_Animated)));
-    return coop::Quat { s_Result.x, s_Result.y, s_Result.z, s_Result.w };
+    if (s_Samples[1].capturedAt > s_Samples[0].capturedAt + 50)
+        std::swap(s_Samples[0], s_Samples[1]);
+    const uint64_t s_Now = GetTickCount64();
+    const float s_Pos[] { p_Frame.pos.x, p_Frame.pos.y, p_Frame.pos.z };
+    for (const auto& s_Root : s_Samples) {
+        float s_Rows[4][3];
+        if (!s_Root.capturedAt || s_Now - s_Root.capturedAt > 150 ||
+            !WorldRows(s_Root.world, s_Pos, s_Rows, true, s_Root.final ? g_BodyWorldLayout : g_PinLayout))
+            continue;
+
+        const auto s_Bone = XMLoadFloat4(reinterpret_cast<const XMFLOAT4*>(s_Root.root.rot));
+        const float s_Length = XMVectorGetX(XMVector4LengthSq(s_Bone));
+        if (!std::isfinite(s_Length) || s_Length < 0.1f)
+            continue;
+        const auto s_Animated = XMQuaternionRotationMatrix(WorldMatrix(s_Rows));
+        XMFLOAT4 s_Result;
+        XMStoreFloat4(&s_Result, XMQuaternionNormalize(XMQuaternionMultiply(s_Bone, s_Animated)));
+        return coop::Quat { s_Result.x, s_Result.y, s_Result.z, s_Result.w };
+    }
+    return std::nullopt;
 }
 
 void PoseHook::SetPins(std::vector<Pin>& p_Pins) {

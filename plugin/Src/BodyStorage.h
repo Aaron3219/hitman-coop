@@ -28,6 +28,7 @@ bool TranslateRagdoll(const ZActor* p_Body, const float4& p_From, const float4& 
 // Rig index of the limb held by the native drag constraint, or -1.
 int32_t DragGripBone(const ZActor* p_Body);
 ZActor* GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMovements);
+ZActor* GetSubdueTarget(const ZHitman5* p_Player);
 void MarkHidden(ZActor* p_Body);
 void ClearActorIcon(ZActor* p_Body);
 

@@ -76,18 +76,18 @@ public:
 
     uint64_t LocalPairedNpc() const override { return victim.id; }
 
-    bool GetLocalVictim(const coop::Transform* p_Avatar, uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override {
+    bool GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override {
         if (!inScene || !victim.id)
             return false;
 
         p_Id = victim.id;
         p_Xf = victim.xf;
-        p_Pose = p_Avatar ? victim.pose : coop::Pose {};
+        p_Pose = victim.pose;
         p_Flags = victim.flags;
         return true;
     }
 
-    void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Transform&, const coop::Pose& p_Pose, uint8_t p_Flags) override {
+    void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override {
         remoteVictim = { p_Id, p_Xf, p_Pose, p_Flags };
         ++remoteVictimPoses;
     }
@@ -110,6 +110,11 @@ public:
             p_Out.push_back(s_Npc);
     }
 
+    std::unordered_set<uint64_t> talkTargets;
+    std::unordered_set<uint64_t> activeTalks;
+    bool IsStoryTalkTarget(uint64_t p_Id) const override { return talkTargets.contains(p_Id); }
+    bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return activeTalks.contains(p_Id); }
+
     void SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override {
         // A puppet whose placing doesn't take (as one whose legs walk it off between placings).
         if (unplaceable.count(p_Id))
@@ -119,6 +124,8 @@ public:
             s_It->second.xf = p_Xf;
             if (p_Root)
                 npcRoots[p_Id] = *p_Root;
+            else
+                npcRoots.erase(p_Id);
             npcPhase[p_Id] = PhaseFromPosition(p_Id, p_Xf.pos);
             ++npcCorrections;
         }

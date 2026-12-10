@@ -281,7 +281,7 @@ void MsgNpcClaim::Write(ByteWriter& w) const {
 }
 
 bool MsgNpcClaim::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U64(id) && r.U16(tenths) && r.U8(kind) && id != 0 && kind <= NpcClaim_StoryScene;
+    return r.U32(epoch) && r.U64(id) && r.U16(tenths) && r.U8(kind) && id != 0 && kind <= NpcClaim_StoryTalk;
 }
 
 void MsgSceneReady::Write(ByteWriter& w) const {
@@ -370,8 +370,10 @@ MsgAvatarState Lerp(const MsgAvatarState& p_From, const MsgAvatarState& p_To, fl
 
     MsgAvatarState s_Result = p_From;
     s_Result.xf = Lerp(p_From.xf, p_To.xf, p_T);
-    if (p_From.animatedRoot || p_To.animatedRoot)
-        s_Result.animatedRoot = Lerp(p_From.animatedRoot.value_or(p_From.xf), p_To.animatedRoot.value_or(p_To.xf), p_T);
+    if (p_From.animatedRoot && p_To.animatedRoot)
+        s_Result.animatedRoot = Lerp(*p_From.animatedRoot, *p_To.animatedRoot, p_T);
+    else if (s_Result.animatedRoot)
+        s_Result.animatedRoot->pos = s_Result.animatedRoot->pos + (s_Result.xf.pos - p_From.xf.pos);
     if (p_From.gripOffset && p_To.gripOffset)
         s_Result.gripOffset = Lerp(*p_From.gripOffset, *p_To.gripOffset, p_T);
     for (auto& s_Item : s_Result.equipment) {
@@ -390,11 +392,13 @@ void MsgVictimPose::Write(ByteWriter& w) const {
     w.U64(id);
     WriteTransform(w, xf);
     w.U8(flags);
+    w.Bool(ended);
 }
 
 bool MsgVictimPose::Read(ByteReader& r) {
     return body.Read(r) && body.pose.rotations.size() != 1 && r.U64(id) && id != 0 &&
-        ReadTransform(r, xf) && r.U8(flags) && !(flags & ~(NpcFlag_Alive | NpcFlag_Pacified));
+        ReadTransform(r, xf) && r.U8(flags) && !(flags & ~(NpcFlag_Alive | NpcFlag_Pacified)) &&
+        r.Bool(ended) && (!ended || body.pose.rotations.empty());
 }
 
 namespace {

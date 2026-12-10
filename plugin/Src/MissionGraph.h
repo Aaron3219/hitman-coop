@@ -137,6 +137,12 @@ inline constexpr uint64_t c_StateEntity = 0x101C483D6AC6D733;
 inline constexpr uint64_t c_StateSetTemplate = 0x00C854B2D821C680;
 inline constexpr uint64_t c_StateSetProxy = 0xD6ED03FEB3794C79;
 inline constexpr uint64_t c_DartmoorScenario = 0x0061ABD80908FB2A;
+// Set after the foyer greeting or the investigator's next approach, respectively.
+inline constexpr uint64_t c_DartmoorFoyerReply = 0x2B4D67A758DBEFAD;
+inline constexpr uint64_t c_DartmoorInvestigatorReply = 0xC5AE958822A064D9;
+inline constexpr uint64_t c_DartmoorFoyerGreeting = 0xD8854DA46123F9C6;
+inline constexpr uint64_t c_DartmoorReactToInvestigator = 0x265C6585BE4BBE2F;
+inline constexpr uint64_t c_DartmoorButler = 0x031D7B88F0C24755;
 
 constexpr bool TalkTo(uint64_t p_Blueprint) {
     return p_Blueprint == c_TalkTo || p_Blueprint == c_TalkToLambic;

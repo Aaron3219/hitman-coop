@@ -65,15 +65,16 @@ public:
     virtual void SetRemoteSkeleton(const std::vector<int16_t>& /*p_Parents*/) {}
     virtual void ShowRemotePose(const Pose& /*p_Pose*/) {}
 
-    // Paired motion relative to 47's animated root. The victim's identity and state
-    // also travel when the animator has no fresh pose.
+    // Paired motion with the victim's own world transform as the pose frame.
     virtual uint64_t LocalPairedNpc() const { return 0; }
-    virtual bool GetLocalVictim(const Transform* /*p_Avatar*/, uint64_t& /*p_Id*/, Transform& /*p_Xf*/, Pose& /*p_Pose*/, uint8_t& /*p_Flags*/) { return false; }
-    virtual void ShowRemoteVictim(uint64_t /*p_Id*/, const Transform& /*p_Xf*/, const Transform& /*p_Avatar*/, const Pose& /*p_Pose*/, uint8_t /*p_Flags*/) {}
+    virtual bool GetLocalVictim(uint64_t& /*p_Id*/, Transform& /*p_Xf*/, Pose& /*p_Pose*/, uint8_t& /*p_Flags*/) { return false; }
+    virtual void ShowRemoteVictim(uint64_t /*p_Id*/, const Transform& /*p_Xf*/, const Pose& /*p_Pose*/, uint8_t /*p_Flags*/) {}
     virtual void ReleaseRemoteVictim() {}
 
     // Mission NPCs only; the partner's stand-in must not be listed.
     virtual void ListNpcs(std::vector<NpcState>& p_Out) const = 0;
+    virtual bool IsStoryTalkTarget(uint64_t /*p_Id*/) const { return false; }
+    virtual bool IsLocalStoryTalkActive(uint64_t /*p_Id*/) const { return false; }
     virtual void SetNpcTransform(uint64_t p_Id, const Transform& p_Xf, std::optional<Quat> p_Root = {}) = 0;
     virtual void KillNpc(uint64_t p_Id) = 0;
     // False while the actor is unavailable or the engine has yet to apply the result.
@@ -529,6 +530,9 @@ private:
     // Avatar
     double m_NextAvatarSend = 0.0;
     TimedBuffer<MsgAvatarState> m_RemoteAvatar;
+    std::optional<uint32_t> m_LastRemoteAvatarMs;
+    std::optional<uint32_t> m_LastAvatarRootMs;
+    Transform m_LastAvatarRootOffset;
     PoseBuffer m_RemotePose;
     std::optional<double> m_RemotePlaybackTime;
     std::optional<Transform> m_RemotePairedFrame;
@@ -562,8 +566,17 @@ private:
     bool m_VictimShown = false;
     VictimMotion m_VictimScratch;
     MsgVictimPose m_VictimSend;
+    uint64_t m_SendingVictim = 0;
+    bool m_SentFirstVictimPose = false;
+    uint64_t m_LastVictimUpdateId = 0;
+    uint32_t m_LastVictimUpdateMs = 0;
+    uint32_t m_FirstVictimUpdateMs = 0;
+    std::optional<uint32_t> m_VictimEndMs;
+    bool m_VictimEndedDown = false;
 
     void ResetVictim();
+    void ResetVictimStream();
+    void UpdateLocalVictim(double p_Now, uint32_t p_TimeMs);
     bool m_RemoteAvatarShown = false;
     bool m_HasLocalOutfitSent = false;
     OutfitDesc m_LastSentOutfit;
@@ -588,7 +601,7 @@ private:
         std::optional<Transform> placement;
         double retryAt = 0.0;
     };
-    MsgNpcDied MakeNpcOutcome(uint64_t p_Id, uint32_t p_TimeMs) const;
+    MsgNpcDied MakeNpcOutcome(const NpcState& p_Npc, uint32_t p_TimeMs) const;
     std::unordered_map<uint64_t, NpcOutcome> m_NpcOutcomes;
     std::unordered_map<uint64_t, bool> m_ClientNpcAlive;    // client: last seen local alive state
     std::unordered_map<uint64_t, double> m_DeadSince;      // NPCs reading as dead here, not told yet: since when
@@ -619,8 +632,9 @@ private:
 
         friend NpcMotion Lerp(const NpcMotion& a, const NpcMotion& b, float t) {
             NpcMotion s_Result { coop::Lerp(a.xf, b.xf, t), {} };
-            if (a.root || b.root)
-                s_Result.root = Nlerp(a.root.value_or(a.xf.rot), b.root.value_or(b.xf.rot), t);
+            s_Result.root = t >= 1.f ? b.root : a.root;
+            if (a.root && b.root)
+                s_Result.root = Nlerp(*a.root, *b.root, t);
             return s_Result;
         }
     };
@@ -635,6 +649,8 @@ private:
         bool hasPoseTime = false;
         double lastPose = -100.0;
         NpcMotion latest;
+        std::optional<uint32_t> rootMissingSinceMs;
+        void PushMotion(double p_Now, uint32_t p_TimeMs, NpcMotion p_Motion);
         uint32_t motionTimeMs = 0;
         bool hasMotionTime = false;
         bool present = false;    // the owner has sent placement, and has not removed it
@@ -652,15 +668,18 @@ private:
     // Host: NPCs the client's game says are after the client's 47 (hunting, arresting, fighting),
     // and until when (the client sends its alerts a few times a second).
     std::unordered_map<uint64_t, double> m_ClientChasedUntil;
-    std::unordered_map<uint64_t, double> m_ClientStoryUntil;
-    std::unordered_map<uint64_t, double> m_StoryClaimRenewAt;
+    struct StoryClaim {
+        double until = 0.0;
+        uint8_t kind = NpcClaim_StoryScene;
+    };
+    std::unordered_map<uint64_t, StoryClaim> m_ClientStoryClaims;
+    std::unordered_map<uint64_t, StoryClaim> m_SentStoryClaims;
     // The NPC our 47 is in contact with (fighting, choking, subduing), standing, and until when:
     // it must be run by our own game. On the client it was a puppet whose AI the partner's game
     // ran, and fists went through it without a reaction. The host keeps its own; a client's is
     // handed to it (and its own copy stops being a puppet at once).
     uint64_t m_ContactId = 0;
     double m_ContactUntil = -1.0;
-    std::optional<Transform> m_ContactPlacement;
     // NPCs our 47 hit (ClaimNpc), ours to run until then.
     std::unordered_map<uint64_t, double> m_ClaimedUntil;
     std::unordered_map<uint64_t, double> m_ClaimToldUntil; // client: what the host was last told
@@ -668,7 +687,8 @@ private:
         const auto s_It = m_ClaimedUntil.find(p_Id);
         return s_It != m_ClaimedUntil.end() && m_LastTick < s_It->second;
     }
-    bool InContact(uint64_t p_Id) const { return p_Id != 0 && ((p_Id == m_ContactId && m_LastTick < m_ContactUntil) || Claimed(p_Id)); }
+    bool RecentPair(uint64_t p_Id) const { return p_Id && p_Id == m_ContactId && m_TickNow < m_ContactUntil; }
+    bool InContact(uint64_t p_Id) const { return p_Id && (p_Id == m_World.LocalPairedNpc() || RecentPair(p_Id) || Claimed(p_Id)); }
     double m_NextNpcPoseSend = 0.0;
     uint32_t m_PuppetFrame = 0;
     std::vector<uint64_t> m_PoseIds;

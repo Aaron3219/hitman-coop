@@ -120,6 +120,41 @@ bool ReadVictim(ZHitman5* p_Player, const VictimMovement& p_Movement, ZActor*& p
     }
 }
 
+VictimMovement ResolveTakeDown() {
+    const auto s_Constructor = CrashGuards::FindAll(
+        "C7 41 24 01 00 00 00 C7 41 28 0F 00 00 00 48 8B 02 48 89 41 30 48 8B 42 08 "
+        "48 8D 15 ?? ?? ?? ?? 48 89 41 38 48 8D 05 ?? ?? ?? ?? 48 89 01");
+    auto s_Sites = CrashGuards::FindAll(
+        "48 8D 55 ?? 48 89 45 ?? 48 8B CF E8 ?? ?? ?? ?? EB 03 49 8B C7 48 89 83 ?? ?? ?? ?? "
+        "66 44 89 7D ?? E8 ?? ?? ?? ?? 45 33 C9 4C 8D 45 ?? BA ?? ?? ?? ??");
+    // Both branches that set up the takedown store a TEntityRef<ZActor> here.
+    const auto s_Target = CrashGuards::FindAll("48 89 8B 80 06 00 00 48 8B CA 48 89 93 88 06 00 00 48 85 D2");
+    VictimMovement s_Move { 0, EBaseMovementType::eMovementTakeDown, 0x688 };
+    if (s_Constructor.size() != 1 || s_Target.size() != 1)
+        return s_Move;
+    // The setup site points into the constructor. Match its entry from the same call site.
+    std::erase_if(s_Sites, [&](uintptr_t p_Site) { return CallTarget(p_Site + 11) + 0x36 != s_Constructor.front(); });
+    if (s_Sites.size() == 1)
+        std::memcpy(&s_Move.playerOffset, reinterpret_cast<const void*>(s_Sites.front() + 24), sizeof(uint32_t));
+    return s_Move;
+}
+
+struct SubdueTarget {
+    uint32_t selector = 0;
+    uint32_t actorRef = 0;
+};
+
+ZActor* ReadSubdueTarget(const ZHitman5* p_Player, const SubdueTarget& p_Fields) noexcept {
+    __try {
+        const auto* s_Selector = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(p_Player) + p_Fields.selector);
+        const auto* s_Ref = s_Selector ? reinterpret_cast<const TEntityRef<ZActor>*>(s_Selector + p_Fields.actorRef) : nullptr;
+        return s_Ref && s_Ref->m_entityRef ? s_Ref->m_pInterfaceRef : nullptr;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
 using CloseCombatOpponent = const TEntityRef<ZActor>* (*)(const void*);
 
 struct CloseCombat {
@@ -421,6 +456,7 @@ ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMoveme
             "4C 89 BF F0 00 00 00 48 89 BB ?? ?? ?? ??", 38, Move::eMovementSnapNeck, 0x60),
         FindVictimMovement("44 88 BF 50 03 00 00 4C 89 BF F4 03 00 00 44 88 BF FC 03 00 00 C7 87 00 04 00 00 00 FF 00 FF "
             "81 67 20 F9 EB FF FF EB ?? 49 8B FF 48 89 BB ?? ?? ?? ??", 46, Move::eMovementSilentTakedown, 0x60),
+        ResolveTakeDown(),
         FindVictimMovement("4C 89 BF 34 04 00 00 44 88 BF 3C 04 00 00 C7 87 40 04 00 00 00 FF 00 FF 81 67 20 F9 EB FF FF "
             "EB ?? 49 8B FF 48 89 BB ?? ?? ?? ??", 39, Move::eMovementFiberWireKill),
         FindVictimMovement("4C 89 BF 28 07 00 00 44 89 BF 30 07 00 00 81 67 20 D1 EE FF FF EB ?? 49 8B FF "
@@ -445,6 +481,29 @@ ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMoveme
         return ReadCloseCombatOpponent(p_Player, s_Combat);
     }
     return nullptr;
+}
+
+ZActor* BodyStorage::GetSubdueTarget(const ZHitman5* p_Player) {
+    // SilentTakedown reads this selection before it registers an active movement.
+    static const auto s_Fields = [] {
+        SubdueTarget s_Result;
+        const auto s_Sites = CrashGuards::FindAll(
+            "48 8B 43 38 48 8B 88 ?? ?? ?? ?? 48 8B 81 ?? ?? ?? ?? 48 85 C0 74 ?? "
+            "F6 80 78 11 00 00 02 74 ?? 48 8B 81 ?? ?? ?? ?? 48 8B 91 ?? ?? ?? ?? EB ?? "
+            "33 C0 8B D0 48 89 43 58 48 89 53 60");
+        if (s_Sites.size() != 1)
+            return s_Result;
+        const auto* s_Code = reinterpret_cast<const uint8_t*>(s_Sites.front());
+        uint32_t s_HeroField, s_RefField, s_ActorField;
+        std::memcpy(&s_HeroField, s_Code + 7, sizeof(s_HeroField));
+        std::memcpy(&s_RefField, s_Code + 35, sizeof(s_RefField));
+        std::memcpy(&s_ActorField, s_Code + 14, sizeof(s_ActorField));
+        if (s_HeroField && s_HeroField <= sizeof(ZHitman5) - sizeof(void*) && s_HeroField % alignof(void*) == 0 &&
+            s_RefField && s_RefField <= 0x200 && s_RefField % alignof(void*) == 0 && s_ActorField == s_RefField + sizeof(ZEntityRef))
+            s_Result = { s_HeroField, s_RefField };
+        return s_Result;
+    }();
+    return p_Player && s_Fields.selector ? ReadSubdueTarget(p_Player, s_Fields) : nullptr;
 }
 
 void BodyStorage::MarkHidden(ZActor* p_Body) {

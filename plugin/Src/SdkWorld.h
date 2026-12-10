@@ -27,6 +27,7 @@
 #include "Glacier/ZResource.h"
 
 class ZActor;
+class ZHitman5;
 class ZGlobalOutfitKit;
 class ZTemplateEntityFactory;
 class IItem;
@@ -51,10 +52,12 @@ public:
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override;
     void SetRemoteSkeleton(const std::vector<int16_t>& p_Parents) override;
     uint64_t LocalPairedNpc() const override { return m_LocalVictimId; }
-    bool GetLocalVictim(const coop::Transform* p_Avatar, uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override;
-    void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Transform& p_Avatar, const coop::Pose& p_Pose, uint8_t p_Flags) override;
+    bool GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override;
+    void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override;
     void ReleaseRemoteVictim() override;
     void ListNpcs(std::vector<coop::NpcState>& p_Out) const override;
+    bool IsStoryTalkTarget(uint64_t p_Id) const override { return m_StoryTalkTargets.contains(p_Id); }
+    bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return m_LocalTalkActors.contains(FindNpc(p_Id)); }
     void SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override;
     void SetNpcPuppet(uint64_t p_Id, bool p_Puppet) override;
     bool IsLocallyPaused() const override;
@@ -358,6 +361,7 @@ public:
         double stillSince = -1.0;
         void* posedAnimator = nullptr;
         bool authored = false;
+        bool pairedFall = false;
         // What it wears: 47 taking its clothes changes it (the partner is told, see BodyOutfit).
         bool outfitKnown = false;
         const void* kit = nullptr;
@@ -503,6 +507,7 @@ public:
     // Where each puppet was last put (see SetNpcTransform), for the pose hook's world pins.
     struct NpcPin {
         void* animator = nullptr;
+        void* innerAnimator = nullptr;
         coop::Transform xf;
         std::optional<coop::Quat> animatedRoot;
         double at = -100.0;
@@ -540,7 +545,7 @@ public:
     };
     std::vector<MissionStory> m_MissionStories;
     struct StoryScene {
-        ZEntityRef playing, screenplay;
+        ZEntityRef playing, screenplay, butlerReply;
     };
     std::vector<StoryScene> m_StoryScenes;
     struct StoryTalk {
@@ -553,6 +558,7 @@ public:
     };
     std::unordered_map<uint64_t, StoryActivity> m_StoryActivity;
     std::unordered_set<uint64_t> m_StoryActors;
+    std::unordered_set<uint64_t> m_StoryTalkTargets;
     std::unordered_set<const ZActor*> m_LocalTalkActors;
     double m_NextStoryActorScan = 0.0;
     void UpdateStoryActors();
@@ -574,6 +580,7 @@ public:
         bool active = false;
         const char* property = "m_bValue";
         bool sendsValue = false;
+        bool publishOnSync = false;
     };
     std::vector<MissionFlag> m_MissionFlags;
     double m_NextMissionFlagScan = 0.0;
@@ -776,8 +783,11 @@ private:
     std::vector<PoseHook::Bone> m_RemoteBones;
     // The NPC our 47 is choking, killing or dragging, streamed to the partner.
     void PickLocalVictim();
+    void RefreshSubdueTarget(const ZHitman5* p_Player);
     ZActor* m_LocalVictim = nullptr;
     uint64_t m_LocalVictimId = 0;
+    uint64_t m_SubdueTargetId = 0;
+    double m_SubdueTargetUntil = 0.0;
     double m_LocalCombatTargetAt = -100.0;
     std::optional<coop::Transform> m_RemoteVictimFrame;
     std::vector<PoseHook::Bone> m_VictimBones;
@@ -786,6 +796,7 @@ private:
     uint64_t m_RemoteVictimId = 0;
     uint8_t m_RemoteVictimFlags = 0;
     void* m_RemoteVictimAnimator = nullptr;
+    void* m_RemoteVictimInnerAnimator = nullptr;
     std::vector<PoseHook::Bone> m_RemoteVictimBones;
     uint64_t m_VictimPosesShown = 0;
     int m_RemoteVictimRig = 0; // 0: not checked yet, 1: its skeleton fits the pose, -1: it doesn't

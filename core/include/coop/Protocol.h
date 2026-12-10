@@ -25,7 +25,8 @@ namespace coop {
 // 31: visible equipment is sampled with the avatar and carries the model's relative transform.
 // 32: body transitions and skeleton samples play on the avatar's timeline.
 // 35: animated roots in world space, and held body poses relative to the avatar's grip.
-constexpr uint32_t kProtocolVersion = 37;
+// 38: paired victim poses use the victim's own frame and have an explicit end.
+constexpr uint32_t kProtocolVersion = 38;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -172,7 +173,7 @@ struct MsgSceneInfo {
     bool Read(ByteReader& r);
 };
 
-enum NpcClaimKind : uint8_t { NpcClaim_Contact = 0, NpcClaim_StoryScene = 1 };
+enum NpcClaimKind : uint8_t { NpcClaim_Contact = 0, NpcClaim_StoryScene = 1, NpcClaim_StoryTalk = 2 };
 
 // Client to host: this game is running a reaction or an authored story scene for the actor.
 struct MsgNpcClaim {
@@ -231,12 +232,13 @@ struct MsgPose {
     bool Read(ByteReader& r);
 };
 
-// An NPC in a paired animation. Its pose root is relative to 47's animated root.
+// An NPC in a paired animation. The pose root is relative to its own world placement.
 struct MsgVictimPose {
     MsgPose body; // epoch, sender time and the NPC's pose when a capture is available
     uint64_t id = 0;
-    Transform xf; // actor placement for the handoff to local physics
+    Transform xf;
     uint8_t flags = 0; // NpcFlag_* as the sender sees the NPC
+    bool ended = false; // reliable; playback releases the actor at this sender time
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

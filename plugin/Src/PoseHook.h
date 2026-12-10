@@ -32,6 +32,7 @@ bool Installed();
 // When the final animator has the same rig, it applies the stand-in's mapped pose.
 // Source channel 0 is the local 47, channel 1 the NPC he is taking down.
 void SetSource(void* p_Animator, size_t p_Channel = 0);
+void SetVictimSource(void* p_Inner, void* p_Final);
 void SetTarget(void* p_Animator);
 void SetFinalTarget(void* p_Animator);
 
@@ -76,7 +77,7 @@ void ClearBodyPose(void* p_Animator);
 void ClearBodyPoses();
 // Capture the visible root cheaply for actors outside the full-pose budget.
 void SetRootSources(const std::vector<void*>& p_Animators);
-std::optional<coop::Quat> WorldRootRotation(void* p_Animator, const coop::Transform& p_Frame);
+std::optional<coop::Quat> WorldRootRotation(void* p_Animator, const coop::Transform& p_Frame, void* p_Fallback = nullptr);
 // Diagnostics: an extra target's own first bones (before ours) and its bone count.
     uint32_t NativePoseOf(void* p_Animator, std::vector<Bone>& p_Out);
     void ClearExtraPoses();
@@ -93,6 +94,7 @@ struct Pin {
     float pos[3];
     std::optional<coop::Quat> worldRotation;
     std::optional<coop::Vec3> worldPosition;
+    bool rotationOnly = false;
 };
 // All pins at once, every frame (sorted in place; the vector is left holding the old pins).
 void SetPins(std::vector<Pin>& p_Pins);

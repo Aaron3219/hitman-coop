@@ -355,6 +355,32 @@ TEST(Session_VictimStreamsAndReleases) {
     CHECK(d.hostWorld.remoteVictimReleases == 1);
 }
 
+TEST(Session_VictimEndsOnTimeAndLatePosesCannotRestartIt) {
+    SessionConfig s_Config;
+    s_Config.adaptiveDelay = false;
+    s_Config.interpolationDelay = 0.1;
+    Duo d(232, s_Config, s_Config);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    d.clientWorld.victim = { 77, { { 2.f, 1.f, 0.f } }, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+    d.Step(0.35);
+    REQUIRE(d.hostWorld.remoteVictim.id == 77);
+    CHECK(d.hostWorld.remoteVictim.pose.rotations.size() == 24);
+
+    d.net->config.minLatency = d.net->config.maxLatency = 0.3;
+    d.Step(0.06); // old pose datagrams arrive after the end
+    d.net->config.minLatency = d.net->config.maxLatency = 0.025;
+    d.clientWorld.victim = {};
+    d.Step(0.23);
+    CHECK(d.hostWorld.remoteVictim.id == 0);
+    d.Step(0.35);
+    CHECK(d.hostWorld.remoteVictim.id == 0 && d.hostWorld.remoteVictimReleases == 1);
+    CHECK(d.hostWorld.knockOuts.empty() && d.hostWorld.killCalls.empty());
+}
+
 TEST(Session_OutfitChangesPropagate) {
     Duo d(13);
     d.HostLoads(c_Miami, 0);
@@ -567,6 +593,36 @@ TEST(Session_StoryNpcKeepsTheGameRunningItsScene) {
     CHECK(d.clientWorld.puppets.contains(0x1001));
 }
 
+TEST(Session_StoryTalkCanRunNearTheGuestAndTakesPriorityWhenAccepted) {
+    Duo d(48);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    constexpr uint64_t c_TalkNpc = 0x1001;
+    const auto s_At = d.hostWorld.npcs.at(c_TalkNpc).xf.pos;
+    d.hostWorld.talkTargets.insert(c_TalkNpc);
+    d.hostWorld.player.pos = s_At + Vec3 { 12.f, 0.f, 0.f };
+    d.clientWorld.player.pos = s_At + Vec3 { 20.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(1.0, false);
+    REQUIRE(d.clientWorld.puppets.contains(c_TalkNpc));
+
+    d.clientWorld.player.pos = s_At + Vec3 { 3.f, 0.f, 0.f };
+    d.Step(2.0, false);
+    CHECK(d.hostWorld.puppets.contains(c_TalkNpc));
+    CHECK(!d.clientWorld.puppets.contains(c_TalkNpc));
+
+    d.hostWorld.player.pos = s_At;
+    d.hostWorld.npcs.at(c_TalkNpc).flags |= NpcFlag_StoryScene;
+    d.Step(2.0, false);
+    REQUIRE(d.clientWorld.puppets.contains(c_TalkNpc));
+    d.clientWorld.npcs.at(c_TalkNpc).flags |= NpcFlag_StoryScene;
+    d.clientWorld.activeTalks.insert(c_TalkNpc);
+    d.Step(2.0, false);
+    CHECK(d.hostWorld.puppets.contains(c_TalkNpc));
+    CHECK(!d.clientWorld.puppets.contains(c_TalkNpc));
+}
+
 // Players crossing back and forth by an NPC: it changes hands at most once in ownerHoldTime (each
 // change wakes an AI with old orders: flipping NPCs slid and walked through walls).
 TEST(Session_NpcOwnershipHoldsAWhile) {
@@ -658,6 +714,37 @@ TEST(Session_NpcRootRotationTravelsWithoutAFullPoseOrPositionChange) {
     d.Step(0.65, false);
     CHECK(AngleBetween(d.clientWorld.npcRoots.at(0x1001), s_Actor.rootRotation) < 0.004f);
     CHECK(Distance(s_At, d.clientWorld.npcs.at(0x1001).xf.pos) < 0.01f);
+}
+
+TEST(Session_VisualFacingSurvivesMissingAnimationSamples) {
+    SessionConfig s_Config;
+    s_Config.adaptiveDelay = false;
+    s_Config.interpolationDelay = 0.1;
+    Duo d(59, s_Config, s_Config);
+    d.HostLoads(c_Miami, 2);
+    d.ClientLoads(c_Miami, 2, 0.f);
+    constexpr uint64_t c_NpcId = 0x1001;
+    const Quat s_Facing { 0.f, 0.f, 1.f, 0.f };
+    auto& s_Npc = d.hostWorld.npcs.at(c_NpcId);
+    s_Npc.flags |= NpcFlag_AnimatedRoot;
+    s_Npc.rootRotation = s_Facing;
+    d.hostWorld.pose = { { s_Facing, Quat {} }, { 0.f, 0.f, 0.6f }, {} };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(0.6, false);
+    REQUIRE(d.clientWorld.remoteAnimatedRoot && d.clientWorld.npcRoots.contains(c_NpcId));
+
+    d.hostWorld.pose = {};
+    d.hostWorld.player.pos.x += 2.f;
+    s_Npc.flags &= ~NpcFlag_AnimatedRoot;
+    s_Npc.xf.pos.x += 2.f;
+    s_Npc.xf.rot = {};
+    d.Step(0.35, false);
+    REQUIRE(d.clientWorld.remoteAnimatedRoot && d.clientWorld.npcRoots.contains(c_NpcId));
+    CHECK(AngleBetween(d.clientWorld.remoteAnimatedRoot->rot, s_Facing) < 0.01f);
+    CHECK(AngleBetween(d.clientWorld.npcRoots.at(c_NpcId), s_Facing) < 0.01f);
+    CHECK(Distance(d.clientWorld.remoteAnimatedRoot->pos, d.hostWorld.player.pos + Vec3 { 0.f, 0.f, 0.6f }) < 0.01f);
+    CHECK(Distance(d.clientWorld.npcs.at(c_NpcId).xf.pos, s_Npc.xf.pos) < 0.01f);
 }
 
 TEST(Session_ShortDatagramBlackoutKeepsTheNpcWithItsOwner) {
@@ -1097,7 +1184,8 @@ TEST(Session_KnockoutCommitsOnTheVictimsPlaybackTimeline) {
     CHECK(d.clientWorld.remoteVictim.flags == (NpcFlag_Alive | NpcFlag_Pacified));
     CHECK(!d.clientWorld.knockOuts.count(c_Victim));
 
-    const auto s_Placement = d.hostWorld.victim.xf;
+    d.hostWorld.npcs[c_Victim].xf.pos.x += 0.8f; // release point after the animation displaced the actor
+    const auto s_Placement = d.hostWorld.npcs[c_Victim].xf;
     d.hostWorld.victim = {};
     const auto s_Replica = d.clientWorld.npcs.at(c_Victim);
     d.clientWorld.npcs.erase(c_Victim);
