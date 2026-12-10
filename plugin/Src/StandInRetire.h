@@ -33,7 +33,7 @@ namespace StandInRetire {
         explicit Clear(bool p_HasStandIn) : m_HasStandIn(p_HasStandIn) {}
 
         // Inside the game's clear, right after the scene's entities were deleted. Only the first
-        // call counts. p_Check() -> ActorLists::Check; p_Delete() deletes the stand-in.
+        // call counts. p_Check() -> ActorLists::Check; p_Delete() returns true if it ran the delete.
         template <class CheckLists, class Delete>
         void SceneDeleted(CheckLists&& p_Check, Delete&& p_Delete) {
             if (m_Reached)
@@ -51,14 +51,16 @@ namespace StandInRetire {
                 return;
             }
 
-            p_Delete();
-            m_Result = { Outcome::Deleted, {} };
+            if (p_Delete())
+                m_Result = { Outcome::Deleted, {} };
+            else
+                m_Result = { Outcome::Kept, "(the engine's delete function is unavailable)" };
         }
 
         // Once the game's clear has run: what became of the stand-in.
         Result Finish() const {
-            if (m_HasStandIn && !m_Reached)
-                return { Outcome::Kept, "(the clear's scene delete step was not reached)" };
+            if (m_HasStandIn && m_Result.outcome == Outcome::None)
+                return { Outcome::Kept, m_Reached ? "(the scene delete callback did not complete)" : "(the clear's scene delete step was not reached)" };
 
             return m_Result;
         }

@@ -10,26 +10,33 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <utility>
 
 namespace {
     uintptr_t g_Call = 0;                  // the site's call (its E8)
     int32_t g_OriginalRel = 0;             // what it called before
     std::atomic<uint64_t> g_Step { 0 };    // the game's step
     uint8_t* g_Trampoline = nullptr;       // never freed: a thread could still be returning through it
-    std::function<void()> g_After;         // game thread only
-
-    void AfterSceneDeleted() {
-        if (g_After)
-            g_After();
-    }
+    std::mutex g_AfterMutex;
+    const void* g_Scene = nullptr;
+    std::function<void()> g_After;
 
     // In place of the game's step: an ordinary function, so stack walks (the crash report, the
     // lifecycle trace, a minidump) go through it to the game's ClearScene, and nothing the mod
     // throws reaches the game's frames. The step's return value is passed on unchanged.
     uint64_t StepThenAfter(void* p_Scene, uint32_t p_Flag) {
+        std::function<void()> s_After;
+        {
+            std::lock_guard s_Lock(g_AfterMutex);
+            if (g_Scene == p_Scene) {
+                g_Scene = nullptr;
+                s_After = std::move(g_After);
+            }
+        }
         const uint64_t s_Result = reinterpret_cast<uint64_t (*)(void*, uint32_t)>(g_Step.load())(p_Scene, p_Flag);
 
-        if (!SceneClearCode::RunGuarded(&AfterSceneDeleted))
+        if (!SceneClearCode::RunGuarded(s_After))
             CoopLog::Fmt(coop::LogLevel::Error, "lifetime", "the mod's step inside the scene clear failed; the clear goes on");
 
         return s_Result;
@@ -98,7 +105,10 @@ std::string SceneClearHook::Install() {
         const auto s_Jump = SceneClearCode::BuildJump(reinterpret_cast<uint64_t>(&StepThenAfter));
         std::ranges::copy(s_Jump, s_Page);
         DWORD s_Old = 0;
-        VirtualProtect(s_Page, 4096, PAGE_EXECUTE_READ, &s_Old);
+        if (!VirtualProtect(s_Page, 4096, PAGE_EXECUTE_READ, &s_Old)) {
+            VirtualFree(s_Page, 0, MEM_RELEASE);
+            return "off: its trampoline could not be made executable";
+        }
         FlushInstructionCache(GetCurrentProcess(), s_Page, s_Jump.size());
         g_Trampoline = s_Page;
     }
@@ -119,6 +129,7 @@ std::string SceneClearHook::Install() {
 }
 
 void SceneClearHook::Uninstall() {
+    SetAfterSceneDeleted(nullptr, {});
     if (!g_Call)
         return;
 
@@ -128,4 +139,8 @@ void SceneClearHook::Uninstall() {
 
 bool SceneClearHook::Installed() { return g_Call != 0; }
 
-void SceneClearHook::SetAfterSceneDeleted(std::function<void()> p_After) { g_After = std::move(p_After); }
+void SceneClearHook::SetAfterSceneDeleted(const void* p_Scene, std::function<void()> p_After) {
+    std::lock_guard s_Lock(g_AfterMutex);
+    g_Scene = p_Scene;
+    g_After = std::move(p_After);
+}

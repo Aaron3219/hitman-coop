@@ -2660,7 +2660,7 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bo
     // deleted inside it, right after the step that deletes the scene's entities (StandInRetire.h),
     // and the outcome settled on the next frame, load or clear (FinishSceneClear). Continue keeps
     // every other detour on ClearScene running, other mods' included.
-    m_World.BeginSceneClear();
+    m_World.BeginSceneClear(th);
     ActorLifecycle::Mark("the mod let go; the game's clear runs now", true);
     return HookResult<void>(HookAction::Continue());
 }

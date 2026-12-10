@@ -169,12 +169,13 @@ rel32 changes: to a near jump into an ordinary C++ function that makes the same 
 the mod. The game's own call stays, so crash reports, minidumps and the trace's stacks walk
 through it, and nothing the mod throws reaches the game's frames.
 
-The clear detour lets go of the scene, arms the callback and returns `Continue`, so the game's
-clear (and any other mod's detour on it) runs as usual. Inside it, `StandInRetire` deletes the
-stand-in with `DeleteEntity` only if no actor manager list can hold it: a list that can't be read
-counts as holding it. The next frame, scene load or clear settles the outcome. If the stand-in was
-kept, or the step was not reached (another game build), the retire mitigation (restart guard 2)
-guards it, and it is never deleted late.
+The clear detour registers the stand-in with restart guard 2 while it still has its original
+runtime ID. It releases the scene state, arms a callback for that scene context and returns
+`Continue` so the game and other detours can run. At the batch delete, `StandInRetire` calls
+`DeleteEntity` if the lists can be checked and none holds the actor. A well-formed heap array
+with wholly unreadable backing storage is treated as freed at this point. A malformed header
+or a partial read keeps the result unknown. Successful deletion removes the activation guard.
+The next frame, scene load or clear reports the outcome.
 
 Order in the clear, from the trace's stacks (RVAs):
 

@@ -271,6 +271,13 @@ TEST(LifecycleReport_SaysHowManyEventsWereLost) {
     CHECK(Has(s_Report.Take(), "42 events lost"));
 }
 
+TEST(LifecycleReport_KeepsTheWholeSnapshot) {
+    LifecycleTrace::Report s_Report({});
+    const std::string s_Text = std::string(800, 'a') + "\n   last actor: destroyed";
+    s_Report.Add(Ev(Kind::Text, nullptr), s_Text);
+    CHECK(Has(s_Report.Take(), s_Text));
+}
+
 // Where in the game's clear an NPC is deactivated and destroyed: the whole stack of a watched
 // actor's event, printed under it relative to the game, and kept out of the phase's summary.
 TEST(LifecycleReport_PrintsAWatchedActorsStackUnderItsEvent) {

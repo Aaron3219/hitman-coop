@@ -154,23 +154,27 @@ struct SdkWorld::SceneClearing {
     ZActor* actor = nullptr;
 };
 
-void SdkWorld::BeginSceneClear() {
+void SdkWorld::BeginSceneClear(const void* p_Scene) {
     // A clear no frame followed (two in a row) is settled first.
     FinishSceneClear();
 
     // Taken before LetGoOfScene forgets them.
     const bool s_HasStandIn = m_Partner && m_PartnerActor;
     auto s_Clearing = std::make_shared<SceneClearing>(SceneClearing { StandInRetire::Clear(s_HasStandIn), m_Partner, m_PartnerActor });
+    // Guard activation while the actor still has its original runtime id. A successful
+    // in-clear delete removes this entry; an unsupported or skipped hook leaves it armed.
+    if (s_HasStandIn)
+        CrashGuards::RetireActor(m_PartnerActor);
     LetGoOfScene();
 
     // Runs inside the game's clear, after the detour returned: without the session lock, so it
     // uses only what it holds itself and the game's globals.
-    SceneClearHook::SetAfterSceneDeleted([s_Clearing] {
+    SceneClearHook::SetAfterSceneDeleted(p_Scene, [s_Clearing] {
         ActorLifecycle::Mark("the game's clear deleted the scene's entities", true);
         ZActor* const s_Actor = s_Clearing->actor;
         s_Clearing->clear.SceneDeleted(
             [s_Actor] {
-                ActorLists::Check s_Check = ActorLists::Holding(s_Actor);
+                ActorLists::Check s_Check = ActorLists::Holding(s_Actor, true);
 
                 if (s_Check.held == ActorLists::Held::No && !s_Check.detail.empty())
                     CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "stand-in %p: in no list %s", static_cast<void*>(s_Actor), s_Check.detail.c_str());
@@ -178,9 +182,12 @@ void SdkWorld::BeginSceneClear() {
                 return s_Check;
             },
             [&] {
+                if (!Globals::EntityManager || !Functions::ZEntityManager_DeleteEntity || !Functions::ZEntityManager_DeleteEntity->Exists())
+                    return false;
                 CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "stand-in %p: deleting it with the scene's entities", static_cast<void*>(s_Actor));
                 Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, s_Clearing->standIn, {});
                 CrashGuards::ForgetActor(s_Actor);
+                return true;
             });
     });
     m_Clearing = std::move(s_Clearing);
@@ -190,7 +197,7 @@ void SdkWorld::FinishSceneClear() {
     if (!m_Clearing)
         return;
 
-    SceneClearHook::SetAfterSceneDeleted({});
+    SceneClearHook::SetAfterSceneDeleted(nullptr, {});
     const auto s_Clearing = std::move(m_Clearing);
     const auto s_Result = s_Clearing->clear.Finish();
     ActorLifecycle::Mark("the game's clear ran", true);
@@ -199,9 +206,6 @@ void SdkWorld::FinishSceneClear() {
         CoopLog::Fmt(coop::LogLevel::Info, "lifetime", "deleted the stand-in with the scene's entities");
     }
     else if (s_Result.outcome == StandInRetire::Outcome::Kept) {
-        // MITIGATION (see CrashGuards::RetireActor): kept through the clear, activated again it
-        // would publish the runtime id the clear released.
-        CrashGuards::RetireActor(s_Clearing->actor);
         CoopLog::Fmt(coop::LogLevel::Warn, "lifetime", "kept the stand-in through the scene clear: %s", s_Result.why.c_str());
     }
 }

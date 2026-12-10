@@ -12,6 +12,7 @@
 #include <Globals.h>
 #include <Glacier/ZActor.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -74,7 +75,6 @@ namespace {
     uint32_t g_FlagsOffset = 0;       // ZActor's state bits (+0x1178), from set enabled's pattern
     uint32_t g_OutgoingOffset = 0;    // ZActorManager::m_aOutgoingEnabledActors, from the pass's pattern
     uint32_t g_RenderIndexOffset = 0; // the renderable's render node index (+0xC8), from the release's pattern
-    uint8_t* g_Stubs = nullptr;
     uintptr_t g_ModuleBase = 0, g_ModuleSize = 0;
 
     using ActivateFn = void(__fastcall*)(void*, int32_t);
@@ -362,12 +362,12 @@ namespace {
         if (!s_Manager)
             return "\n   (no actor manager)";
 
+        const auto s_Count = [](const auto& p_List) { return ReadOr<uint32_t>(reinterpret_cast<uint64_t>(&p_List.m_nSize), 0); };
         char s_Line[256];
-        std::snprintf(s_Line, sizeof(s_Line), "\n   actor manager: activated %zu, enabled %zu, disabled %zu, outgoing %llu, alive %zu, spawned %llu",
-            static_cast<std::size_t>(s_Manager->m_activatedActors.size()), static_cast<std::size_t>(s_Manager->m_enabledActors.size()),
-            static_cast<std::size_t>(s_Manager->m_disabledActors.size()),
+        std::snprintf(s_Line, sizeof(s_Line), "\n   actor manager: activated %u, enabled %u, disabled %u, outgoing %llu, alive %u, spawned %llu",
+            s_Count(s_Manager->m_activatedActors), s_Count(s_Manager->m_enabledActors), s_Count(s_Manager->m_disabledActors),
             static_cast<unsigned long long>(ArrayAt(reinterpret_cast<uint64_t>(&s_Manager->m_aOutgoingEnabledActors)).count),
-            static_cast<std::size_t>(s_Manager->m_aliveActors.size()),
+            s_Count(s_Manager->m_aliveActors),
             static_cast<unsigned long long>(ArrayAt(reinterpret_cast<uint64_t>(&s_Manager->m_SpawnedActors)).count));
         std::string s_Text = s_Line;
 
@@ -490,21 +490,17 @@ std::string ActorLifecycle::Install(const std::string& p_Path, const std::string
     const std::filesystem::path s_Path(p_Path);
     std::filesystem::rename(s_Path, s_Path.parent_path() / (s_Path.stem().string() + "-previous" + s_Path.extension().string()), s_Error);
 
-    if (!g_Stubs)
-        g_Stubs = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-
-    if (!g_Stubs)
+    constexpr std::size_t c_StubPageSize = 4096;
+    auto* const s_Stubs = static_cast<uint8_t*>(VirtualAlloc(nullptr, c_StubPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!s_Stubs)
         return "off (no memory for the probes)";
 
-    // Writable while the probes are written, then execute-only (below).
-    DWORD s_StubProtection = 0;
-    VirtualProtect(g_Stubs, 4096, PAGE_READWRITE, &s_StubProtection);
-
-    g_Installed = true;
+    std::array<std::vector<uint8_t>, std::size(g_Probes)> s_EntryPatches;
     std::string s_On;
     std::size_t s_Offset = 0;
 
-    for (auto& s_Probe : g_Probes) {
+    for (std::size_t i = 0; i < std::size(g_Probes); ++i) {
+        auto& s_Probe = g_Probes[i];
         const auto s_Sites = CrashGuards::FindAll(s_Probe.pattern);
 
         if (s_Sites.size() != 1) {
@@ -523,27 +519,38 @@ std::string ActorLifecycle::Install(const std::string& p_Path, const std::string
 
         const std::span<const uint8_t> s_Displaced(reinterpret_cast<const uint8_t*>(s_At), s_Probe.length);
         const auto s_Stub = ProbeCode::BuildEntryProbe(s_Probe.site, &OnProbe, s_Displaced, s_At + s_Probe.length);
-        const auto s_Jump = ProbeCode::BuildSiteJump(reinterpret_cast<uint64_t>(g_Stubs + s_Offset), s_Probe.length);
-
-        if (s_Stub.empty() || s_Jump.empty() || s_Offset + s_Stub.size() > 4096) {
+        if (s_Stub.empty() || s_Offset + s_Stub.size() > c_StubPageSize) {
             s_On += std::string(s_On.empty() ? "" : ", ") + s_Probe.name + " not built";
             continue;
         }
 
-        std::memcpy(g_Stubs + s_Offset, s_Stub.data(), s_Stub.size());
-        FlushInstructionCache(GetCurrentProcess(), g_Stubs + s_Offset, s_Stub.size());
+        std::memcpy(s_Stubs + s_Offset, s_Stub.data(), s_Stub.size());
+        s_EntryPatches[i] = ProbeCode::BuildSiteJump(reinterpret_cast<uint64_t>(s_Stubs + s_Offset), s_Probe.length);
         s_Probe.at = s_At;
         s_Probe.original.assign(s_Displaced.begin(), s_Displaced.end());
-        s_Probe.applied = WriteCode(s_At, s_Jump);
         s_Offset += (s_Stub.size() + 15) & ~std::size_t { 15 };
+    }
 
+    // The render thread can reach a patched function immediately. Publish entry jumps only
+    // after their destinations are executable, and never rewrite a previously published page.
+    DWORD s_StubProtection = 0;
+    if (!VirtualProtect(s_Stubs, c_StubPageSize, PAGE_EXECUTE_READ, &s_StubProtection)) {
+        VirtualFree(s_Stubs, 0, MEM_RELEASE);
+        return "off (the probe code could not be made executable)";
+    }
+    FlushInstructionCache(GetCurrentProcess(), s_Stubs, c_StubPageSize);
+
+    g_Installed = true;
+    for (std::size_t i = 0; i < std::size(g_Probes); ++i) {
+        auto& s_Probe = g_Probes[i];
+        if (s_EntryPatches[i].empty())
+            continue;
+        s_Probe.applied = WriteCode(s_Probe.at, s_EntryPatches[i]);
         char s_Rva[64];
-        std::snprintf(s_Rva, sizeof(s_Rva), " %s (+0x%llx)", s_Probe.applied ? "on" : "not written", static_cast<unsigned long long>(s_At - g_ModuleBase));
+        std::snprintf(s_Rva, sizeof(s_Rva), " %s (+0x%llx)", s_Probe.applied ? "on" : "not written", static_cast<unsigned long long>(s_Probe.at - g_ModuleBase));
         s_On += std::string(s_On.empty() ? "" : ", ") + s_Probe.name + s_Rva;
     }
 
-    VirtualProtect(g_Stubs, 4096, PAGE_EXECUTE_READ, &s_StubProtection);
-    FlushInstructionCache(GetCurrentProcess(), g_Stubs, 4096);
     s_On += "; ZActor hooks once an actor exists";
 
     if (std::ofstream s_File(g_Path, std::ios::trunc | std::ios::binary); s_File)

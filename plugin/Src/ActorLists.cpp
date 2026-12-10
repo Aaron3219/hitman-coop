@@ -19,29 +19,38 @@ bool ActorLists::CopyGuarded(void* p_To, const void* p_From, std::size_t p_Size)
 
 ActorLists::Entries ActorLists::ArrayAt(uint64_t p_Array) { return ReadArray(p_Array, Guarded).value_or(Entries {}); }
 
-ActorLists::Check ActorLists::Holding(const void* p_Actor) {
+ActorLists::Check ActorLists::Holding(const void* p_Actor, bool p_AfterSceneDelete) {
     const ZActorManager* s_Manager = Globals::ActorManager;
-    return s_Manager ? Holding(*s_Manager, p_Actor) : Check { Held::Unknown, "(no actor manager to check)" };
+    return s_Manager ? Holding(*s_Manager, p_Actor, p_AfterSceneDelete) : Check { Held::Unknown, "(no actor manager to check)" };
 }
 
 #if COOP_LEGACY_SDK
 
-ActorLists::Check ActorLists::Holding(const ZActorManager&, const void*) { return { Held::Unknown, "(not checked with the legacy SDK)" }; }
+ActorLists::Check ActorLists::Holding(const ZActorManager&, const void*, bool) { return { Held::Unknown, "(not checked with the legacy SDK)" }; }
 
 #else
 
-ActorLists::Check ActorLists::Holding(const ZActorManager& p_Manager, const void* p_Actor) {
+ActorLists::Check ActorLists::Holding(const ZActorManager& p_Manager, const void* p_Actor, bool p_AfterSceneDelete) {
+    using ActorRef = TEntityRef<ZActor>;
+    static_assert(sizeof(ActorRef) == c_EntrySize && offsetof(ActorRef, m_pInterfaceRef) == c_ActorOffset);
+
     Verdicts s_Lists;
-    const auto s_InMax = [&](const char* p_Name, const auto& p_List) {
-        for (const auto& s_Ref : p_List) {
-            if (s_Ref.m_pInterfaceRef == p_Actor) {
-                s_Lists.Add(p_Name, Held::Yes);
-                return;
-            }
+    const auto s_InMax = [&]<int N>(const char* p_Name, const TMaxArray<ActorRef, N>& p_List) {
+        using Array = TMaxArray<ActorRef, N>;
+        const auto s_Address = reinterpret_cast<uint64_t>(&p_List);
+        uint32_t s_Count = 0;
+        if (!Guarded(&s_Count, s_Address + offsetof(Array, m_nSize), sizeof(s_Count)) || s_Count > N) {
+            s_Lists.Add(p_Name, Held::Unknown);
+            return;
         }
+        s_Lists.Add(p_Name, CheckEntries({ s_Address + offsetof(Array, m_data), s_Count, true }, p_Actor, Guarded).held);
     };
     const auto s_InArray = [&](const char* p_Name, const void* p_Array) {
-        s_Lists.AddFreeable(p_Name, InArray(reinterpret_cast<uint64_t>(p_Array), p_Actor, Guarded));
+        const auto s_Check = InArray(reinterpret_cast<uint64_t>(p_Array), p_Actor, Guarded);
+        if (p_AfterSceneDelete && s_Check.unreadableHeap)
+            s_Lists.AddFreedStorage(p_Name);
+        else
+            s_Lists.Add(p_Name, s_Check.held);
     };
 
     s_InMax("activated", p_Manager.m_activatedActors);
@@ -54,12 +63,9 @@ ActorLists::Check ActorLists::Holding(const ZActorManager& p_Manager, const void
     s_InArray("spawned", &p_Manager.m_SpawnedActors);
     s_InArray("looking at", &p_Manager.m_aActiveLookAtActors);
 
-    for (std::size_t i = 0; i < std::size(p_Manager.m_aActors); ++i) {
-        if (p_Manager.m_aActors[i].m_pInterfaceRef == p_Actor) {
-            s_Lists.Add("actor slot " + std::to_string(i), Held::Yes);
-            break;
-        }
-    }
+    // The slot table is inline even after the batch delete. Failed reads here are ambiguous.
+    const Entries s_Slots { reinterpret_cast<uint64_t>(p_Manager.m_aActors), std::size(p_Manager.m_aActors), true };
+    s_Lists.Add("actor slots", CheckEntries(s_Slots, p_Actor, Guarded).held);
 
     return s_Lists.Result();
 }

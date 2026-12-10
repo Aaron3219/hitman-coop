@@ -34,7 +34,7 @@ std::array<uint8_t, SceneClearCode::c_JumpLength> SceneClearCode::BuildJump(uint
     return s_Code;
 }
 
-bool SceneClearCode::RunGuarded(void (*p_After)()) noexcept {
+bool SceneClearCode::RunGuarded(const std::function<void()>& p_After) noexcept {
     try {
         if (p_After)
             p_After();

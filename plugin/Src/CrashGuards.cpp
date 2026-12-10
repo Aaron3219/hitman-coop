@@ -466,8 +466,9 @@ int32_t CrashGuards::RuntimeIdOf(const void* p_Actor) {
         return -1;
 
     int32_t s_Id = -1;
-    std::memcpy(&s_Id, static_cast<const uint8_t*>(p_Actor) + g_RetiredIdOffset, sizeof(s_Id));
-    return s_Id;
+    return ReadProcessMemory(GetCurrentProcess(), static_cast<const uint8_t*>(p_Actor) + g_RetiredIdOffset, &s_Id, sizeof(s_Id), nullptr)
+        ? s_Id
+        : -1;
 }
 
 void CrashGuards::RetireActor(void* p_Actor) {

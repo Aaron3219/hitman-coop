@@ -132,8 +132,8 @@ void LifecycleTrace::Report::Add(const Event& p_Event, const std::string& p_Text
 
     if (p_Event.kind == Kind::Text) {
         Close();
-        std::snprintf(s_Line, sizeof(s_Line), "== %10.3f  %s", static_cast<double>(p_Event.micros) / 1e6, p_Text.c_str());
-        Line(s_Line);
+        std::snprintf(s_Line, sizeof(s_Line), "== %10.3f  ", static_cast<double>(p_Event.micros) / 1e6);
+        Line(s_Line + p_Text);
         return;
     }
 

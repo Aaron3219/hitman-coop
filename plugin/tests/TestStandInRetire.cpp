@@ -25,7 +25,10 @@ TEST(StandInRetire_DeletesInsideTheGamesClearOnceTheSceneIsDeleted) {
             s_Calls.push_back("lists");
             return Verdict(Held::No);
         },
-        [&] { s_Calls.push_back("delete"); });
+        [&] {
+            s_Calls.push_back("delete");
+            return true;
+        });
 
     const std::vector<std::string> s_Expected = { "lists", "delete" };
     CHECK(s_Calls == s_Expected);
@@ -38,7 +41,7 @@ TEST(StandInRetire_KeepsAStandInAListStillHolds) {
     bool s_Deleted = false;
     StandInRetire::Clear s_Clear(true);
 
-    s_Clear.SceneDeleted([] { return Verdict(Held::Yes, "enabled, alive"); }, [&] { s_Deleted = true; });
+    s_Clear.SceneDeleted([] { return Verdict(Held::Yes, "enabled, alive"); }, [&] { return s_Deleted = true; });
 
     const auto s_Result = s_Clear.Finish();
     CHECK(!s_Deleted);
@@ -52,7 +55,7 @@ TEST(StandInRetire_KeepsAStandInItCouldNotCheck) {
     bool s_Deleted = false;
     StandInRetire::Clear s_Clear(true);
 
-    s_Clear.SceneDeleted([] { return Verdict(Held::Unknown, "(couldn't read: spawned)"); }, [&] { s_Deleted = true; });
+    s_Clear.SceneDeleted([] { return Verdict(Held::Unknown, "(couldn't read: spawned)"); }, [&] { return s_Deleted = true; });
 
     const auto s_Result = s_Clear.Finish();
     CHECK(!s_Deleted);
@@ -83,7 +86,10 @@ TEST(StandInRetire_DeletesOnce) {
                 ++s_Checks;
                 return Verdict(Held::No);
             },
-            [&] { ++s_Deletes; });
+            [&] {
+                ++s_Deletes;
+                return true;
+            });
 
     CHECK(s_Checks == 1);
     CHECK(s_Deletes == 1);
@@ -100,9 +106,22 @@ TEST(StandInRetire_WithoutAStandInNothingIsChecked) {
             s_Called = true;
             return Verdict(Held::No);
         },
-        [&] { s_Called = true; });
+        [&] { return s_Called = true; });
 
     CHECK(!s_Called);
     CHECK(s_Clear.Finish().outcome == StandInRetire::Outcome::None);
     CHECK(StandInRetire::Clear(false).Finish().outcome == StandInRetire::Outcome::None);
+}
+
+TEST(StandInRetire_ReportsFailedDeletionAsKept) {
+    StandInRetire::Clear s_Unavailable(true);
+    s_Unavailable.SceneDeleted([] { return Verdict(Held::No); }, [] { return false; });
+    CHECK(s_Unavailable.Finish().outcome == StandInRetire::Outcome::Kept);
+
+    StandInRetire::Clear s_Throwing(true);
+    try {
+        s_Throwing.SceneDeleted([] { return Verdict(Held::No); }, []() -> bool { throw 1; });
+    }
+    catch (int) {}
+    CHECK(s_Throwing.Finish().outcome == StandInRetire::Outcome::Kept);
 }

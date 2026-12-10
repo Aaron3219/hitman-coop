@@ -12,8 +12,7 @@ namespace SceneClearHook {
     void Uninstall();
     bool Installed();
 
-    // Runs p_After right after the scene's entities are deleted, on the game thread, inside the
-    // next clear. It runs without the mod's session lock, so it must hold what it uses by value.
-    // Anything it throws is caught and logged. Reset with an empty function once that clear ran.
-    void SetAfterSceneDeleted(std::function<void()> p_After);
+    // Runs p_After once after the matching scene's entities are deleted. It runs without the
+    // session lock and owns what it needs. Clear a pending callback with nullptr and {}.
+    void SetAfterSceneDeleted(const void* p_Scene, std::function<void()> p_After);
 }

@@ -51,9 +51,9 @@ namespace {
 TEST(ActorLists_FindsAnActorInAnArray) {
     const FakeMemory s_Memory = ArrayOf({ 0xA0, 0xB0, 0xC0 });
 
-    CHECK(ActorLists::InArray(c_Array, Actor(0xB0), s_Memory) == Held::Yes);
-    CHECK(ActorLists::InArray(c_Array, Actor(0xD0), s_Memory) == Held::No);
-    CHECK(ActorLists::InArray(c_Array, Actor(0xD0), ArrayOf({})) == Held::No);
+    CHECK(ActorLists::InArray(c_Array, Actor(0xB0), s_Memory).held == Held::Yes);
+    CHECK(ActorLists::InArray(c_Array, Actor(0xD0), s_Memory).held == Held::No);
+    CHECK(ActorLists::InArray(c_Array, Actor(0xD0), ArrayOf({})).held == Held::No);
 }
 
 // An array the game keeps inline: the count in the low byte of its third word, bit 62 set, the
@@ -68,30 +68,49 @@ TEST(ActorLists_ReadsAnInlineArray) {
     REQUIRE(s_Entries.has_value());
     CHECK(s_Entries->begin == c_Array);
     CHECK(s_Entries->count == 1);
-    CHECK(ActorLists::InArray(c_Array, Actor(0xB0), s_Memory) == Held::Yes);
+    CHECK(ActorLists::InArray(c_Array, Actor(0xB0), s_Memory).held == Held::Yes);
+
+    s_Memory.words[c_Array + 16] |= 2;
+    const auto s_BadInline = ActorLists::InArray(c_Array, Actor(0xB0), s_Memory);
+    CHECK(s_BadInline.held == Held::Unknown);
+    CHECK(!s_BadInline.unreadableHeap);
 }
 
 // Whatever can't be read may hold the actor: that is "can't tell", never "not there", since "not
 // there" lets the stand-in be deleted.
 TEST(ActorLists_AnArrayItCannotReadIsUnknown) {
     // The array itself.
-    CHECK(ActorLists::InArray(c_Array, Actor(0xB0), FakeMemory {}) == Held::Unknown);
+    const auto s_MissingHeader = ActorLists::InArray(c_Array, Actor(0xB0), FakeMemory {});
+    CHECK(s_MissingHeader.held == Held::Unknown);
+    CHECK(!s_MissingHeader.unreadableHeap);
     CHECK(!ActorLists::ReadArray(c_Array, FakeMemory {}).has_value());
 
     // One of its entries.
     FakeMemory s_Gap = ArrayOf({ 0xA0, 0xB0 });
     s_Gap.words.erase(c_Entries + 8);
-    CHECK(ActorLists::InArray(c_Array, Actor(0xB0), s_Gap) == Held::Unknown);
+    const auto s_Partial = ActorLists::InArray(c_Array, Actor(0xA0), s_Gap);
+    CHECK(s_Partial.held == Held::Unknown);
+    CHECK(!s_Partial.unreadableHeap);
+    CHECK(ActorLists::InArray(c_Array, Actor(0xB0), s_Gap).held == Held::Yes);
+
+    s_Gap.words.erase(c_Entries + 24);
+    const auto s_NoStorage = ActorLists::InArray(c_Array, Actor(0xB0), s_Gap);
+    CHECK(s_NoStorage.held == Held::Unknown);
+    CHECK(s_NoStorage.unreadableHeap);
 
     // An end before its beginning.
     FakeMemory s_Torn = ArrayOf({ 0xA0 });
     s_Torn.words[c_Array + 8] = c_Entries - 16;
-    CHECK(ActorLists::InArray(c_Array, Actor(0xA0), s_Torn) == Held::Unknown);
+    const auto s_BadBounds = ActorLists::InArray(c_Array, Actor(0xA0), s_Torn);
+    CHECK(s_BadBounds.held == Held::Unknown);
+    CHECK(!s_BadBounds.unreadableHeap);
 
     // More entries than are ever checked.
     FakeMemory s_Long = ArrayOf({ 0xA0 });
     s_Long.words[c_Array + 8] = c_Entries + (ActorLists::c_MaxEntries + 1) * 16;
-    CHECK(ActorLists::InArray(c_Array, Actor(0xB0), s_Long) == Held::Unknown);
+    const auto s_Excess = ActorLists::InArray(c_Array, Actor(0xB0), s_Long);
+    CHECK(s_Excess.held == Held::Unknown);
+    CHECK(!s_Excess.unreadableHeap);
 }
 
 // Found in one list, the actor is held whatever the others say; not found anywhere it can read, it
@@ -121,17 +140,17 @@ TEST(ActorLists_CombinesTheListsVerdicts) {
 TEST(ActorLists_AFreedHeapArrayIsNotedButHoldsNothing) {
     ActorLists::Verdicts s_Lists;
     s_Lists.Add("enabled", Held::No);
-    s_Lists.AddFreeable("looking at", Held::Unknown);
+    s_Lists.AddFreedStorage("looking at");
     CHECK(s_Lists.Result().held == Held::No);
     CHECK(s_Lists.Result().detail == "(storage not readable: looking at)");
 
-    s_Lists.AddFreeable("spawned", Held::Yes);
+    s_Lists.Add("spawned", Held::Yes);
     CHECK(s_Lists.Result().held == Held::Yes);
     CHECK(s_Lists.Result().detail == "spawned");
 
     // A list the manager holds in itself is never taken for freed.
     ActorLists::Verdicts s_Own;
     s_Own.Add("enabled", Held::Unknown);
-    s_Own.AddFreeable("looking at", Held::No);
+    s_Own.AddFreedStorage("looking at");
     CHECK(s_Own.Result().held == Held::Unknown);
 }

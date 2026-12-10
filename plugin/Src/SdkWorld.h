@@ -226,7 +226,7 @@ public:
     void OnSceneLoading(const coop::SceneDesc& p_Scene);
     // Before the game's scene clear runs: the mod lets go of the scene (LetGoOfScene) and arms the
     // stand-in's delete inside that clear (SceneClearHook, StandInRetire.h).
-    void BeginSceneClear();
+    void BeginSceneClear(const void* p_Scene);
     // Once the game's clear has run (the next frame, scene load or clear, whichever comes first):
     // what became of the stand-in, and the retire mitigation if it was kept. Does nothing twice.
     void FinishSceneClear();

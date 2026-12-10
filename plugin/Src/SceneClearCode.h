@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 
@@ -33,5 +34,5 @@ namespace SceneClearCode {
 
     // Runs p_After inside the game's clear. An exception can't cross the game's frames (it would
     // end the process), so anything it throws stops here. False if it threw.
-    bool RunGuarded(void (*p_After)()) noexcept;
+    bool RunGuarded(const std::function<void()>& p_After) noexcept;
 }
