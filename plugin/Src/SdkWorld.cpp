@@ -168,7 +168,15 @@ void SdkWorld::BeginSceneClear() {
     SceneClearHook::SetAfterSceneDeleted([s_Clearing] {
         ActorLifecycle::Mark("the game's clear deleted the scene's entities", true);
         ZActor* const s_Actor = s_Clearing->actor;
-        s_Clearing->clear.SceneDeleted([s_Actor] { return ActorLists::Holding(s_Actor); },
+        s_Clearing->clear.SceneDeleted(
+            [s_Actor] {
+                ActorLists::Check s_Check = ActorLists::Holding(s_Actor);
+
+                if (s_Check.held == ActorLists::Held::No && !s_Check.detail.empty())
+                    CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "stand-in %p: in no list %s", static_cast<void*>(s_Actor), s_Check.detail.c_str());
+
+                return s_Check;
+            },
             [&] {
                 CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "stand-in %p: deleting it with the scene's entities", static_cast<void*>(s_Actor));
                 Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, s_Clearing->standIn, {});

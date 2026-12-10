@@ -41,7 +41,7 @@ ActorLists::Check ActorLists::Holding(const ZActorManager& p_Manager, const void
         }
     };
     const auto s_InArray = [&](const char* p_Name, const void* p_Array) {
-        s_Lists.Add(p_Name, InArray(reinterpret_cast<uint64_t>(p_Array), p_Actor, Guarded));
+        s_Lists.AddFreeable(p_Name, InArray(reinterpret_cast<uint64_t>(p_Array), p_Actor, Guarded));
     };
 
     s_InMax("activated", p_Manager.m_activatedActors);

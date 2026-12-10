@@ -113,3 +113,25 @@ TEST(ActorLists_CombinesTheListsVerdicts) {
     CHECK(s_None.Result().held == Held::No);
     CHECK(s_None.Result().detail.empty());
 }
+
+// The game's clear destroys the actor manager in the step the stand-in is deleted after: its heap
+// arrays are left pointing at freed storage (TArray's destructor frees it and keeps the pointers),
+// and the next scene builds them anew. Such an array found holding the actor still keeps it; one
+// whose storage can't be read is noted, but it is no list the game will walk.
+TEST(ActorLists_AFreedHeapArrayIsNotedButHoldsNothing) {
+    ActorLists::Verdicts s_Lists;
+    s_Lists.Add("enabled", Held::No);
+    s_Lists.AddFreeable("looking at", Held::Unknown);
+    CHECK(s_Lists.Result().held == Held::No);
+    CHECK(s_Lists.Result().detail == "(storage not readable: looking at)");
+
+    s_Lists.AddFreeable("spawned", Held::Yes);
+    CHECK(s_Lists.Result().held == Held::Yes);
+    CHECK(s_Lists.Result().detail == "spawned");
+
+    // A list the manager holds in itself is never taken for freed.
+    ActorLists::Verdicts s_Own;
+    s_Own.Add("enabled", Held::Unknown);
+    s_Own.AddFreeable("looking at", Held::No);
+    CHECK(s_Own.Result().held == Held::Unknown);
+}

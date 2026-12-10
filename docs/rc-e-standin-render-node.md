@@ -196,6 +196,13 @@ remove `+0xf14f10`), factory slot 7 `+0xf1e4e0` (unregister) and slot 9 `+0xf1df
 - Two players, about 30 minutes, Steam and Epic 3.300.0: exits to the menu, Restart Mission (three
   times), Dartmoor and `mission_gecko`. The stand-in was deleted in all 7 clears on each PC, no
   crash, no warning, and the retire mitigation never had to stop an activation.
+- After the review rework (call retargeted to a plain function, detour `Continue`), test bot:
+  Dartmoor -> menu -> Dartmoor, then Restart Mission twice. No crash, the stand-in deleted in all 3
+  clears, and its destroy stack now walks through the mod into ClearScene (`+0xb2066`).
+  - The first run of the rework crashed (RC-E): its stricter list check kept the stand-in because
+    the "looking at" array was unreadable. The actor manager is destroyed in the batch delete, and
+    TArray's destructor frees its storage but keeps the pointers. An unreadable heap array is now
+    noted ("storage not readable") instead of keeping the stand-in.
 - Not covered: about 97 puppets at once, and game builds other than 3.300.0 (the hook is off there).
 
 ## Actor lifecycle trace (for the next crash like this)

@@ -35,9 +35,17 @@ namespace ActorLists {
     // read, else not held.
     class Verdicts {
     public:
-        void Add(std::string_view p_List, Held p_Held) {
-            std::string& s_Names = p_Held == Held::Yes ? m_Holding : p_Held == Held::Unknown ? m_Unread : m_None;
-            s_Names += (s_Names.empty() ? "" : ", ") + std::string(p_List);
+        void Add(std::string_view p_List, Held p_Held) { Append(p_Held == Held::Yes ? m_Holding : p_Held == Held::Unknown ? m_Unread : m_None, p_List); }
+
+        // A heap array of the actor manager. The game's clear destroys the manager in the step the
+        // stand-in is deleted after, and TArray's destructor frees the storage but keeps the
+        // pointers: one that can't be read then is no list the game walks (the next scene builds
+        // it anew). Found holding the actor, it still counts.
+        void AddFreeable(std::string_view p_List, Held p_Held) {
+            if (p_Held == Held::Unknown)
+                Append(m_Freed, p_List);
+            else
+                Add(p_List, p_Held);
         }
 
         Check Result() const {
@@ -47,13 +55,16 @@ namespace ActorLists {
             if (!m_Unread.empty())
                 return { Held::Unknown, "(couldn't read: " + m_Unread + ")" };
 
-            return { Held::No, {} };
+            return { Held::No, m_Freed.empty() ? std::string() : "(storage not readable: " + m_Freed + ")" };
         }
 
     private:
+        static void Append(std::string& p_Names, std::string_view p_List) { p_Names += (p_Names.empty() ? "" : ", ") + std::string(p_List); }
+
         std::string m_Holding;
         std::string m_Unread;
         std::string m_None;
+        std::string m_Freed;
     };
 
     // A TArray<TEntityRef<ZActor>> as the game reads it: inline when bit 62 of its third word is

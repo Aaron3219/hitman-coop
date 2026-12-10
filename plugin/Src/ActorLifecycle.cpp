@@ -393,7 +393,7 @@ namespace {
             const ActorLists::Check s_Lists = ActorLists::Holding(*s_Manager, s_Actor);
             s_Text += "\n   " + s_Entry.label + ": " + s_State + "; " +
                 (s_Lists.held == ActorLists::Held::Yes ? "in " + s_Lists.detail
-                        : s_Lists.held == ActorLists::Held::No ? std::string("in no list")
+                        : s_Lists.held == ActorLists::Held::No ? "in no list" + (s_Lists.detail.empty() ? std::string() : " " + s_Lists.detail)
                                                                : s_Lists.detail);
         }
 
