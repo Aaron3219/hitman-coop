@@ -1,33 +1,41 @@
 #include "SceneClearHook.h"
 
+#include "Log.h"
 #include "CrashGuards.h"
-#include "ProbeCode.h"
 #include "SceneClearCode.h"
 
 #include <Windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <vector>
 
 namespace {
-    // In ZEntitySceneContext::ClearScene (3.300.0 +0xb2045): the call site is 21 bytes in.
-    constexpr const char* c_Pattern =
-        "41 0F B6 D6 E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 40 0F B6 D6 48 8B CB E8 ?? ?? ?? ?? 40 84 F6 0F 85";
-    constexpr std::size_t c_SiteOffset = 21;
-
-    uintptr_t g_Site = 0;
-    uint8_t g_Original[SceneClearCode::c_SiteLength] {};
-    uint8_t* g_Stub = nullptr;           // never freed: a thread could still be returning through it
-    std::function<void()> g_After;       // game thread only
+    uintptr_t g_Call = 0;                  // the site's call (its E8)
+    int32_t g_OriginalRel = 0;             // what it called before
+    std::atomic<uint64_t> g_Step { 0 };    // the game's step
+    uint8_t* g_Trampoline = nullptr;       // never freed: a thread could still be returning through it
+    std::function<void()> g_After;         // game thread only
 
     void AfterSceneDeleted() {
         if (g_After)
             g_After();
     }
 
-    bool WriteCode(uintptr_t p_At, const uint8_t* p_Bytes, std::size_t p_Size) {
+    // In place of the game's step: an ordinary function, so stack walks (the crash report, the
+    // lifecycle trace, a minidump) go through it to the game's ClearScene, and nothing the mod
+    // throws reaches the game's frames. The step's return value is passed on unchanged.
+    uint64_t StepThenAfter(void* p_Scene, uint32_t p_Flag) {
+        const uint64_t s_Result = reinterpret_cast<uint64_t (*)(void*, uint32_t)>(g_Step.load())(p_Scene, p_Flag);
+
+        if (!SceneClearCode::RunGuarded(&AfterSceneDeleted))
+            CoopLog::Fmt(coop::LogLevel::Error, "lifetime", "the mod's step inside the scene clear failed; the clear goes on");
+
+        return s_Result;
+    }
+
+    bool WriteCode(uintptr_t p_At, const void* p_Bytes, std::size_t p_Size) {
         DWORD s_Old = 0;
 
         if (!VirtualProtect(reinterpret_cast<void*>(p_At), p_Size, PAGE_EXECUTE_READWRITE, &s_Old))
@@ -39,6 +47,22 @@ namespace {
         return true;
     }
 
+    // A page a rel32 at p_Near can reach (within 1.5 GB, either side).
+    uint8_t* AllocateNear(uintptr_t p_Near) {
+        constexpr uintptr_t c_Step = 0x10000;
+        constexpr uintptr_t c_Reach = 0x60000000;
+        const uintptr_t s_Base = p_Near & ~(c_Step - 1);
+
+        for (uintptr_t s_Offset = c_Step; s_Offset < c_Reach; s_Offset += c_Step) {
+            for (const uintptr_t s_At : { s_Base - s_Offset, s_Base + s_Offset }) {
+                if (void* s_Page = VirtualAlloc(reinterpret_cast<void*>(s_At), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+                    return static_cast<uint8_t*>(s_Page);
+            }
+        }
+
+        return nullptr;
+    }
+
     std::string Offset(uintptr_t p_At) {
         char s_Text[32];
         std::snprintf(s_Text, sizeof(s_Text), "+0x%llx",
@@ -48,52 +72,60 @@ namespace {
 }
 
 std::string SceneClearHook::Install() {
-    if (g_Site)
-        return "on (" + Offset(g_Site) + ")";
+    if (g_Call)
+        return "on (" + Offset(g_Call - SceneClearCode::c_CallOffset) + ")";
 
-    const auto s_Found = CrashGuards::FindAll(c_Pattern);
+    const auto s_Found = CrashGuards::FindAll(SceneClearCode::c_Pattern);
 
     if (s_Found.size() != 1)
         return "off: its call site was found " + std::to_string(s_Found.size()) + " times in this game build";
 
-    const uintptr_t s_Site = s_Found[0] + c_SiteOffset;
-    const auto* s_Bytes = reinterpret_cast<const uint8_t*>(s_Site);
-    const uint64_t s_Step = SceneClearCode::CallTarget({ s_Bytes, SceneClearCode::c_SiteLength }, s_Site);
+    const uintptr_t s_Site = s_Found[0] + SceneClearCode::c_SiteOffset;
+    const uint64_t s_Step =
+        SceneClearCode::CallTarget({ reinterpret_cast<const uint8_t*>(s_Site), SceneClearCode::c_SiteLength }, s_Site);
 
     if (!s_Step)
         return "off: the call site doesn't have the expected shape";
 
-    if (!g_Stub)
-        g_Stub = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    const uintptr_t s_Call = s_Site + SceneClearCode::c_CallOffset;
 
-    if (!g_Stub)
-        return "off: no memory for its code";
+    if (!g_Trampoline) {
+        uint8_t* s_Page = AllocateNear(s_Call);
 
-    const auto s_Stub = SceneClearCode::BuildStepThenAfter(s_Step, &AfterSceneDeleted, s_Site + SceneClearCode::c_SiteLength);
-    const auto s_Jump = ProbeCode::BuildSiteJump(reinterpret_cast<uint64_t>(g_Stub), SceneClearCode::c_SiteLength);
+        if (!s_Page)
+            return "off: no memory within reach of its call site";
 
-    if (s_Stub.empty() || s_Stub.size() > 4096 || s_Jump.size() != SceneClearCode::c_SiteLength)
-        return "off: its code could not be built";
+        const auto s_Jump = SceneClearCode::BuildJump(reinterpret_cast<uint64_t>(&StepThenAfter));
+        std::ranges::copy(s_Jump, s_Page);
+        DWORD s_Old = 0;
+        VirtualProtect(s_Page, 4096, PAGE_EXECUTE_READ, &s_Old);
+        FlushInstructionCache(GetCurrentProcess(), s_Page, s_Jump.size());
+        g_Trampoline = s_Page;
+    }
 
-    std::ranges::copy(s_Stub, g_Stub);
-    FlushInstructionCache(GetCurrentProcess(), g_Stub, s_Stub.size());
-    std::memcpy(g_Original, s_Bytes, sizeof(g_Original));
+    const auto s_Rel = SceneClearCode::CallRel32(s_Call, reinterpret_cast<uint64_t>(g_Trampoline));
 
-    if (!WriteCode(s_Site, s_Jump.data(), s_Jump.size()))
+    if (!s_Rel)
+        return "off: its code is out of the call's reach";
+
+    std::memcpy(&g_OriginalRel, reinterpret_cast<const void*>(s_Call + 1), sizeof(g_OriginalRel));
+    g_Step = s_Step;
+
+    if (!WriteCode(s_Call + 1, &*s_Rel, sizeof(*s_Rel)))
         return "off: its call site could not be written";
 
-    g_Site = s_Site;
-    return "on (" + Offset(g_Site) + ")";
+    g_Call = s_Call;
+    return "on (" + Offset(s_Site) + ")";
 }
 
 void SceneClearHook::Uninstall() {
-    if (!g_Site)
+    if (!g_Call)
         return;
 
-    WriteCode(g_Site, g_Original, sizeof(g_Original));
-    g_Site = 0;
+    WriteCode(g_Call + 1, &g_OriginalRel, sizeof(g_OriginalRel));
+    g_Call = 0;
 }
 
-bool SceneClearHook::Installed() { return g_Site != 0; }
+bool SceneClearHook::Installed() { return g_Call != 0; }
 
 void SceneClearHook::SetAfterSceneDeleted(std::function<void()> p_After) { g_After = std::move(p_After); }

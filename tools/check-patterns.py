@@ -12,7 +12,7 @@ import pefile
 
 DEFAULT = ["plugin/Src/CrashGuards.cpp", "plugin/Src/GamePause.cpp", "plugin/Src/OnlineWatch.cpp", "plugin/Src/SdkWorld.cpp",
            "plugin/Src/HitmanCoop.cpp", "plugin/Src/PoseHook.cpp", "plugin/Src/GameTweaks.cpp", "plugin/Src/WorldScript.cpp",
-           "plugin/Src/ActorLifecycle.cpp", "plugin/Src/SceneClearHook.cpp"]
+           "plugin/Src/ActorLifecycle.cpp", "plugin/Src/SceneClearCode.h"]
 PATTERN = re.compile(r'"((?:[0-9A-Fa-f]{2}|\?\?)(?: (?:[0-9A-Fa-f]{2}|\?\?)){5,})"')
 
 

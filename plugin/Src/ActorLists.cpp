@@ -7,58 +7,41 @@
 
 #include <iterator>
 
+namespace {
+    bool Guarded(void* p_To, uint64_t p_From, std::size_t p_Size) {
+        return ActorLists::CopyGuarded(p_To, reinterpret_cast<const void*>(p_From), p_Size);
+    }
+}
+
 bool ActorLists::CopyGuarded(void* p_To, const void* p_From, std::size_t p_Size) {
     return p_From && ReadProcessMemory(GetCurrentProcess(), p_From, p_To, p_Size, nullptr) != FALSE;
 }
 
-ActorLists::Entries ActorLists::ArrayAt(uint64_t p_Array) {
-    uint64_t s_Words[3] {};
+ActorLists::Entries ActorLists::ArrayAt(uint64_t p_Array) { return ReadArray(p_Array, Guarded).value_or(Entries {}); }
 
-    if (!CopyGuarded(s_Words, reinterpret_cast<const void*>(p_Array), sizeof(s_Words)))
-        return {};
-
-    if ((s_Words[2] >> 62) & 1)
-        return { p_Array, s_Words[2] & 0xFF };
-
-    if (!s_Words[0] || s_Words[1] < s_Words[0])
-        return {};
-
-    return { s_Words[0], (s_Words[1] - s_Words[0]) / 16 };
-}
-
-std::string ActorLists::Holding(const void* p_Actor) {
+ActorLists::Check ActorLists::Holding(const void* p_Actor) {
     const ZActorManager* s_Manager = Globals::ActorManager;
-    return s_Manager ? Holding(*s_Manager, p_Actor) : std::string("(no actor manager to check)");
+    return s_Manager ? Holding(*s_Manager, p_Actor) : Check { Held::Unknown, "(no actor manager to check)" };
 }
 
 #if COOP_LEGACY_SDK
 
-std::string ActorLists::Holding(const ZActorManager&, const void*) {
-    return "(not checked with the legacy SDK)";
-}
+ActorLists::Check ActorLists::Holding(const ZActorManager&, const void*) { return { Held::Unknown, "(not checked with the legacy SDK)" }; }
 
 #else
 
-std::string ActorLists::Holding(const ZActorManager& p_Manager, const void* p_Actor) {
-    std::string s_Lists;
-    const auto s_Add = [&](const char* p_Name) { s_Lists += (s_Lists.empty() ? "" : ", ") + std::string(p_Name); };
+ActorLists::Check ActorLists::Holding(const ZActorManager& p_Manager, const void* p_Actor) {
+    Verdicts s_Lists;
     const auto s_InMax = [&](const char* p_Name, const auto& p_List) {
         for (const auto& s_Ref : p_List) {
             if (s_Ref.m_pInterfaceRef == p_Actor) {
-                s_Add(p_Name);
+                s_Lists.Add(p_Name, Held::Yes);
                 return;
             }
         }
     };
     const auto s_InArray = [&](const char* p_Name, const void* p_Array) {
-        const Entries s_Entries = ArrayAt(reinterpret_cast<uint64_t>(p_Array));
-
-        for (uint64_t i = 0; i < s_Entries.count && i < 1024; ++i) {
-            if (ReadOr<uint64_t>(s_Entries.begin + i * 16 + 8, 0) == reinterpret_cast<uint64_t>(p_Actor)) {
-                s_Add(p_Name);
-                return;
-            }
-        }
+        s_Lists.Add(p_Name, InArray(reinterpret_cast<uint64_t>(p_Array), p_Actor, Guarded));
     };
 
     s_InMax("activated", p_Manager.m_activatedActors);
@@ -73,12 +56,12 @@ std::string ActorLists::Holding(const ZActorManager& p_Manager, const void* p_Ac
 
     for (std::size_t i = 0; i < std::size(p_Manager.m_aActors); ++i) {
         if (p_Manager.m_aActors[i].m_pInterfaceRef == p_Actor) {
-            s_Add(("actor slot " + std::to_string(i)).c_str());
+            s_Lists.Add("actor slot " + std::to_string(i), Held::Yes);
             break;
         }
     }
 
-    return s_Lists;
+    return s_Lists.Result();
 }
 
 #endif

@@ -2,6 +2,7 @@
 
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -223,12 +224,12 @@ public:
 
     // Called by the plugin.
     void OnSceneLoading(const coop::SceneDesc& p_Scene);
-    // The scene clear, with the game's own clear (p_GameClear) run in the middle: the mod lets go of
-    // the scene (OnSceneCleared) before it, and deletes the stand-in inside it, when the game's
-    // clear calls the callback p_GameClear is given (StandInRetire.h).
-    void ClearScene(const std::function<void(const std::function<void()>&)>& p_GameClear);
-    // Everything the mod holds of the scene, the stand-in included (it is only forgotten here).
-    void OnSceneCleared();
+    // Before the game's scene clear runs: the mod lets go of the scene (LetGoOfScene) and arms the
+    // stand-in's delete inside that clear (SceneClearHook, StandInRetire.h).
+    void BeginSceneClear();
+    // Once the game's clear has run (the next frame, scene load or clear, whichever comes first):
+    // what became of the stand-in, and the retire mitigation if it was kept. Does nothing twice.
+    void FinishSceneClear();
     void ForgetItemEntity(const ZEntityRef& p_Entity);
     // Test channel: enabled runtime ids whose actor slot is empty (tools/gametest's restart check).
     void TraceActorSlots(const char* p_Phase) const;
@@ -703,6 +704,12 @@ public:
     static SMatrix ToMatrix(const coop::Transform& p_Xf);
 
 private:
+    // Everything the mod holds of the scene, the stand-in included (it is only forgotten here).
+    void LetGoOfScene();
+    // The clear BeginSceneClear armed, until FinishSceneClear: shared with the callback inside it.
+    struct SceneClearing;
+    std::shared_ptr<SceneClearing> m_Clearing;
+
     std::vector<std::pair<std::string, std::string>> m_OutgoingEvents;
     // Queued for the partner (at most 256 waiting: the oldest go first while nobody takes them).
     void Tell(const char* p_Name, std::string p_Text);

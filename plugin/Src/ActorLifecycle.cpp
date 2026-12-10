@@ -24,7 +24,7 @@
 #include <span>
 #include <string>
 #include <thread>
-#include <unordered_map>
+#include <map>
 #include <vector>
 
 namespace {
@@ -85,7 +85,9 @@ namespace {
     bool g_VtableDone = false; // installed, or found not to fit
 
     std::mutex g_TextMutex;
-    std::unordered_map<uint64_t, std::string> g_Texts;
+    // Text and Stack events' text, by id. Ids rise with each event, so one older than the event just
+    // read (less some slack for another thread's) belongs to an event the ring overwrote.
+    std::map<uint64_t, std::string> g_Texts;
     uint64_t g_NextText = 1;
 
     std::mutex g_ReportMutex;
@@ -293,6 +295,10 @@ namespace {
 
         std::string s_Text = std::move(s_It->second);
         g_Texts.erase(s_It);
+
+        if (p_Id > 256)
+            g_Texts.erase(g_Texts.begin(), g_Texts.lower_bound(p_Id - 256));
+
         return s_Text;
     }
 
@@ -384,8 +390,11 @@ namespace {
                 s_State = s_Line;
             }
 
-            const std::string s_Lists = ActorLists::Holding(*s_Manager, s_Actor);
-            s_Text += "\n   " + s_Entry.label + ": " + s_State + "; in " + (s_Lists.empty() ? "no list" : s_Lists);
+            const ActorLists::Check s_Lists = ActorLists::Holding(*s_Manager, s_Actor);
+            s_Text += "\n   " + s_Entry.label + ": " + s_State + "; " +
+                (s_Lists.held == ActorLists::Held::Yes ? "in " + s_Lists.detail
+                        : s_Lists.held == ActorLists::Held::No ? std::string("in no list")
+                                                               : s_Lists.detail);
         }
 
         return s_Text;
@@ -487,6 +496,10 @@ std::string ActorLifecycle::Install(const std::string& p_Path, const std::string
     if (!g_Stubs)
         return "off (no memory for the probes)";
 
+    // Writable while the probes are written, then execute-only (below).
+    DWORD s_StubProtection = 0;
+    VirtualProtect(g_Stubs, 4096, PAGE_READWRITE, &s_StubProtection);
+
     g_Installed = true;
     std::string s_On;
     std::size_t s_Offset = 0;
@@ -529,6 +542,8 @@ std::string ActorLifecycle::Install(const std::string& p_Path, const std::string
         s_On += std::string(s_On.empty() ? "" : ", ") + s_Probe.name + s_Rva;
     }
 
+    VirtualProtect(g_Stubs, 4096, PAGE_EXECUTE_READ, &s_StubProtection);
+    FlushInstructionCache(GetCurrentProcess(), g_Stubs, 4096);
     s_On += "; ZActor hooks once an actor exists";
 
     if (std::ofstream s_File(g_Path, std::ios::trunc | std::ios::binary); s_File)

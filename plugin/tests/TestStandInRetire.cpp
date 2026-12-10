@@ -1,9 +1,14 @@
 #include "StandInRetire.h"
 #include "TestFramework.h"
 
-#include <functional>
 #include <string>
 #include <vector>
+
+using ActorLists::Held;
+
+namespace {
+    ActorLists::Check Verdict(Held p_Held, std::string p_Detail = {}) { return { p_Held, std::move(p_Detail) }; }
+}
 
 // The game's clear deactivates the stand-in with every entity in its activation registry, then
 // deletes the scene's entities in one step: the actor manager (whose destructor takes every actor
@@ -13,88 +18,91 @@
 // nodes (2026-12-09 run).
 TEST(StandInRetire_DeletesInsideTheGamesClearOnceTheSceneIsDeleted) {
     std::vector<std::string> s_Calls;
+    StandInRetire::Clear s_Clear(true);
 
-    const auto s_Result = StandInRetire::AroundClear(
-        true,
-        [&] { s_Calls.push_back("let go"); },
-        [&](const std::function<void()>& p_SceneDeleted) {
-            s_Calls.push_back("clear starts");
-            s_Calls.push_back("scene deleted");
-            p_SceneDeleted();
-            s_Calls.push_back("clear ends");
-        },
+    s_Clear.SceneDeleted(
         [&] {
             s_Calls.push_back("lists");
-            return std::string();
+            return Verdict(Held::No);
         },
         [&] { s_Calls.push_back("delete"); });
 
-    CHECK(s_Result.outcome == StandInRetire::Outcome::Deleted);
-    const std::vector<std::string> s_Expected = { "let go", "clear starts", "scene deleted", "lists", "delete", "clear ends" };
+    const std::vector<std::string> s_Expected = { "lists", "delete" };
     CHECK(s_Calls == s_Expected);
+    CHECK(s_Clear.Finish().outcome == StandInRetire::Outcome::Deleted);
 }
 
-// If the game's clear left it in a list, deleting would leave that list pointing at freed memory:
-// it is kept, and why is told.
-TEST(StandInRetire_KeepsAStandInTheClearLeftInAList) {
+// If a list still holds it, deleting would leave that list pointing at freed memory: it is kept,
+// and why is told.
+TEST(StandInRetire_KeepsAStandInAListStillHolds) {
     bool s_Deleted = false;
+    StandInRetire::Clear s_Clear(true);
 
-    const auto s_Result = StandInRetire::AroundClear(
-        true, [] {}, [](const std::function<void()>& p_SceneDeleted) { p_SceneDeleted(); }, [] { return std::string("enabled, alive"); },
-        [&] { s_Deleted = true; });
+    s_Clear.SceneDeleted([] { return Verdict(Held::Yes, "enabled, alive"); }, [&] { s_Deleted = true; });
 
+    const auto s_Result = s_Clear.Finish();
     CHECK(!s_Deleted);
     CHECK(s_Result.outcome == StandInRetire::Outcome::Kept);
-    CHECK(s_Result.lists == "enabled, alive");
+    CHECK(s_Result.why == "enabled, alive");
 }
 
-// The step was never reached (its call site wasn't found in this game build): the stand-in is not
-// deleted after the clear instead, which crashes the render thread; it is kept, as before.
+// A list that couldn't be read may hold it: deleting on a guess risks the same freed pointer, so
+// "can't tell" keeps it (no actor manager, the legacy SDK, an unreadable list).
+TEST(StandInRetire_KeepsAStandInItCouldNotCheck) {
+    bool s_Deleted = false;
+    StandInRetire::Clear s_Clear(true);
+
+    s_Clear.SceneDeleted([] { return Verdict(Held::Unknown, "(couldn't read: spawned)"); }, [&] { s_Deleted = true; });
+
+    const auto s_Result = s_Clear.Finish();
+    CHECK(!s_Deleted);
+    CHECK(s_Result.outcome == StandInRetire::Outcome::Kept);
+    CHECK(s_Result.why == "(couldn't read: spawned)");
+}
+
+// The step was never reached (its call site wasn't found in this game build, or another detour
+// skipped the clear): the stand-in is not deleted after the clear instead, which crashes the
+// render thread; it is kept, as before.
 TEST(StandInRetire_NeverDeletesAfterTheClear) {
-    bool s_Deleted = false;
+    StandInRetire::Clear s_Clear(true);
 
-    const auto s_Result = StandInRetire::AroundClear(
-        true, [] {}, [](const std::function<void()>&) {}, [] { return std::string(); }, [&] { s_Deleted = true; });
-
-    CHECK(!s_Deleted);
+    const auto s_Result = s_Clear.Finish();
     CHECK(s_Result.outcome == StandInRetire::Outcome::Kept);
-    CHECK(!s_Result.lists.empty());
+    CHECK(!s_Result.why.empty());
 }
 
-// Deleted once, however often the step is reached.
+// Checked and deleted once, however often the step is reached.
 TEST(StandInRetire_DeletesOnce) {
+    int s_Checks = 0;
     int s_Deletes = 0;
+    StandInRetire::Clear s_Clear(true);
 
-    const auto s_Result = StandInRetire::AroundClear(
-        true, [] {},
-        [](const std::function<void()>& p_SceneDeleted) {
-            p_SceneDeleted();
-            p_SceneDeleted();
-        },
-        [] { return std::string(); }, [&] { ++s_Deletes; });
+    for (int i = 0; i < 2; ++i)
+        s_Clear.SceneDeleted(
+            [&] {
+                ++s_Checks;
+                return Verdict(Held::No);
+            },
+            [&] { ++s_Deletes; });
 
+    CHECK(s_Checks == 1);
     CHECK(s_Deletes == 1);
-    CHECK(s_Result.outcome == StandInRetire::Outcome::Deleted);
+    CHECK(s_Clear.Finish().outcome == StandInRetire::Outcome::Deleted);
 }
 
-// The game's clear runs exactly once, stand-in or not, and the mod lets go of the rest before it.
-TEST(StandInRetire_WithoutAStandInOnlyTheClearRuns) {
-    std::vector<std::string> s_Calls;
+// Without a stand-in nothing is checked or deleted, and there is nothing to report.
+TEST(StandInRetire_WithoutAStandInNothingIsChecked) {
+    bool s_Called = false;
+    StandInRetire::Clear s_Clear(false);
 
-    const auto s_Result = StandInRetire::AroundClear(
-        false,
-        [&] { s_Calls.push_back("let go"); },
-        [&](const std::function<void()>& p_SceneDeleted) {
-            s_Calls.push_back("game clear");
-            p_SceneDeleted();
-        },
+    s_Clear.SceneDeleted(
         [&] {
-            s_Calls.push_back("lists");
-            return std::string();
+            s_Called = true;
+            return Verdict(Held::No);
         },
-        [&] { s_Calls.push_back("delete"); });
+        [&] { s_Called = true; });
 
-    CHECK(s_Result.outcome == StandInRetire::Outcome::None);
-    const std::vector<std::string> s_Expected = { "let go", "game clear" };
-    CHECK(s_Calls == s_Expected);
+    CHECK(!s_Called);
+    CHECK(s_Clear.Finish().outcome == StandInRetire::Outcome::None);
+    CHECK(StandInRetire::Clear(false).Finish().outcome == StandInRetire::Outcome::None);
 }

@@ -163,11 +163,18 @@ through Dartmoor -> menu:
 
 `SceneClearHook` redirects one call site in `ZEntitySceneContext::ClearScene`: the step that
 deletes the scene's entities in one batch (`+0xb2061 call +0xb3600`; the batch holds the actor
-manager, whose destructor runs the outgoing pass, and the NPC bricks). The 15 bytes at `+0xb205a`
-(Epic `+0xb197a`; pattern at `+0xb2045`, one match) jump to a stub that makes the same call, then
-calls the mod, then resumes. `StandInRetire` deletes the stand-in from that callback with
-`DeleteEntity`, unless an actor manager list still holds it. If the step is not reached (another
-game build), the stand-in is kept with the retire mitigation (restart guard 2), never deleted late.
+manager, whose destructor runs the outgoing pass, and the NPC bricks). The site is found by a
+pattern (at `+0xb2045`, one match; the site `+0xb205a`, Epic `+0xb197a`), and only its call's
+rel32 changes: to a near jump into an ordinary C++ function that makes the same call, then calls
+the mod. The game's own call stays, so crash reports, minidumps and the trace's stacks walk
+through it, and nothing the mod throws reaches the game's frames.
+
+The clear detour lets go of the scene, arms the callback and returns `Continue`, so the game's
+clear (and any other mod's detour on it) runs as usual. Inside it, `StandInRetire` deletes the
+stand-in with `DeleteEntity` only if no actor manager list can hold it: a list that can't be read
+counts as holding it. The next frame, scene load or clear settles the outcome. If the stand-in was
+kept, or the step was not reached (another game build), the retire mitigation (restart guard 2)
+guards it, and it is never deleted late.
 
 Order in the clear, from the trace's stacks (RVAs):
 

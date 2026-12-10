@@ -78,6 +78,7 @@ if (COOP_BUILD_TESTS)
             tests/TestInteractionWatch.cpp
             tests/TestGlowSettings.cpp
             tests/TestActorLifecycle.cpp
+            tests/TestActorLists.cpp
             tests/TestStandInRetire.cpp
             tests/TestSceneClearHook.cpp
             Src/WorldScript.cpp
