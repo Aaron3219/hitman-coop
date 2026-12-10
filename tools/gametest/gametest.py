@@ -723,6 +723,11 @@ def scenario_restart(g, r, ctx):
                               "\n".join(g.log()[start:]))
         r.check(f"{who} restart publishes only live enabled actor slots during activation",
                 bool(registry) and all(empty == invalid == "0" for empty, invalid in registry), registry)
+        since = "\n".join(g.log()[start:])
+        r.check(f"{who} restart deletes the stand-in inside the game's clear",
+                re.search(r"lifetime\s*\| deleted the stand-in with the scene's entities", since) is not None
+                and re.search(r"lifetime\s*\| kept the stand-in", since) is None,
+                (re.findall(r"lifetime\s*\| (?:deleted|kept) the stand-in.*", since) or ["neither line"]))
         g.shot(f"after-{who}-restart")
 
 

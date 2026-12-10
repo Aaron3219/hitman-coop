@@ -200,3 +200,26 @@ TEST(CrashGuards_NpcCandidateRejectsAnUnverifiedContinuation) {
     s_Code.back() = 0; // the loop branches somewhere other than the lookup's loop head
     CHECK(CrashGuards::BuildNpcCandidateGuard(s_Code, s_Skipped).empty());
 }
+
+// A stand-in deleted after the scene clear is freed, and a real NPC may get its address next: the
+// guards must stop treating that address as the stand-in. The stubs read the list up to its first
+// null on other threads, so the entry is marked, never cleared, and the rest still match.
+TEST(CrashGuards_ForgottenStandInNoLongerMatchesAndTheListStaysTerminated) {
+    std::atomic<void*> s_Guarded[4] {};
+    std::array<int, 3> s_Actors {};
+    s_Guarded[0] = &s_Actors[0];
+    s_Guarded[1] = &s_Actors[1];
+    s_Guarded[2] = &s_Actors[2];
+
+    CrashGuards::ForgetGuarded(s_Guarded, 3, &s_Actors[1]);
+
+    CHECK(s_Guarded[0] == &s_Actors[0]);
+    CHECK(s_Guarded[1] != &s_Actors[1]);
+    CHECK(s_Guarded[1] != nullptr);
+    CHECK(s_Guarded[2] == &s_Actors[2]);
+    CHECK(s_Guarded[3] == nullptr);
+
+    // Nothing to forget: unchanged.
+    CrashGuards::ForgetGuarded(s_Guarded, 3, nullptr);
+    CHECK(s_Guarded[0] == &s_Actors[0] && s_Guarded[2] == &s_Actors[2]);
+}

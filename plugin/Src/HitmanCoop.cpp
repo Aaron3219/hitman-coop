@@ -1,4 +1,6 @@
 #include "HitmanCoop.h"
+#include "ActorLifecycle.h"
+#include "SceneClearHook.h"
 #include "CoopText.h"
 #include "SteamLink.h"
 #include "CrashTrace.h"
@@ -217,7 +219,9 @@ void HitmanCoop::SaveBugReport(const std::string& p_Diagnostics) {
     CoopLog::Info("report", std::string("bug report saved: ") + s_Stamp);
 
     for (const char* s_Name : { "HitmanCoop.log", "HitmanCoop-previous.log", "HitmanCoop-crash.txt", "HitmanCoop-crash-previous.txt", "HitmanCoop-crash-caught.txt",
-             "HitmanCoop-blackbox-crash.txt", "HitmanCoop-blackbox-crash-previous.txt" }) {
+             "HitmanCoop-blackbox-crash.txt", "HitmanCoop-blackbox-crash-previous.txt",
+             // [debug] actor_lifecycle = true (ActorLifecycle.h): this session's trace and the last one's.
+             "HitmanCoop-lifecycle.txt", "HitmanCoop-lifecycle-previous.txt" }) {
         if (fs::exists(s_Mods + s_Name, s_Error))
             fs::copy_file(s_Mods + s_Name, s_Folder / s_Name, fs::copy_options::overwrite_existing, s_Error);
     }
@@ -302,6 +306,8 @@ void HitmanCoop::SaveBugReport(const std::string& p_Diagnostics) {
 }
 
 HitmanCoop::~HitmanCoop() {
+    ActorLifecycle::Uninstall();
+    SceneClearHook::Uninstall();
     PoseHook::Uninstall();
     CrashGuards::Uninstall();
     MissionPresence::Uninstall();
@@ -325,6 +331,8 @@ void HitmanCoop::Init() {
     LoadSettings();
     const int s_Patches = CrashGuards::Install();
     Logger::Info("[HitmanCoop] Game patches applied: {} of {} ({}).", s_Patches, CrashGuards::Count(), CrashGuards::Report());
+    // Where the stand-in is deleted in the game's scene clear (StandInRetire.h).
+    Logger::Info("[HitmanCoop] Scene clear hook: {}.", SceneClearHook::Install());
 
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &HitmanCoop::OnLoadScene);
     Hooks::ZEntitySceneContext_ClearScene->AddDetour(this, &HitmanCoop::OnClearScene);
@@ -393,6 +401,13 @@ void HitmanCoop::Init() {
     CrashTrace::Install(m_Test.Enabled() ? m_Test.Path() + ".crash" : s_Crash, s_CrashHeader,
         m_Test.Enabled() ? m_Test.Path() + ".blackbox" : s_Dir + "HitmanCoop-blackbox-crash.txt", s_Dir + "HitmanCoop-crash.dmp", m_CrashDump);
     WriteLogHeader(s_Patches);
+
+    // DIAGNOSTIC: [debug] actor_lifecycle = true records how the game takes actors through their
+    // lifetime (ActorLifecycle.h). Off for players.
+    if (GetSettingBool("debug", "actor_lifecycle", false)) {
+        const std::string s_On = ActorLifecycle::Install(m_Test.Enabled() ? m_Test.Path() + ".lifecycle" : s_Dir + "HitmanCoop-lifecycle.txt", s_CrashHeader);
+        CoopLog::Fmt(coop::LogLevel::Info, "lifecycle", "actor lifecycle trace: %s", s_On.c_str());
+    }
 }
 
 // The first lines of every log: everything about this PC and install a bug report needs, so nobody
@@ -1241,7 +1256,7 @@ void HitmanCoop::UpdateLoadStage(double p_Now) {
 
     m_Test.Trace("level: state " + std::to_string(s_State));
     if (m_Test.Enabled())
-        m_World.TraceSceneLifetime(("level " + std::to_string(s_State)).c_str());
+        m_World.TraceActorSlots(("level " + std::to_string(s_State)).c_str());
 
     if (!m_Session)
         return;
@@ -1604,6 +1619,9 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     const double s_FrameGap = m_LastFrame > 0.0 ? s_Now - m_LastFrame : 0.0;
     m_LastFrame = s_Now;
     m_World.SetClock(s_Now);
+    // The first frame after a scene clear: what became of the stand-in in it.
+    m_World.FinishSceneClear();
+    ActorLifecycle::Poll(m_World.IsInScene() && SdkWorld::IsMissionScene(m_World.CurrentScene().scene), m_LevelState);
     m_World.SetViewSize(m_ViewWidth, m_ViewHeight);
     m_World.SetPauseTogether(m_PauseTogetherSetting);
     m_World.SetSounds(m_SoundsSetting);
@@ -1726,12 +1744,8 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
 
     ProcessCommands(s_Now);
 
-    if (m_Test.Enabled()) {
-        m_World.UpdateRetireTrace();
-
-        if (m_GameVersion == "3.300.0")
-            m_World.UpdateInteractionWatch();
-    }
+    if (m_Test.Enabled() && m_GameVersion == "3.300.0")
+        m_World.UpdateInteractionWatch();
 
     const bool s_JustEntered = m_World.UpdateSceneState();
 
@@ -2454,6 +2468,8 @@ void HitmanCoop::PublishStatus() {
 
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSceneInitParameters& p_Parameters) {
     std::lock_guard s_Lock(m_SessionMutex);
+    // The last clear's outcome first: a stand-in it kept is guarded before this scene activates anything.
+    m_World.FinishSceneClear();
 
     coop::SceneDesc s_Scene;
     s_Scene.scene.assign(p_Parameters.m_SceneResource.c_str(), p_Parameters.m_SceneResource.size());
@@ -2533,8 +2549,7 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSc
 
     Logger::Info("[HitmanCoop] Loading {} with bricks: {}", s_Scene.scene, s_BrickList.empty() ? "none" : s_BrickList);
     m_Test.Trace("scene: loading " + s_Scene.scene + (s_Restart ? " (restart)" : "") + " bricks [" + s_BrickList + "]");
-    if (m_Test.Enabled())
-        m_World.TraceSceneLifetime("load entry");
+    ActorLifecycle::Mark("loading " + s_Scene.scene + (s_Restart ? " (restart)" : ""), true);
     m_World.OnSceneLoading(s_Scene);
     return HookResult<bool>(HookAction::Continue());
 }
@@ -2603,6 +2618,10 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalInputPin, ZEntityRef p_Entity, ui
 DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnDeleteEntity, ZEntityManager* th, const ZEntityRef& p_Entity, const SExternalReferences& p_ExternalRefs) {
     std::lock_guard s_Lock(m_SessionMutex);
     m_World.ForgetItemEntity(p_Entity);
+
+    if (ActorLifecycle::Installed())
+        ActorLifecycle::OnDelete(p_Entity.QueryInterface<ZActor>(), p_Entity.GetEntity());
+
     return HookResult<void>(HookAction::Continue());
 }
 
@@ -2623,10 +2642,10 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bo
     m_Test.Trace(std::string("scene: clearing (") + (p_FullyUnloadScene ? "full" : "for a rebuild") + ")");
     BlackBox::Note("scene", "clearing %s (%s), in mission %d", m_World.CurrentScene().scene.c_str(), p_FullyUnloadScene ? "full" : "rebuild",
         s_InMission ? 1 : 0);
-    const bool s_TraceLifetime = m_Test.Enabled();
-
-    if (s_TraceLifetime)
-        m_World.TraceSceneLifetime("clear entry");
+    ActorLifecycle::Mark(std::string("clearing ") + m_World.CurrentScene().scene + (p_FullyUnloadScene ? " (full)" : " (for a rebuild)") +
+            ", before the mod lets go",
+        true);
+    ActorLifecycle::NoteClear();
 
     if (m_Session && m_World.IsInScene())
         m_Session->OnLocalSceneUnloaded();
@@ -2637,7 +2656,12 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext* th, bo
         m_BusyToldAt = Now();
     }
 
-    m_World.OnSceneCleared(s_TraceLifetime);
+    // The game's own clear runs once this returns (and the session lock with it): the stand-in is
+    // deleted inside it, right after the step that deletes the scene's entities (StandInRetire.h),
+    // and the outcome settled on the next frame, load or clear (FinishSceneClear). Continue keeps
+    // every other detour on ClearScene running, other mods' included.
+    m_World.BeginSceneClear(th);
+    ActorLifecycle::Mark("the mod let go; the game's clear runs now", true);
     return HookResult<void>(HookAction::Continue());
 }
 

@@ -466,8 +466,9 @@ int32_t CrashGuards::RuntimeIdOf(const void* p_Actor) {
         return -1;
 
     int32_t s_Id = -1;
-    std::memcpy(&s_Id, static_cast<const uint8_t*>(p_Actor) + g_RetiredIdOffset, sizeof(s_Id));
-    return s_Id;
+    return ReadProcessMemory(GetCurrentProcess(), static_cast<const uint8_t*>(p_Actor) + g_RetiredIdOffset, &s_Id, sizeof(s_Id), nullptr)
+        ? s_Id
+        : -1;
 }
 
 void CrashGuards::RetireActor(void* p_Actor) {
@@ -478,16 +479,6 @@ void CrashGuards::RetireActor(void* p_Actor) {
 void CrashGuards::ForgetRetiredActors() {
     for (size_t i = 0; i < c_MaxGuarded && g_Retired[i].actor; ++i)
         g_Retired[i].actor = c_Forgotten;
-}
-
-std::vector<std::pair<void*, int32_t>> CrashGuards::RetiredActors() {
-    std::vector<std::pair<void*, int32_t>> s_Out;
-
-    for (size_t i = 0; i < c_MaxGuarded && g_Retired[i].actor; ++i)
-        if (void* s_Actor = g_Retired[i].actor; s_Actor != c_Forgotten)
-            s_Out.emplace_back(s_Actor, static_cast<int32_t>(g_Retired[i].id.load()));
-
-    return s_Out;
 }
 
 uint32_t CrashGuards::BlockedActivates() { return g_BlockedActivates; }
@@ -691,6 +682,27 @@ void CrashGuards::ForgetRetired(RetiredActor* p_List, std::size_t p_Capacity, vo
     for (std::size_t i = 0; i < p_Capacity && p_List[i].actor; ++i)
         if (p_List[i].actor == p_Actor)
             p_List[i].actor = c_Forgotten;
+}
+
+void CrashGuards::ForgetGuarded(std::atomic<void*>* p_List, std::size_t p_Capacity, void* p_Actor) {
+    if (!p_Actor)
+        return;
+
+    for (std::size_t i = 0; i < p_Capacity && p_List[i]; ++i)
+        if (p_List[i] == p_Actor)
+            p_List[i] = c_Forgotten;
+}
+
+void CrashGuards::ForgetActor(void* p_Actor) {
+    if (!p_Actor)
+        return;
+
+    ForgetGuarded(g_Guarded, c_MaxGuarded, p_Actor);
+    ForgetRetired(g_Retired, c_MaxGuarded, p_Actor);
+
+    void* s_Expected = p_Actor;
+    if (g_Actor.compare_exchange_strong(s_Expected, nullptr))
+        g_Speaker = nullptr;
 }
 
 std::vector<uintptr_t> CrashGuards::FindAll(const char* p_Pattern) {

@@ -1,4 +1,9 @@
 #include "SdkWorld.h"
+#include "ActorLifecycle.h"
+#include "ActorLists.h"
+#include "ActorRegistry.h"
+#include "SceneClearHook.h"
+#include "StandInRetire.h"
 
 #include "CrashGuards.h"
 #include "BlackBox.h"
@@ -11,7 +16,6 @@
 #include "BoneProbe.h"
 #include "StandInItems.h"
 #include "BodyStorage.h"
-#include "ActorRegistry.h"
 #include "FactoryLifetime.h"
 #include "InteractionWatch.h"
 
@@ -128,108 +132,90 @@ void SdkWorld::OnSceneLoading(const coop::SceneDesc& p_Scene) {
     m_GlowSettings.Clear();
 }
 
-void SdkWorld::TraceSceneLifetime(const char* p_Phase) const {
-    if (const auto* s_Manager = Globals::ActorManager) {
-        const auto& s_Enabled = s_Manager->m_aEnabledActorIds;
-        const std::span s_Ids(s_Enabled.data(), std::min(s_Enabled.size(), s_Enabled.capacity()));
-        const auto& s_Actors = s_Manager->m_aActors;
-        const auto s_Missing = ActorRegistry::Check(s_Ids, std::size(s_Actors),
-            [&](size_t p_Id) { return s_Actors[p_Id].m_pInterfaceRef != nullptr; });
-        const auto* s_StandInSlot = m_LastStandInRuntimeId >= 0 && static_cast<size_t>(m_LastStandInRuntimeId) < std::size(s_Actors)
-            ? s_Actors[m_LastStandInRuntimeId].m_pInterfaceRef : nullptr;
-        CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: stand-in ID %d slot %p enabled %d; enabled IDs %zu empty %u (first %d) invalid %u",
-            p_Phase, m_LastStandInRuntimeId, static_cast<const void*>(s_StandInSlot),
-            std::ranges::find(s_Ids, m_LastStandInRuntimeId) != s_Ids.end(),
-            s_Ids.size(), s_Missing.empty, s_Missing.firstEmpty, s_Missing.invalid);
-
-        // Stand-ins left behind by earlier clears keep the runtime id they had (Deactivate releases
-        // it without clearing it), and the game hands that id out again. Only the ids recorded at
-        // retirement are compared: a retired actor may be freed by now, so it is never read.
-        const auto s_Retired = CrashGuards::RetiredActors();
-        const int32_t s_LiveId = m_PartnerActor ? CrashGuards::RuntimeIdOf(m_PartnerActor) : -1;
-        unsigned s_Shared = 0;
-
-        for (const auto& [s_Actor, s_Id] : s_Retired) {
-            const bool s_SameAsLive = s_LiveId >= 0 && s_Id == s_LiveId;
-            const bool s_IsEnabled = std::ranges::find(s_Ids, s_Id) != s_Ids.end();
-
-            if (!s_SameAsLive && !s_IsEnabled)
-                continue;
-
-            ++s_Shared;
-            const auto* s_Slot = s_Id >= 0 && static_cast<size_t>(s_Id) < std::size(s_Actors) ? s_Actors[s_Id].m_pInterfaceRef : nullptr;
-            CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: retired stand-in %p kept ID %d, %s; that slot holds %p%s",
-                p_Phase, s_Actor, s_Id, s_SameAsLive ? "the live stand-in's ID too" : "an enabled ID now", static_cast<const void*>(s_Slot),
-                s_Slot == s_Actor ? " (the retired actor itself)" : "");
-        }
-
-        if (!s_Retired.empty())
-            CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: %zu retired stand-ins, %u of them share an ID in use", p_Phase, s_Retired.size(), s_Shared);
-    }
-
-    const auto* s_Resources = Globals::ResourceContainer ? *Globals::ResourceContainer : nullptr;
-    if (!s_Resources)
+void SdkWorld::TraceActorSlots(const char* p_Phase) const {
+    const auto* s_Manager = Globals::ActorManager;
+    if (!s_Manager)
         return;
 
-    // Unmounting a package checks every resource from that package's first index on, whichever
-    // package they belong to, and stops on the first one still referenced (3.300.0, +0x13c5bc0).
-    // So a held resource is in the check of every package that starts at or below its index.
-    const auto& s_Starts = s_Resources->m_firstResourceIndexPerPackage;
-    const auto s_TraceResource = [&](const char* p_Name, int p_Index) {
-        if (p_Index < 0 || static_cast<size_t>(p_Index) >= s_Resources->m_resources.size())
-            return;
-
-        std::string s_Checked;
-
-        for (size_t i = 0; i < s_Starts.size(); ++i)
-            if (s_Starts[i] <= static_cast<uint32_t>(p_Index))
-                s_Checked += (s_Checked.empty() ? "" : " ") + std::to_string(i);
-
-        const auto& s_Resource = s_Resources->m_resources[p_Index];
-        CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: %s index %d package %d status %d refs %ld (in the unmount check of packages %s)",
-            p_Phase, p_Name, p_Index, static_cast<int>(s_Resource.packageId), static_cast<int>(s_Resource.status), s_Resource.refCount,
-            s_Checked.empty() ? "none" : s_Checked.c_str());
-    };
-
-    const auto s_TraceClass = [&](const char* p_Name, const ZRuntimeResourceID& p_Id) {
-        const auto s_Class = s_Resources->m_indices.find(p_Id);
-        if (s_Class != s_Resources->m_indices.end())
-            s_TraceResource(p_Name, s_Class->second.val);
-    };
-    s_TraceClass("perceptibility class blueprint", ResId<"[modules:/zactoraiperceptibilitydisable.class].pc_entityblueprint">);
-    s_TraceClass("patrol class factory", ResId<"[modules:/zpatrolbehaviorentity.class].pc_entitytype">);
-    s_TraceClass("AI modifier class blueprint", ResId<"[modules:/zaimodifieractor.class].pc_entityblueprint">);
-
-    // What the stand-in and its helpers hold (the item repository and class probes aren't traced).
-    if (m_UnseenFactories) {
-        s_TraceResource("unseen blueprint", m_UnseenFactories->blueprint.m_nResourceIndex.val);
-        s_TraceResource("unseen factory", m_UnseenFactories->factory.m_nResourceIndex.val);
-    }
-
-    if (m_AiFactories) {
-        s_TraceResource("stand-in AI blueprint", m_AiFactories->blueprint.m_nResourceIndex.val);
-        s_TraceResource("stand-in AI factory", m_AiFactories->factory.m_nResourceIndex.val);
-    }
-
-    for (const auto& [s_Name, s_Index] : m_Puppet.FactoryIndices())
-        s_TraceResource(s_Name, s_Index);
-
-    s_TraceResource("stand-in template", m_PartnerTemplate.m_nResourceIndex.val);
-
-    std::string s_StartText;
-
-    for (size_t i = 0; i < s_Starts.size(); ++i)
-        s_StartText += (i ? " " : "") + std::to_string(s_Starts[i]);
-
-    CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: %zu resources; packages start at %s", p_Phase, s_Resources->m_resources.size(), s_StartText.c_str());
+    // A runtime id on the enabled list whose actor slot is empty is what a left-over actor
+    // published on activation (the crashes at +0x43d823 and +0x306e4e on 3.300.0).
+    const auto& s_Enabled = s_Manager->m_aEnabledActorIds;
+    const std::span s_Ids(s_Enabled.data(), std::min(s_Enabled.size(), s_Enabled.capacity()));
+    const auto& s_Actors = s_Manager->m_aActors;
+    const auto s_Missing = ActorRegistry::Check(s_Ids, std::size(s_Actors),
+        [&](size_t p_Id) { return s_Actors[p_Id].m_pInterfaceRef != nullptr; });
+    CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s: actor slots, enabled IDs %zu empty %u (first %d) invalid %u", p_Phase, s_Ids.size(),
+        s_Missing.empty, s_Missing.firstEmpty, s_Missing.invalid);
 }
 
-void SdkWorld::OnSceneCleared(bool p_TraceLifetime) {
+struct SdkWorld::SceneClearing {
+    StandInRetire::Clear clear;
+    ZEntityRef standIn;
+    ZActor* actor = nullptr;
+};
+
+void SdkWorld::BeginSceneClear(const void* p_Scene) {
+    // A clear no frame followed (two in a row) is settled first.
+    FinishSceneClear();
+
+    // Taken before LetGoOfScene forgets them.
+    const bool s_HasStandIn = m_Partner && m_PartnerActor;
+    auto s_Clearing = std::make_shared<SceneClearing>(SceneClearing { StandInRetire::Clear(s_HasStandIn), m_Partner, m_PartnerActor });
+    // Guard activation while the actor still has its original runtime id. A successful
+    // in-clear delete removes this entry; an unsupported or skipped hook leaves it armed.
+    if (s_HasStandIn)
+        CrashGuards::RetireActor(m_PartnerActor);
+    LetGoOfScene();
+
+    // Runs inside the game's clear, after the detour returned: without the session lock, so it
+    // uses only what it holds itself and the game's globals.
+    SceneClearHook::SetAfterSceneDeleted(p_Scene, [s_Clearing] {
+        ActorLifecycle::Mark("the game's clear deleted the scene's entities", true);
+        ZActor* const s_Actor = s_Clearing->actor;
+        s_Clearing->clear.SceneDeleted(
+            [s_Actor] {
+                ActorLists::Check s_Check = ActorLists::Holding(s_Actor, true);
+
+                if (s_Check.held == ActorLists::Held::No && !s_Check.detail.empty())
+                    CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "stand-in %p: in no list %s", static_cast<void*>(s_Actor), s_Check.detail.c_str());
+
+                return s_Check;
+            },
+            [&] {
+                if (!Globals::EntityManager || !Functions::ZEntityManager_DeleteEntity || !Functions::ZEntityManager_DeleteEntity->Exists())
+                    return false;
+                CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "stand-in %p: deleting it with the scene's entities", static_cast<void*>(s_Actor));
+                Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, s_Clearing->standIn, {});
+                CrashGuards::ForgetActor(s_Actor);
+                return true;
+            });
+    });
+    m_Clearing = std::move(s_Clearing);
+}
+
+void SdkWorld::FinishSceneClear() {
+    if (!m_Clearing)
+        return;
+
+    SceneClearHook::SetAfterSceneDeleted(nullptr, {});
+    const auto s_Clearing = std::move(m_Clearing);
+    const auto s_Result = s_Clearing->clear.Finish();
+    ActorLifecycle::Mark("the game's clear ran", true);
+
+    if (s_Result.outcome == StandInRetire::Outcome::Deleted) {
+        CoopLog::Fmt(coop::LogLevel::Info, "lifetime", "deleted the stand-in with the scene's entities");
+    }
+    else if (s_Result.outcome == StandInRetire::Outcome::Kept) {
+        CoopLog::Fmt(coop::LogLevel::Warn, "lifetime", "kept the stand-in through the scene clear: %s", s_Result.why.c_str());
+    }
+}
+
+void SdkWorld::LetGoOfScene() {
     PoseHook::ClearBodyPoses();
     // The scene does not own the stand-in's helpers: left alive, Restart Mission switched them on
     // again against the torn-down actor (crashes at +0x322f55 and +0x322e91, 3.280.0), and the next
     // clear read their released templates (+0xf196c3, 3.300.0). So they go before the game's clear.
-    RetireHelpers(p_TraceLifetime);
+    RetireHelpers();
 
     m_DestroyedItems.clear();
 
@@ -281,9 +267,7 @@ void SdkWorld::OnSceneCleared(bool p_TraceLifetime) {
     if (m_Trace)
         m_Trace("scene: cleared");
 
-    // MITIGATION (see CrashGuards::RetireActor): the stand-in outlives the clear, and activated
-    // again it would publish the runtime id the clear is about to release.
-    CrashGuards::RetireActor(m_PartnerActor);
+    // The stand-in itself is deleted inside the game's clear (ClearScene).
     m_Partner = {};
     m_PartnerAi = {};
     m_PartnerUnseen = {};
@@ -1276,9 +1260,15 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
 
     m_Partner = s_Entity;
     m_PartnerActor = s_Actor;
-    m_LastStandInRuntimeId = s_Actor->m_nActorRuntimeId;
     CrashGuards::SetActor(s_Actor);
     CrashGuards::SetKnowledge(s_Actor->m_pKnowledge);
+
+    if (ActorLifecycle::Installed()) {
+        char s_Label[48];
+        std::snprintf(s_Label, sizeof(s_Label), "stand-in %p", static_cast<void*>(s_Actor));
+        ActorLifecycle::Watch(s_Actor, s_Label);
+    }
+
     ResetPartnerRig(0.5);
     m_RigHidden = false; // spawned visible; hidden on its first pose until matched
     m_RigBody = m_RigAnimator = nullptr;
@@ -1296,7 +1286,7 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
     if (m_Trace) {
         char s_Text[128];
         m_StandInChangedAt = m_Now;
-        std::snprintf(s_Text, sizeof(s_Text), "partner: spawned, actor ID %d actor %p entity %p", m_LastStandInRuntimeId, static_cast<void*>(s_Actor),
+        std::snprintf(s_Text, sizeof(s_Text), "partner: spawned, actor ID %d actor %p entity %p", s_Actor->m_nActorRuntimeId, static_cast<void*>(s_Actor),
             static_cast<void*>(s_Entity.m_pObj));
         m_Trace(s_Text);
         m_Trace("partner: stand-in wears " + s_Wear.repositoryId + ", partner's outfit " +
@@ -2478,7 +2468,7 @@ std::string SdkWorld::StandInTest(const std::string& p_What) {
     return "standin " + p_What + ": " + DescribePartner();
 }
 
-void SdkWorld::RetireHelpers(bool p_TraceLifetime) {
+void SdkWorld::RetireHelpers() {
     const bool s_Loaded = m_AiFactories || m_UnseenFactories || m_Puppet.HasFactories();
 
     if (!s_Loaded && !m_PartnerAi && !m_PartnerUnseen && m_BodyUnseen.empty() && m_SpentUnseen.empty() && m_Puppet.LiveHelpers() == 0)
@@ -2487,8 +2477,6 @@ void SdkWorld::RetireHelpers(bool p_TraceLifetime) {
     // Each step is logged before it runs (the black box keeps debug lines at any log level), so a
     // crash report names the step it died in.
     const auto s_Step = [](const char* p_What) { CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "%s", p_What); };
-    if (p_TraceLifetime)
-        TraceSceneLifetime("clear: before deleting helpers");
 
     const auto s_Ai = FactoryLifetime::DeleteThenRelease(
         m_AiBuilt,
@@ -2568,9 +2556,6 @@ void SdkWorld::RetireHelpers(bool p_TraceLifetime) {
     s_Step("steering helpers: letting go of the stand-in, switching off, deleting, releasing their classes");
     const auto s_Steering = m_Puppet.Retire();
 
-    if (p_TraceLifetime)
-        TraceSceneLifetime("clear: helpers deleted");
-
     const int s_Deleted = s_Ai.deleted + s_Unseen.deleted + s_Steering.deleted;
     const int s_Alive = s_Ai.alive + s_Unseen.alive + s_Steering.alive;
 
@@ -2580,25 +2565,6 @@ void SdkWorld::RetireHelpers(bool p_TraceLifetime) {
             s_Deleted, s_Alive, s_Ai.alive, s_Unseen.alive, s_Steering.alive);
     else
         CoopLog::Fmt(coop::LogLevel::Info, "lifetime", "deleted %d helpers and released their templates before the scene clear", s_Deleted);
-
-    if (p_TraceLifetime) {
-        m_LastRetiredHelpers = s_Deleted;
-        m_RetireDoneAt = m_Now;
-        m_RetireReported = 0;
-    }
-}
-
-void SdkWorld::UpdateRetireTrace() {
-    constexpr double c_Marks[] = { 1.0, 10.0, 60.0 };
-
-    if (m_RetireDoneAt < 0.0 || m_RetireReported >= static_cast<int>(std::size(c_Marks)) || m_Now - m_RetireDoneAt < c_Marks[m_RetireReported])
-        return;
-
-    CoopLog::Fmt(coop::LogLevel::Debug, "lifetime",
-        "the game ran on %.0f s after deleting %d helpers (in a mission %d; guard 4 %u, NPC scan %u, retired activations stopped %u)",
-        c_Marks[m_RetireReported], m_LastRetiredHelpers, m_InScene ? 1 : 0, CrashGuards::EmptySlots(), CrashGuards::EmptyNpcCandidates(),
-        CrashGuards::BlockedActivates());
-    ++m_RetireReported;
 }
 
 bool SdkWorld::GetLocalSkeleton(std::vector<int16_t>& p_Out) {

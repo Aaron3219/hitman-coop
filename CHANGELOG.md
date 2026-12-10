@@ -13,9 +13,11 @@ Both players always need the same version.
   transforms with the avatar pose. Picked-up world copies are hidden by their item ID, including
   copies that finish streaming after the pickup. Both players need network protocol 31.
 
-- Reloading the same mission after returning to the main menu can still crash (observed in Dartmoor,
-  game 3.300). The next load can access the previous partner stand-in. The investigation is recorded
-  in `docs/rc-e-standin-render-node.md`.
+- Fixed a crash when loading the same mission again after returning to the main menu (seen in
+  Dartmoor, game 3.300): the partner's stand-in is now deleted inside the game's scene clear, at
+  the step where the game deletes its own characters. Before, the stand-in outlived its scene and
+  every later scene activated it again. On a game build where the mod can't find that step, the
+  stand-in is kept and guarded as before. See `docs/rc-e-standin-render-node.md`.
 - Fixed a crash when starting a mission after leaving another to the main menu (seen going from
   Dubai to Dartmoor): the stand-in's helpers (its AI modifier, the perceptibility switches and the
   steering entities) are now deleted before every scene clear, and the templates they were built
@@ -25,10 +27,12 @@ Both players always need the same version.
   template loaded.
 - Mitigated a crash on Restart Mission after the partner left (game 3.300): the stand-in the
   restart leaves behind is no longer activated again while it still holds the actor ID the restart
-  released. The stand-in itself still outlives the restart until it can be retired safely.
+  released. With the fix above the stand-in no longer outlives the restart; the guard stays for
+  game builds where the fix can't apply.
 - Restart guard logs identify calls that try to activate a retired stand-in. The test channel can
-  trace actor slots, retained resources and, on game 3.300.0, interactions that still refer to
-  destroyed item copies.
+  trace, on game 3.300.0, interactions that still refer to destroyed item copies.
+- `[debug] actor_lifecycle = true` writes a trace of how the game takes actors through their
+  lifetime (`mods\HitmanCoop-lifecycle.txt`), for crashes like the one above. Off by default.
 - Mitigated a crash when the partner puts away their camera. The partner's stand-in skips the
   camera model and both players can still use their own cameras. Showing the camera again needs
   a safe way to retire the game's interaction reference before destroying the stand-in's copy.

@@ -2,6 +2,7 @@
 
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -223,9 +224,15 @@ public:
 
     // Called by the plugin.
     void OnSceneLoading(const coop::SceneDesc& p_Scene);
-    void OnSceneCleared(bool p_TraceLifetime);
+    // Before the game's scene clear runs: the mod lets go of the scene (LetGoOfScene) and arms the
+    // stand-in's delete inside that clear (SceneClearHook, StandInRetire.h).
+    void BeginSceneClear(const void* p_Scene);
+    // Once the game's clear has run (the next frame, scene load or clear, whichever comes first):
+    // what became of the stand-in, and the retire mitigation if it was kept. Does nothing twice.
+    void FinishSceneClear();
     void ForgetItemEntity(const ZEntityRef& p_Entity);
-    void TraceSceneLifetime(const char* p_Phase) const;
+    // Test channel: enabled runtime ids whose actor slot is empty (tools/gametest's restart check).
+    void TraceActorSlots(const char* p_Phase) const;
 
     // Polls whether the local 47 now exists. Returns true on the frame the mission becomes playable.
     bool UpdateSceneState();
@@ -276,8 +283,7 @@ public:
     // Test channel: the stand-in's actor disabled or enabled the way level scripts do it
     // (ZActorPickerEffectState), or its geometry shown.
     std::string StandInTest(const std::string& p_What);
-    // Test channel: track survival after deleting helpers and look for references to destroyed items.
-    void UpdateRetireTrace();
+    // Test channel: look for references to destroyed items.
     void UpdateInteractionWatch();
     // Test channel: the next stand-in spawns without its behaviour tree (1), its HTN domain (2) or both (3).
     void SetBrainless(int p_Mask) { m_Brainless = p_Mask; }
@@ -698,6 +704,12 @@ public:
     static SMatrix ToMatrix(const coop::Transform& p_Xf);
 
 private:
+    // Everything the mod holds of the scene, the stand-in included (it is only forgotten here).
+    void LetGoOfScene();
+    // The clear BeginSceneClear armed, until FinishSceneClear: shared with the callback inside it.
+    struct SceneClearing;
+    std::shared_ptr<SceneClearing> m_Clearing;
+
     std::vector<std::pair<std::string, std::string>> m_OutgoingEvents;
     // Queued for the partner (at most 256 waiting: the oldest go first while nobody takes them).
     void Tell(const char* p_Name, std::string p_Text);
@@ -823,13 +835,9 @@ private:
     bool m_GuardOnSpawn = true; // test: off with "noguards", added later with "guards"
     ZEntityRef m_PartnerAi;
     ZEntityRef m_PartnerUnseen;
-    int m_LastStandInRuntimeId = -1; // kept through scene clear to identify the outgoing actor in tests
-    double m_RetireDoneAt = -1.0;
-    int m_LastRetiredHelpers = 0;
-    int m_RetireReported = 0;
     // Before every scene clear: the stand-in's helpers are deleted, then the templates they were
     // built from released if nothing built from them is left (FactoryLifetime.h).
-    void RetireHelpers(bool p_TraceLifetime);
+    void RetireHelpers();
     // Every item copy the mod destroys goes through here, so the interaction manager can be
     // checked for entries still naming its entities: right after, a frame later and 2 s later.
     void DestroyItemWatched(const TEntityRef<IItemBase>& p_Item, const char* p_Why);
