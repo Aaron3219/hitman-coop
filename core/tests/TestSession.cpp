@@ -4,6 +4,7 @@
 #include "FakeWorld.h"
 #include "SimNetwork.h"
 #include "TestFramework.h"
+#include "coop/BodyHandling.h"
 #include "coop/Session.h"
 
 using namespace coop;
@@ -2240,7 +2241,7 @@ TEST(Session_BodyReleaseWinsOverLateDragPositions) {
     REQUIRE(d.StepUntilSynced(3.0));
 
     BodyChange body { 37, BodyPhase::Dragging, {} };
-    d.hostWorld.bodyChanges.push_back(body);
+    d.hostWorld.bodyChanges.push_back({ body });
     body.xf.pos.x = 1.f;
     d.hostWorld.heldBodies = { body };
     d.Step(0.25);
@@ -2258,9 +2259,12 @@ TEST(Session_BodyReleaseWinsOverLateDragPositions) {
     d.hostWorld.heldBodies.clear();
     body.phase = BodyPhase::Released;
     body.xf.pos.x = 2.2f;
-    d.hostWorld.bodyChanges.push_back(body);
+    const Pose release { { { 1.f, 0.f, 0.f, 0.f }, {} }, { -0.5f, 0.f, 0.f } };
+    d.hostWorld.bodyChanges.push_back({ body, release });
     d.Step(0.25);
     REQUIRE(d.clientWorld.peerBodies.back().phase == BodyPhase::Released);
+    REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 1);
+    CHECK(d.clientWorld.peerBodyKeyframes.back().pose.rootPos.x == -0.5f);
     const auto received = d.clientWorld.peerBodies.size();
     const auto frames = d.clientWorld.peerBodyFrames.size();
 
@@ -2268,6 +2272,143 @@ TEST(Session_BodyReleaseWinsOverLateDragPositions) {
     CHECK(d.clientWorld.peerBodies.size() == received);
     CHECK(d.clientWorld.peerBodyFrames.size() == frames);
     CHECK(!d.clientWorld.remoteVictim.id);
+}
+
+TEST(Session_LooseBodyInterpolatesAndKeepsItsReliableRestPose) {
+    Duo d(127);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.hostWorld.avatarAvailable = false;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+
+    BodyFrame body { { 73, BodyPhase::Released, { { 10.f, 2.f, 1.f } }, true } };
+    body.pose.rotations.resize(3);
+    d.hostWorld.bodyChanges.push_back(body);
+    d.Step(0.2);
+    REQUIRE(d.clientWorld.peerBodies.size() == 1);
+
+    auto falling = body;
+    falling.pose.rootPos.z = -0.8f;
+    falling.pose.rotations[0] = { 0.f, 1.f, 0.f, 0.f };
+    falling.pose.rotations[2] = { 1.f, 0.f, 0.f, 0.f };
+    d.hostWorld.movingBodies = { falling };
+    d.Step(0.3);
+    REQUIRE(std::ranges::any_of(d.clientWorld.peerLooseBodies, [](const BodyFrame& frame) {
+        return frame.pose.rootPos.z < -0.05f && frame.pose.rootPos.z > -0.75f &&
+            std::fabs(frame.pose.rotations[0].y) > 0.05f && std::fabs(frame.pose.rotations[0].w) > 0.05f;
+    }));
+
+    // Old motion remains in flight while the first transmission of the reliable keyframe is lost.
+    d.net->config.minLatency = d.net->config.maxLatency = 0.65;
+    falling.pose.rootPos.z = 0.7f;
+    d.hostWorld.movingBodies = { falling };
+    d.Step(0.12);
+    d.hostWorld.movingBodies.clear();
+    d.net->config.cut = true;
+    body.change.phase = BodyPhase::Settled;
+    body.change.xf.pos = { 10.f, 3.f, 0.f };
+    body.pose.rootPos = { 0.2f, -0.3f, 0.12f };
+    body.pose.pelvisPos.x = 0.31f;
+    body.pose.rotations[0] = { 0.f, 0.f, 1.f, 0.f };
+    body.pose.rotations[2] = { 0.f, 1.f, 0.f, 0.f };
+    d.hostWorld.bodyChanges.push_back(body);
+    d.Step(0.18);
+    CHECK(d.clientWorld.peerBodyKeyframes.size() == 1);
+    d.net->config.cut = false;
+    d.net->config.minLatency = 0.01;
+    d.net->config.maxLatency = 0.08;
+    d.net->config.duplicate = 0.4;
+    d.Step(1.0);
+
+    REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 2);
+    const auto& settled = d.clientWorld.peerBodyKeyframes.back();
+    CHECK(settled.change.phase == BodyPhase::Settled && settled.change.dead);
+    CHECK(Distance(body.pose.rootPos, settled.pose.rootPos) < 0.001f);
+    CHECK(AngleBetween(body.pose.rotations[0], settled.pose.rotations[0]) < 0.003f);
+    CHECK(settled.pose.pelvisPos.x == body.pose.pelvisPos.x);
+    CHECK(AngleBetween(settled.pose.rotations[2], body.pose.rotations[2]) < 0.003f);
+    const auto frames = d.clientWorld.peerLooseBodies.size();
+    d.Step(1.0);
+    CHECK(d.clientWorld.peerLooseBodies.size() == frames);
+    CHECK(d.clientWorld.peerBodies.size() == 2);
+}
+
+TEST(Session_LedgeDisposalReplaysTheWorldPoseThroughLanding) {
+    Duo d(129);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.clientWorld.avatarAvailable = false;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+
+    BodyFrame frame { { 89, BodyPhase::Dumping, { { 80.f, 20.f, 4.f } }, false, 0, true } };
+    frame.pose.rotations.resize(3);
+    frame.pose.rootPos = { 80.f, 20.f, 4.f };
+    d.clientWorld.bodyChanges.push_back(frame);
+    d.Step(0.17);
+    REQUIRE(d.hostWorld.peerBodyKeyframes.size() == 1);
+    CHECK(d.hostWorld.peerBodyKeyframes.front().change.overEdge);
+
+    // The animation has passed the edge. The actor origin is still above it.
+    frame.pose.rootPos = { 81.f, 20.f, -11.f };
+    frame.pose.rotations[0] = { 0.f, 0.f, 1.f, 0.f };
+    d.clientWorld.movingBodies = { frame };
+    d.Step(0.4);
+    CHECK(std::ranges::any_of(d.hostWorld.peerLooseBodies, [](const BodyFrame& f) {
+        return f.change.phase == BodyPhase::Dumping && f.change.overEdge &&
+            f.change.xf.pos.z == 4.f && f.pose.rootPos.z < 0.f && f.pose.rootPos.z > -10.f &&
+            EdgeBodyPosition(f.change, f.pose).z == f.pose.rootPos.z;
+    }));
+
+    frame.change.phase = BodyPhase::Released;
+    frame.change.xf.pos.z = -11.f;
+    d.clientWorld.bodyChanges.push_back(frame);
+    d.clientWorld.movingBodies.clear();
+    d.Step(0.18);
+    REQUIRE(d.hostWorld.peerBodyKeyframes.size() == 2);
+    CHECK(d.hostWorld.peerBodyKeyframes.back().change.phase == BodyPhase::Released);
+
+    frame.change.phase = BodyPhase::Settled;
+    frame.change.xf.pos.z = -20.f;
+    frame.pose.rootPos.z = -19.8f;
+    frame.pose.rotations[2] = { 0.f, 1.f, 0.f, 0.f };
+    d.clientWorld.bodyChanges.push_back(frame);
+    d.Step(0.5);
+    REQUIRE(d.hostWorld.peerBodyKeyframes.size() == 3);
+    const auto& landed = d.hostWorld.peerBodyKeyframes.back();
+    CHECK(landed.change.phase == BodyPhase::Settled && landed.change.overEdge);
+    CHECK(landed.change.xf.pos.z == -20.f && landed.pose.rootPos.z == -19.8f);
+    CHECK(EdgeBodyPosition(landed.change, landed.pose).z == -20.f);
+    CHECK(AngleBetween(landed.pose.rotations[0], frame.pose.rotations[0]) < 0.003f);
+    CHECK(AngleBetween(landed.pose.rotations[2], frame.pose.rotations[2]) < 0.003f);
+    CHECK(d.hostWorld.peerBodyFrames.empty());
+}
+
+TEST(Session_ClientKnockoutAuthorsTheBodyOfAnNpcDrivenByTheHost) {
+    Duo d(128);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1000);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 1.f, 0.f, 0.f };
+    d.clientWorld.noKillEvent.insert(0x1000);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+    d.Step(0.5);
+    REQUIRE(d.clientWorld.puppets.contains(0x1000));
+
+    BodyFrame rest { { 0x1000, BodyPhase::NaturalRest, {} } };
+    rest.pose.rotations = { { 1.f, 0.f, 0.f, 0.f }, {} };
+    d.clientWorld.unclaimedBody = rest;
+    d.Step(0.25);
+    CHECK(d.hostWorld.peerBodyKeyframes.empty());
+
+    d.clientWorld.npcs[0x1000].flags |= NpcFlag_Pacified;
+    d.Step(0.6);
+    REQUIRE(d.hostWorld.peerBodyKeyframes.size() == 1);
+    const auto& received = d.hostWorld.peerBodyKeyframes.front();
+    CHECK(received.change.phase == BodyPhase::NaturalRest && !received.change.dead);
+    CHECK(AngleBetween(received.pose.rotations[0], rest.pose.rotations[0]) < 0.003f);
 }
 
 TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
@@ -2286,7 +2427,7 @@ TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
 
     auto& world = d.hostWorld;
     BodyChange body { 64, BodyPhase::Dragging, {} };
-    world.bodyChanges.push_back(body);
+    world.bodyChanges.push_back({ body });
     const double start = d.t;
     double dumpStart = 0.0;
     world.pose.rotations.resize(2);
@@ -2309,12 +2450,12 @@ TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
     d.Step(0.55);
     dumpStart = d.t;
     body.phase = BodyPhase::Dumping;
-    world.bodyChanges.push_back(body);
+    world.bodyChanges.push_back({ body });
     d.Step(0.9);
     body.phase = BodyPhase::Hidden;
     body.container = 0x55;
     world.heldBodies.clear();
-    world.bodyChanges.push_back(body);
+    world.bodyChanges.push_back({ body });
 
     d.Step(0.06);
     auto& watch = d.clientWorld;
@@ -2355,7 +2496,7 @@ TEST(Session_LateJoinWhileTheHostIsAlreadyDragging) {
     Duo d(125);
     d.HostLoads(c_Miami, 0);
     d.hostWorld.heldBodies = { { 64, BodyPhase::Dragging, { { 3.f, 1.f, 0.f } } } };
-    d.hostWorld.worldSnapshot.bodies = { { 64, BodyPhase::Released, {} } };
+    d.hostWorld.worldSnapshot.bodies = { { { 64, BodyPhase::Released, {} } } };
     d.ClientLoads(c_Miami, 0, 0.f);
     d.Start();
     REQUIRE(d.StepUntilSynced(3.0));
@@ -2376,11 +2517,11 @@ TEST(Session_BodyDumpAndHideAreReliable) {
 
     d.net->config.cut = true;
     BodyChange body { 37, BodyPhase::Dumping, {} };
-    d.clientWorld.bodyChanges.push_back(body);
+    d.clientWorld.bodyChanges.push_back({ body });
     d.Step(0.25);
     body.phase = BodyPhase::Hidden;
     body.container = 0xabcdef01234567ull;
-    d.clientWorld.bodyChanges.push_back(body);
+    d.clientWorld.bodyChanges.push_back({ body });
     d.Step(0.25);
     CHECK(d.hostWorld.peerBodies.empty());
 
@@ -2401,7 +2542,10 @@ TEST(Session_LateJoinAndReconnectRestoreTheHostsCurrentMissionState) {
         { 100, ItemFlag_Taken, {} },
         { 101, ItemFlag_Rest, { { -2.f, 1.f, 0.f } }, "fd56a934-f402-4b02-bdf7-9bf3d6ed9a2b" }
     };
-    snapshot.bodies = { { 37, BodyPhase::Hidden, {}, true, 0x1234 }, { 38, BodyPhase::Settled, { { 1.f, 2.f, 3.f } } } };
+    snapshot.bodies = { { { 37, BodyPhase::Hidden, {}, true, 0x1234 } }, { { 38, BodyPhase::NaturalRest, { { 1.f, 2.f, 3.f } } } } };
+    auto& rest = snapshot.bodies.back();
+    rest.pose.rotations = { { 0.f, 0.f, 1.f, 0.f }, {} };
+    rest.pose.rootPos.z = 0.25f;
     snapshot.events = { { "Coop_QuestItem", "photo" }, { "Coop_Pin", "briefing complete" }, { "Coop_Story", "7" } };
     d.hostWorld.outfit = { "host-starting-suit", 0, 0 };
     d.clientWorld.worldSnapshot.events = { { "Coop_Story", "independent guest state" } };
@@ -2422,6 +2566,9 @@ TEST(Session_LateJoinAndReconnectRestoreTheHostsCurrentMissionState) {
     CHECK(d.clientWorld.peerBodies[0].phase == BodyPhase::Hidden && d.clientWorld.peerBodies[0].dead);
     CHECK(d.clientWorld.peerBodies[0].container == 0x1234);
     CHECK(d.clientWorld.peerBodies[1].xf.pos.z == 3.f);
+    REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 1);
+    CHECK(d.clientWorld.peerBodyKeyframes.back().pose.rootPos.z == 0.25f);
+    CHECK(AngleBetween(d.clientWorld.peerBodyKeyframes.back().pose.rotations.front(), rest.pose.rotations.front()) < 0.003f);
     CHECK(d.clientWorld.remoteOutfit == d.hostWorld.outfit);
     CHECK((d.clientWorld.restoredEvents == std::vector<std::string> {
         "Coop_QuestItem:photo", "Coop_Pin:briefing complete", "Coop_Story:7"
@@ -2439,6 +2586,9 @@ TEST(Session_LateJoinAndReconnectRestoreTheHostsCurrentMissionState) {
     d.Step(1.0);
     REQUIRE(d.clientWorld.peerItems.size() == 3);
     CHECK(d.clientWorld.peerItems.back().flags == ItemFlag_Rest && d.clientWorld.peerItems.back().xf.pos.x == 4.f);
+    REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 2);
+    CHECK(d.clientWorld.peerBodyKeyframes.back().change.id == rest.change.id);
+    CHECK(d.clientWorld.peerBodyKeyframes.back().pose.rootPos.z == 0.25f);
     REQUIRE(d.clientWorld.restoredEvents.size() == 6);
     CHECK(d.clientWorld.restoredEvents.back() == "Coop_Story:8");
 }

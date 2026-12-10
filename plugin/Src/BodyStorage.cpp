@@ -4,9 +4,11 @@
 
 #include <Windows.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include <Glacier/ZActor.h>
+#include <Glacier/ZPhysics.h>
 
 namespace {
 
@@ -92,6 +94,12 @@ VictimMovement FindVictimMovement(const char* p_Pattern, size_t p_Offset, EBaseM
         std::memcpy(&s_Field, reinterpret_cast<const void*>(s_Sites.front() + p_Offset), sizeof(s_Field));
 
     return { s_Field, p_Type, p_VictimOffset };
+}
+
+const VictimMovement& KickVictimMovement() {
+    static const auto s_Move = FindVictimMovement("4C 89 BF C8 06 00 00 4C 89 BF D0 06 00 00 81 67 20 DF EF FF FF 44 88 7F 70 EB ?? 49 8B FF "
+        "48 89 BB ?? ?? ?? ??", 33, EBaseMovementType::eMovementKickVictimOverLedge);
+    return s_Move;
 }
 
 bool ReadVictim(ZHitman5* p_Player, const VictimMovement& p_Movement, ZActor*& p_Body) noexcept {
@@ -214,6 +222,70 @@ bool Hide(SetBodyHidden p_Hide, ZActor* p_Actor) noexcept {
     }
 }
 
+struct RagdollPlacement {
+    uintptr_t aspect = 0;
+    uintptr_t getPosition = 0;
+    uintptr_t setPosition = 0;
+};
+
+RagdollPlacement ResolveRagdollPlacement() {
+    // ApplyImpulseOnRagdoll resolves its live physics system and indexes the array
+    // of rigid bodies used by the ragdoll. Validate that path and the SDK slots.
+    const auto s_System = CrashGuards::FindAll(
+        "49 8B 82 A8 00 00 00 0F 29 44 24 30 48 85 C0 0F 84 ?? ?? ?? ?? 80 78 30 00 "
+        "0F 84 ?? ?? ?? ?? 48 89 5C 24 70 48 8B 58 68 48 8B 43 68");
+    const auto s_Parts = CrashGuards::FindAll(
+        "48 8B 53 18 48 8D 4B 08 48 8B 5C 24 70 4C 8B C2 49 C1 E8 3E 41 80 E0 01");
+    const auto s_Aspect = CrashGuards::FindAll(
+        "40 53 48 83 EC 20 48 83 79 68 00 48 8B D9 74 ?? E8 ?? ?? ?? ?? F6 83 B8 00 00 00 01 74 ?? B2 01");
+    const auto s_Get = CrashGuards::FindAll("0F 10 81 90 00 00 00 48 8B C2 0F 29 02 C3");
+    const auto s_Set = CrashGuards::FindAll(
+        "48 89 74 24 10 57 48 83 EC 40 48 83 79 30 00 48 8B F2 0F 28 02 48 8B F9 0F 11 81 90 00 00 00 0F 28 02 0F 11 41 70");
+    if (s_System.size() != 1 || s_Parts.size() != 1 || s_Parts.front() <= s_System.front() ||
+        s_Parts.front() - s_System.front() >= 0xc0 || s_Aspect.size() != 1 || s_Get.size() != 1 || s_Set.size() != 1)
+        return {};
+    return { s_Aspect.front(), s_Get.front(), s_Set.front() };
+}
+
+bool TranslateParts(const ZRagdollHandler* p_Handler, const RagdollPlacement& p_Layout,
+    const float4& p_From, const float4& p_Delta) noexcept {
+    __try {
+        const auto* s_Aspect = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(p_Handler) + 0xa8);
+        if (!s_Aspect || (*reinterpret_cast<const uintptr_t* const*>(s_Aspect))[20] != p_Layout.aspect || !s_Aspect[0x30])
+            return false;
+        const auto* s_System = *reinterpret_cast<const uint8_t* const*>(s_Aspect + 0x68);
+        if (!s_System)
+            return false;
+
+        const auto& s_Parts = *reinterpret_cast<const TArray<IPhysicsObject*>*>(s_System + 0x8);
+        const size_t s_Count = s_Parts.size();
+        if (s_Count < 2 || s_Count > 64 || (s_Parts.hasInlineFlag() && s_Count > 2) || !s_Parts.begin())
+            return false;
+
+        // Validate every member and capture all destinations before moving any of them.
+        float4 s_Destinations[64];
+        for (size_t i = 0; i < s_Count; ++i) {
+            const auto* s_Part = s_Parts[i];
+            if (!s_Part)
+                return false;
+            const auto* s_Table = *reinterpret_cast<const uintptr_t* const*>(s_Part);
+            if (s_Table[11] != p_Layout.getPosition || s_Table[13] != p_Layout.setPosition)
+                return false;
+            const auto s_Pos = s_Part->GetPosition();
+            const auto s_Rel = s_Pos - p_From;
+            if (!(std::fabs(s_Rel.x) <= 5.f && std::fabs(s_Rel.y) <= 5.f && std::fabs(s_Rel.z) <= 5.f))
+                return false;
+            s_Destinations[i] = s_Pos + p_Delta;
+        }
+        for (size_t i = 0; i < s_Count; ++i)
+            s_Parts[i]->SetPosition(s_Destinations[i]);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 }
 
 bool BodyStorage::Available() {
@@ -262,9 +334,9 @@ bool BodyStorage::Store(const TEntityRef<ZActor>& p_Body, const ZEntityRef& p_Re
     return true;
 }
 
-bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body, bool& p_Dumping) {
+bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body, Action& p_Action) {
     p_Body = nullptr;
-    p_Dumping = false;
+    p_Action = Action::Drag;
     if (!p_Player)
         return false;
 
@@ -280,11 +352,12 @@ bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, 
         FindVictimMovement("48 89 07 4C 89 BF C0 06 00 00 4C 89 BF C8 06 00 00 EB ?? 49 8B FF "
             "48 89 BB ?? ?? ?? ?? 66 44 89 7D ?? E8 ?? ?? ?? ?? 45 33 C9 4C 8D 45 ?? BA 00 04 00 00", 25,
             Move::eMovementDumpBodyOverLedge),
+        KickVictimMovement(),
     };
     for (const auto& s_Dump : s_Dumps)
         if ((p_ActiveMovements & (uint64_t { 1 } << static_cast<unsigned>(s_Dump.type))) != 0) {
-            p_Dumping = ReadVictim(p_Player, s_Dump, p_Body);
-            return p_Dumping;
+            p_Action = s_Dump.type == Move::eMovementDumpBody ? Action::Container : Action::OverEdge;
+            return ReadVictim(p_Player, s_Dump, p_Body) && p_Body;
         }
 
     static const auto s_Read = []() -> PlayerBody {
@@ -302,6 +375,15 @@ bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, 
         return nullptr;
     }();
     return s_Read && ReadPlayerBody(s_Read, p_Player, p_Body) && (p_ActiveMovements || p_Body);
+}
+
+bool BodyStorage::TranslateRagdoll(const ZActor* p_Body, const float4& p_From, const float4& p_To) {
+    const auto s_Delta = p_To - p_From;
+    if (!p_Body || !p_Body->m_pRagdollHandler ||
+        !(std::fabs(s_Delta.x) <= 500.f && std::fabs(s_Delta.y) <= 500.f && std::fabs(s_Delta.z) <= 500.f))
+        return false;
+    static const auto s_Layout = ResolveRagdollPlacement();
+    return s_Layout.aspect && TranslateParts(p_Body->m_pRagdollHandler, s_Layout, p_From, s_Delta);
 }
 
 int32_t BodyStorage::DragGripBone(const ZActor* p_Body) {
@@ -349,8 +431,7 @@ ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMoveme
             "48 89 BB ?? ?? ?? ??", 29, Move::eMovementPushVictimThroughWindowAndRail),
         FindVictimMovement("44 88 7F 70 C6 87 6B 02 00 00 01 44 89 BF C1 06 00 00 EB ?? 49 8B FF "
             "48 89 BB ?? ?? ?? ??", 26, Move::eMovementContextKill),
-        FindVictimMovement("4C 89 BF C8 06 00 00 4C 89 BF D0 06 00 00 81 67 20 DF EF FF FF 44 88 7F 70 EB ?? 49 8B FF "
-            "48 89 BB ?? ?? ?? ??", 33, Move::eMovementKickVictimOverLedge),
+        KickVictimMovement(),
     };
     for (const auto& s_Move : s_Movements) {
         ZActor* s_Victim = nullptr;

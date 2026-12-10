@@ -439,6 +439,31 @@ TEST(Protocol_BodyRoundTripAndValidation) {
     m.change.phase = BodyPhase::Count;
     CHECK(!Decode(Encode(m), decoded));
     m.change.phase = BodyPhase::Released;
+    m.update = MsgBody::Motion;
+    CHECK(!Decode(Encode(m), decoded)); // loose motion needs an atomic transform and pose
+    m.pose.rotations.assign(kMaxPoseBones, Quat {});
+    m.pose.rotations[0] = { 0.f, 0.f, 1.f, 0.f };
+    m.pose.rootPos.y = -0.75f;
+    REQUIRE(Decode(Encode(m), decoded));
+    CHECK(!decoded.atGrip && decoded.pose.rootPos.y == -0.75f);
+    CHECK(AngleBetween(decoded.pose.rotations.front(), m.pose.rotations.front()) < 0.003f);
+    m.change.phase = BodyPhase::Dumping;
+    m.change.overEdge = true;
+    m.pose.rootPos.z = -54.f;
+    REQUIRE(Decode(Encode(m), decoded));
+    CHECK(decoded.change.overEdge && !decoded.atGrip && decoded.pose.rootPos.z == -54.f);
+    m.change.overEdge = false;
+    CHECK(!Decode(Encode(m), decoded)); // an attached pose cannot contain a world position
+    m.change.phase = BodyPhase::Settled;
+    CHECK(!Decode(Encode(m), decoded));
+    for (const auto update : { MsgBody::Transition, MsgBody::Snapshot }) {
+        m.update = update;
+        const auto keyframe = Encode(m);
+        CHECK(keyframe.size() <= kMaxMessageSize);
+        REQUIRE(Decode(keyframe, decoded));
+        CHECK(decoded.change.phase == BodyPhase::Settled && decoded.pose.rotations.size() == kMaxPoseBones);
+        CHECK(decoded.pose.rootPos.y == -0.75f);
+    }
     m.change.xf.pos.z = std::numeric_limits<float>::quiet_NaN();
     CHECK(!Decode(Encode(m), decoded));
     m.change.xf.pos.z = 3.f;
@@ -461,7 +486,8 @@ TEST(BodyHandling_ShortDragReleasesAndSettles) {
     sample.xf.pos.z = -1.f;
     CHECK(!handling.Observe(sample, 0.6));
     CHECK(!handling.Observe(sample, 1.15));
-    REQUIRE(handling.Observe(sample, 1.3));
+    CHECK(!handling.Observe(sample, 1.3));
+    handling.ConfirmSettled(sample);
     CHECK(handling.Latest().phase == BodyPhase::Settled && handling.Latest().xf.pos.z == -1.f);
     sample.phase = BodyPhase::Hidden;
     CHECK(!handling.Observe(sample, 3.5)); // later removal was not part of this drag
@@ -489,7 +515,7 @@ TEST(BodyHandling_TracksADumpThatRemovesTheActor) {
     REQUIRE(handling.Observe(sample, 0.0));
     sample.phase = BodyPhase::Released;
     REQUIRE(handling.Observe(sample, 0.4));
-    REQUIRE(handling.Observe(sample, 1.1));
+    handling.ConfirmSettled(sample);
     CHECK(handling.Latest().phase == BodyPhase::Settled);
     REQUIRE(handling.ObserveMissing(false, 1.25));
     CHECK(handling.Latest().phase == BodyPhase::Hidden);
@@ -502,7 +528,7 @@ TEST(BodyHandling_GameConfirmsAHideAfterTheBodyIsAlreadySettled) {
     REQUIRE(handling.Observe(sample, 0.1));
     sample.phase = BodyPhase::Released;
     REQUIRE(handling.Observe(sample, 0.5));
-    REQUIRE(handling.Observe(sample, 1.2));
+    handling.ConfirmSettled(sample);
     CHECK(handling.Latest().phase == BodyPhase::Settled);
 
     REQUIRE(handling.ConfirmHidden(sample));
@@ -514,6 +540,40 @@ TEST(BodyHandling_GameConfirmsAHideAfterTheBodyIsAlreadySettled) {
     sample.phase = BodyPhase::Dumping;
     CHECK(!handling.Observe(sample, 2.0));
     CHECK(handling.Latest().phase == BodyPhase::Hidden && handling.Latest().dead);
+}
+
+TEST(BodyHandling_RestUsesWorldRootAndLimbMotion) {
+    BodyFrame last { { 1, BodyPhase::Released, { { 10.f, 2.f, 0.f } } } };
+    last.pose.rotations.resize(3);
+    last.pose.rootPos = last.change.xf.pos;
+    BodyFrame sample = last;
+    sample.change.xf.pos.x += 1.f;
+    sample.change.xf.rot = { 0.f, 0.f, 1.f, 0.f };
+    sample.pose.rotations[2].w = -1.f;
+    CHECK(!LooseBodyMoved(last, sample));
+    const auto middle = Lerp(last, sample, 0.5f);
+    CHECK(Distance(middle.pose.rootPos, last.pose.rootPos) < 0.001f);
+
+    sample.pose.rotations[2] = { 1.f, 0.f, 0.f, 0.f };
+    CHECK(LooseBodyMoved(last, sample)); // a limb can still fall even though the actor is still
+    sample.pose.rotations[2] = {};
+    sample.pose.rootPos.x += 0.1f;
+    CHECK(LooseBodyMoved(last, sample));
+}
+
+TEST(BodyHandling_LedgeReleaseSurvivesATemporaryMissingActor) {
+    BodyHandling handling;
+    BodyChange edge { 71, BodyPhase::Dumping, {}, false, 0, true };
+    REQUIRE(handling.Observe(edge, 0.0));
+    REQUIRE(handling.ObserveMissing(false, 0.4));
+    CHECK(handling.Latest().phase == BodyPhase::Released && handling.Latest().overEdge);
+    CHECK(!handling.ObserveMissing(false, 0.5));
+
+    edge.phase = BodyPhase::Released;
+    edge.xf.pos.z = -14.f;
+    handling.ConfirmSettled(edge);
+    CHECK(handling.Latest().phase == BodyPhase::Settled && handling.Latest().overEdge);
+    CHECK(handling.Latest().xf.pos.z == -14.f);
 }
 
 TEST(Equipment_AvatarPlaybackKeepsTheSameItemThroughAHandToBackMove) {

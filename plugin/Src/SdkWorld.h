@@ -100,10 +100,11 @@ public:
     void CollectItemChanges(std::vector<coop::ItemChange>& p_Out) override;
     void ApplyPeerItem(const coop::ItemChange& p_Change) override;
     void ResetItems() override;
-    void CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held) override;
+    void CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<bool(uint64_t)>& p_OwnsNpc = {}) override;
     bool GetLocalBodyPose(uint64_t p_Id, const coop::Transform& p_Avatar, bool p_HaveGrip, coop::Pose& p_Pose, bool& p_AtGrip) override;
-    void ApplyPeerBody(const coop::BodyChange& p_Change) override;
+    void ApplyPeerBody(const coop::BodyChange& p_Change, const coop::Pose& p_Pose = {}, bool p_Snapshot = false) override;
     void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transform& p_Avatar, const coop::Pose& p_Pose) override;
+    void ShowPeerWorldBody(const coop::BodyFrame& p_Frame) override;
     void ResetBodySync() override;
     void CollectAlerts(std::vector<coop::NpcAlert>& p_Out) override;
     void ApplyPeerAlerts(const std::vector<coop::NpcAlert>& p_Alerts) override;
@@ -352,9 +353,11 @@ public:
     struct Body {
         ZActor* actor = nullptr;
         coop::BodyHandling handling;
-        coop::Vec3 last {};
-        double stillSince = 0.0;
-        double downAt = -1.0;
+        coop::BodyFrame latestPose;
+        uint64_t capturedAt = 0;
+        double stillSince = -1.0;
+        void* posedAnimator = nullptr;
+        bool authored = false;
         // What it wears: 47 taking its clothes changes it (the partner is told, see BodyOutfit).
         bool outfitKnown = false;
         const void* kit = nullptr;
@@ -365,10 +368,9 @@ public:
         // game strips a body, this goes off, and the partner is told.
         bool clothKnown = false;
         bool cloth = true;
-        bool restTold = false; // where it came to lie, told once (it fell in our game: ours is the one that counts)
     };
     std::unordered_map<uint64_t, Body> m_Bodies;
-    std::unordered_map<uint64_t, coop::BodyChange> m_WorldBodies;
+    std::unordered_map<uint64_t, coop::BodyFrame> m_WorldBodies;
     std::unordered_map<uint64_t, coop::BodyChange> m_BodyDisposals;
     bool m_ApplyingPeerBodyHide = false;
     mutable std::unordered_map<uint64_t, ZActor*> m_DisabledBodies;
@@ -377,15 +379,21 @@ public:
         void* native = nullptr;
     };
     std::unordered_map<uint64_t, BodyContainer> m_BodyContainers;
-    void CollectStoredBodies(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held);
+    void CollectStoredBodies(coop::BodyUpdates& p_Out);
+    void CollectWorldBody(Body& p_Body, void* p_Animator, const coop::BodyChange& p_Change, coop::BodyUpdates& p_Out);
+    void PresentBodyPose(Body& p_Body, void* p_Animator, const coop::Transform* p_Attachment, const coop::Pose& p_Pose);
+    static void ClearPresentedBody(Body& p_Body);
     struct PendingBody {
-        coop::BodyChange change;
+        coop::BodyFrame frame;
         double until;
+        bool snapshot;
+        double retryAt;
     };
     std::unordered_map<uint64_t, PendingBody> m_PendingBodies;
     std::vector<PoseHook::Bone> m_BodyPoseScratch;
-    // Bodies we put down for the partner (their kill or knock-out, shown here): where theirs
-    // lies is where ours should.
+    coop::Pose m_LoosePoseScratch;
+    std::vector<void*> m_LooseBodySources;
+    // Bodies whose motion is authored by the partner, until our own player takes hold.
     std::unordered_set<uint64_t> m_DownForPartner;
 
     // A body put where the partner has theirs: dragged on their screen (followed frame by frame),
@@ -394,7 +402,6 @@ public:
     // was being moved out of sight.
     struct MovedBody {
         ZActor* actor = nullptr;
-        void* posedAnimator = nullptr;
         coop::Transform want;
         double since = 0.0;        // when this stage began
         double lastHeld = -100.0;  // the partner's stream last placed it (a drag)
@@ -403,6 +410,8 @@ public:
         bool blockedDrag = false;  // our drag prompt was blocked for the partner's grip
         bool drag = false;
         bool dumping = false;
+        bool overEdge = false;
+        bool placedInFall = false;
         std::deque<coop::Vec3> path;
         coop::Vec3 prev {}, vel {};
         bool hasPrev = false;
@@ -429,7 +438,7 @@ public:
     uint32_t m_PullBoneCount = 12;
     bool CanMoveBodies() const;
     float PullBody(MovedBody& p_Body, float p_Dt);
-    void HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf, bool p_Dumping = false);
+    void HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf, bool p_Dumping = false, bool p_OverEdge = false);
     void LetGoBody(uint64_t p_Id);
     // Unseen to our AI (the switch the stand-in has): a body that lies elsewhere in the partner's
     // game, or is put away there, raises no alarm here.
@@ -467,7 +476,7 @@ public:
     void UpdateBodyProbe();
     std::unordered_map<uint64_t, ZEntityRef> m_BodyUnseen; // the mod's: deleted by RetireHelpers before each clear
     void RememberBodyOutfit(Body& p_Body, ZActor* p_Actor);
-    bool TryApplyPeerBody(const coop::BodyChange& p_Change);
+    bool TryApplyPeerBody(const coop::BodyChange& p_Change, const coop::Pose& p_Pose, bool p_Snapshot);
     void RetryPeerBodies();
     std::string BodyTest(const std::string& p_Arg);
     // Team events the world wants sent to the partner (name, text), taken each frame while synced.

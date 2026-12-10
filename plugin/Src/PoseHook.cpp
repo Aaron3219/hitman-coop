@@ -44,6 +44,7 @@ std::atomic<uint32_t> g_FinalTargetCount { 0 };
 std::atomic<uint64_t> g_Frame { 1 };
 std::array<PoseSample, 2> g_AvatarSamples;
 std::array<PoseSample, 2> g_BodySamples;
+std::unordered_map<void*, PoseSample> g_LooseBodySamples;
 std::vector<int32_t> g_GripParents;
 std::array<int32_t, 2> g_Hands { -1, -1 };
 const void* g_BodyRigAnimator = nullptr;
@@ -57,7 +58,14 @@ struct BodyPlayback {
 };
 constexpr uint64_t c_ReleaseBlendMs = 180;
 std::unordered_map<void*, BodyPlayback> g_BodyPlayback;
-std::atomic<size_t> g_BodyPlaybackCount { 0 };
+// Most pose jobs are for living NPCs, even when the scene contains replicated bodies.
+// Skip the body mutex on those jobs unless their animator hashes to a watched bucket.
+std::array<std::atomic<uint32_t>, 256> g_BodyBuckets {};
+
+std::atomic<uint32_t>& BodyBucket(void* p_Animator) {
+    const auto s_Address = reinterpret_cast<uintptr_t>(p_Animator);
+    return g_BodyBuckets[((s_Address >> 5) ^ (s_Address >> 13)) % g_BodyBuckets.size()];
+}
 
 constexpr size_t c_Channels = 2;
 constexpr size_t c_Extras = 64;  // the partner's victim and their NPCs near us (puppets)
@@ -222,14 +230,14 @@ void CaptureAttachmentPose(std::array<PoseSample, 2>& p_Samples, const PoseHook:
     s_Latest.final = p_Final;
 }
 
-bool SampleWorldRoot(const PoseSample& p_Sample, const coop::Vec3& p_Near, coop::Transform& p_Out) {
+bool SampleWorldRoot(const PoseSample& p_Sample, const coop::Vec3& p_Near, coop::Transform& p_Out, bool p_CheckLocation = true) {
     using namespace DirectX;
     if (p_Sample.bones.size() < 2 || !p_Sample.capturedAt || GetTickCount64() - p_Sample.capturedAt > 150)
         return false;
 
     const float s_Pos[] { p_Near.x, p_Near.y, p_Near.z };
     float s_Rows[4][3];
-    if (!WorldRows(p_Sample.world, s_Pos, s_Rows, true, p_Sample.final ? g_BodyWorldLayout : g_PinLayout))
+    if (!WorldRows(p_Sample.world, s_Pos, s_Rows, p_CheckLocation, p_Sample.final ? g_BodyWorldLayout : g_PinLayout))
         return false;
 
     const auto& s_Root = p_Sample.bones.front();
@@ -334,7 +342,8 @@ int PoseSlot(void* p_Animator, const std::atomic<void*> (&p_Slots)[N]) {
     return -1;
 }
 
-bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_World, std::atomic<int>& p_Layout);
+bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_World,
+    std::atomic<int>& p_Layout = g_PinLayout, bool p_Exact = false);
 
 PoseHook::Pin MakePin(void* p_Animator, const coop::Transform& p_Frame) {
     return { p_Animator, { p_Frame.rot.x, p_Frame.rot.y, p_Frame.rot.z, p_Frame.rot.w },
@@ -371,7 +380,7 @@ void ApplyExtraPose(void* p_Animator, int p_Slot, PoseHook::Bone* p_Bones, uint3
 // Moves the root bone so the skeleton stands where the pin says, whatever the character's own
 // transform is this frame: root' = root * wanted * actual^-1 (row vectors, as the engine's).
 bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_World,
-    std::atomic<int>& p_Layout = g_PinLayout) {
+    std::atomic<int>& p_Layout, bool p_Exact) {
     using namespace DirectX;
     float s_Raw[16];
     float s_Rows[4][3];
@@ -396,7 +405,7 @@ bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_
     if (!std::isfinite(s_Angle) || !std::isfinite(s_Off))
         return false;
     const bool s_Aligned = s_Angle < 0.004f && s_Off < 0.004f;
-    if (s_Aligned && !p_Pin.worldRotation && !p_Pin.worldPosition) {
+    if (s_Aligned && !p_Exact && !p_Pin.worldRotation && !p_Pin.worldPosition) {
         g_PinAligned.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -478,7 +487,7 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
     const bool s_SourceVictim = p_This == g_Sources[1].load(std::memory_order_relaxed);
     const bool s_FinalTarget = p_This == g_FinalTarget.load(std::memory_order_relaxed);
     const bool s_BodyOrAvatar = p_This == g_BodySource.load(std::memory_order_relaxed) ||
-        g_BodyPlaybackCount.load(std::memory_order_relaxed) != 0 || p_This == g_AvatarAnimator.load(std::memory_order_relaxed);
+        p_This == g_AvatarAnimator.load(std::memory_order_relaxed) || BodyBucket(p_This).load(std::memory_order_relaxed) != 0;
     PoseHook::Pin s_Pin;
     bool s_Pinned = g_PinCount.load(std::memory_order_relaxed) && g_PinsOn.load(std::memory_order_relaxed) && FindPin(p_This, s_Pin);
     if (!s_BodyOrAvatar && !s_FinalTarget && !s_SourceVictim && s_Watched < 0 && s_Extra < 0 && !s_Pinned && !g_ReadRoots.load(std::memory_order_relaxed))
@@ -518,6 +527,10 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
     if (p_This == g_BodySource)
         CaptureAttachmentPose(g_BodySamples, s_Bones, s_Count, p_World, true);
 
+    if (const auto s_Source = g_LooseBodySamples.find(p_This); s_Source != g_LooseBodySamples.end() &&
+        GetTickCount64() - s_Source->second.capturedAt >= 32)
+        CapturePose(s_Source->second, s_Bones, s_Count, p_World, true);
+
     const auto s_Playback = g_BodyPlayback.find(p_This);
     if (s_Playback == g_BodyPlayback.end())
         return;
@@ -528,7 +541,7 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
         s_Weight -= static_cast<float>(GetTickCount64() - s_Body.releasedAt) / static_cast<float>(c_ReleaseBlendMs);
         if (s_Weight <= 0.f) {
             g_BodyPlayback.erase(s_Playback);
-            g_BodyPlaybackCount = g_BodyPlayback.size();
+            BodyBucket(p_This).fetch_sub(1, std::memory_order_relaxed);
             return;
         }
     }
@@ -538,7 +551,7 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
     // The local ragdoll still supplies the physics and its own bounds. Replace the evaluated
     // skeleton in the frame it is rendered in, including the offset from its local ragdoll.
     auto s_Root = s_Body.bones.front();
-    if (!ApplyPin(s_Root, s_Body.pin, p_World, g_BodyWorldLayout))
+    if (!ApplyPin(s_Root, s_Body.pin, p_World, g_BodyWorldLayout, true))
         return;
 
     for (uint32_t i = 0; i < s_Count; ++i) {
@@ -780,6 +793,34 @@ bool PoseHook::BodyPose(void* p_Animator, const void* p_RigAnimator, int32_t p_G
     return false;
 }
 
+void PoseHook::WatchLooseBodies(std::vector<void*>& p_Animators) {
+    const std::less<void*> s_Less;
+    std::sort(p_Animators.begin(), p_Animators.end(), s_Less);
+    std::lock_guard s_Lock(g_BodyMutex);
+    std::erase_if(g_LooseBodySamples, [&](const auto& p_Entry) {
+        if (std::binary_search(p_Animators.begin(), p_Animators.end(), p_Entry.first, s_Less))
+            return false;
+        BodyBucket(p_Entry.first).fetch_sub(1, std::memory_order_relaxed);
+        return true;
+    });
+    for (void* s_Animator : p_Animators)
+        if (g_LooseBodySamples.try_emplace(s_Animator).second)
+            BodyBucket(s_Animator).fetch_add(1, std::memory_order_relaxed);
+}
+
+bool PoseHook::TakeLooseBodyPose(void* p_Animator, const coop::Vec3& p_Near, uint64_t& p_LastCapture, std::vector<Bone>& p_Out) {
+    std::lock_guard s_Lock(g_BodyMutex);
+    const auto s_Sample = g_LooseBodySamples.find(p_Animator);
+    coop::Transform s_Root;
+    if (s_Sample == g_LooseBodySamples.end() || s_Sample->second.capturedAt <= p_LastCapture ||
+        !SampleWorldRoot(s_Sample->second, p_Near, s_Root, false))
+        return false;
+    p_LastCapture = s_Sample->second.capturedAt;
+    p_Out = s_Sample->second.bones;
+    RootInFrame(s_Root, {}, p_Out.front());
+    return true;
+}
+
 void PoseHook::SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release) {
     if (!p_Animator || p_Pose.size() < 2)
         return;
@@ -787,25 +828,24 @@ void PoseHook::SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, con
     std::lock_guard s_Lock(g_BodyMutex);
     const uint64_t s_Now = GetTickCount64();
     std::erase_if(g_BodyPlayback, [&](const auto& p_Entry) {
-        return p_Entry.second.releasedAt && s_Now - p_Entry.second.releasedAt >= c_ReleaseBlendMs;
+        if (!p_Entry.second.releasedAt || s_Now - p_Entry.second.releasedAt < c_ReleaseBlendMs)
+            return false;
+        BodyBucket(p_Entry.first).fetch_sub(1, std::memory_order_relaxed);
+        return true;
     });
-    auto& s_Body = g_BodyPlayback[p_Animator];
+    auto [s_Entry, s_New] = g_BodyPlayback.try_emplace(p_Animator);
+    if (s_New)
+        BodyBucket(p_Animator).fetch_add(1, std::memory_order_relaxed);
+    auto& s_Body = s_Entry->second;
     s_Body.bones = p_Pose;
     s_Body.pin = MakePin(p_Animator, p_Frame);
     s_Body.releasedAt = p_Release ? s_Now : 0;
-    g_BodyPlaybackCount = g_BodyPlayback.size();
-}
-
-void PoseHook::ReleaseBodyPose(void* p_Animator) {
-    std::lock_guard s_Lock(g_BodyMutex);
-    if (const auto s_It = g_BodyPlayback.find(p_Animator); s_It != g_BodyPlayback.end() && !s_It->second.releasedAt)
-        s_It->second.releasedAt = GetTickCount64();
 }
 
 void PoseHook::ClearBodyPose(void* p_Animator) {
     std::lock_guard s_Lock(g_BodyMutex);
-    g_BodyPlayback.erase(p_Animator);
-    g_BodyPlaybackCount = g_BodyPlayback.size();
+    if (g_BodyPlayback.erase(p_Animator))
+        BodyBucket(p_Animator).fetch_sub(1, std::memory_order_relaxed);
 }
 
 void PoseHook::ClearBodyPoses() {
@@ -817,8 +857,10 @@ void PoseHook::ClearBodyPoses() {
         s_Sample.capturedAt = 0;
     for (auto& s_Sample : g_BodySamples)
         s_Sample.capturedAt = 0;
+    g_LooseBodySamples.clear();
     g_BodyPlayback.clear();
-    g_BodyPlaybackCount = 0;
+    for (auto& s_Count : g_BodyBuckets)
+        s_Count.store(0, std::memory_order_relaxed);
 }
 
 bool PoseHook::Install(void* p_AnyMorphemeAnimator) {

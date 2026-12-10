@@ -68,8 +68,10 @@ void AdvanceFrame();
 void SetGripRig(const std::vector<int16_t>& p_Parents, std::array<int32_t, 2> p_Hands);
 bool BodyPose(void* p_Animator, const void* p_RigAnimator, int32_t p_GripBone, const coop::Transform& p_Frame, bool p_HaveGrip,
     std::vector<Bone>& p_Out, bool& p_AtGrip);
+// Local ragdolls are sampled independently of 47, including while they are being let go.
+void WatchLooseBodies(std::vector<void*>& p_Animators);
+bool TakeLooseBodyPose(void* p_Animator, const coop::Vec3& p_Near, uint64_t& p_LastCapture, std::vector<Bone>& p_Out);
 void SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release = false);
-void ReleaseBodyPose(void* p_Animator);
 void ClearBodyPose(void* p_Animator);
 void ClearBodyPoses();
 // Capture the visible root cheaply for actors outside the full-pose budget.

@@ -26,7 +26,7 @@ public:
     }
 
     bool GetLocalAvatar(coop::Transform& p_Out) const override {
-        if (!inScene)
+        if (!inScene || !avatarAvailable)
             return false;
 
         p_Out = player;
@@ -179,9 +179,14 @@ public:
     void ResetItems() override { ++itemResets; }
     void CollectWorldSnapshot(coop::WorldSnapshot& p_Out) const override { p_Out = worldSnapshot; }
     void OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) override { restoredEvents.push_back(p_Name + ":" + p_Data); }
-    void CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held) override {
-        p_Changes.swap(bodyChanges);
-        p_Held = heldBodies;
+    void CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<bool(uint64_t)>& p_OwnsNpc) override {
+        p_Out.changes.swap(bodyChanges);
+        p_Out.held = heldBodies;
+        p_Out.moving = movingBodies;
+        if (unclaimedBody && p_OwnsNpc(unclaimedBody->change.id)) {
+            p_Out.changes.push_back(std::move(*unclaimedBody));
+            unclaimedBody.reset();
+        }
     }
     bool GetLocalBodyPose(uint64_t, const coop::Transform&, bool p_HaveGrip, coop::Pose& p_Out, bool& p_AtGrip) override {
         p_Out = localBodyPose;
@@ -190,11 +195,17 @@ public:
     }
     std::optional<coop::Transform> remoteAnimatedRoot;
     std::optional<coop::Vec3> localGripOffset;
+    bool avatarAvailable = true;
     bool localBodyAtGrip = false;
-    void ApplyPeerBody(const coop::BodyChange& p_Change) override { peerBodies.push_back(p_Change); }
+    void ApplyPeerBody(const coop::BodyChange& p_Change, const coop::Pose& p_Pose, bool) override {
+        peerBodies.push_back(p_Change);
+        if (!p_Pose.rotations.empty())
+            peerBodyKeyframes.push_back({ p_Change, p_Pose });
+    }
     void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transform& p_Avatar, const coop::Pose& p_Pose) override {
         peerBodyFrames.push_back({ p_Change, p_Pose, p_Avatar });
     }
+    void ShowPeerWorldBody(const coop::BodyFrame& p_Frame) override { peerLooseBodies.push_back(p_Frame); }
     void CollectAlerts(std::vector<coop::NpcAlert>& p_Out) override { p_Out = alerts; }
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override {
         p_Out = skeleton;
@@ -310,9 +321,13 @@ public:
     int remoteVictimPoses = 0;
     std::vector<coop::ItemChange> itemChanges; // ours, waiting to be collected
     std::vector<coop::ItemChange> peerItems;   // the partner's, as applied
-    std::vector<coop::BodyChange> bodyChanges;
+    std::vector<coop::BodyFrame> bodyChanges;
+    std::optional<coop::BodyFrame> unclaimedBody;
     std::vector<coop::BodyChange> heldBodies;
+    std::vector<coop::BodyFrame> movingBodies;
     std::vector<coop::BodyChange> peerBodies;
+    std::vector<coop::BodyFrame> peerBodyKeyframes;
+    std::vector<coop::BodyFrame> peerLooseBodies;
     coop::Pose localBodyPose;
     struct BodyFrame {
         coop::BodyChange change;

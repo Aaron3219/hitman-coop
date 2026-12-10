@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -19,8 +20,14 @@ namespace coop {
 
 struct WorldSnapshot {
     std::vector<ItemChange> items;
-    std::vector<BodyChange> bodies;
+    std::vector<BodyFrame> bodies;
     std::vector<MsgMissionEvent> events;
+};
+
+struct BodyUpdates {
+    std::vector<BodyFrame> changes;
+    std::vector<BodyChange> held;
+    std::vector<BodyFrame> moving;
 };
 
 // Everything the session needs from the game. The real implementation talks to ZHMModSDK;
@@ -104,12 +111,13 @@ public:
     virtual void ApplyPeerItem(const ItemChange& p_Change) { (void)p_Change; }
     // Out of sync: clear temporary item playback. Persistent changes belong to the current scene.
     virtual void ResetItems() {}
-    // Body transitions are reliable. While held, rendered poses go on the avatar cadence.
-    virtual void CollectBodyChanges(std::vector<BodyChange>& /*p_Changes*/, std::vector<BodyChange>& /*p_Held*/) {}
+    // Transitions carry reliable keyframes. Loose bodies only stream while moving.
+    virtual void CollectBodyChanges(BodyUpdates& /*p_Out*/, const std::function<bool(uint64_t)>& /*p_OwnsNpc*/) {}
     virtual bool GetLocalBodyPose(uint64_t /*p_Id*/, const Transform& /*p_Avatar*/, bool /*p_HaveGrip*/, Pose& /*p_Pose*/,
         bool& /*p_AtGrip*/) { return false; }
-    virtual void ApplyPeerBody(const BodyChange& /*p_Change*/) {}
+    virtual void ApplyPeerBody(const BodyChange& /*p_Change*/, const Pose& /*p_Pose*/ = {}, bool /*p_Snapshot*/ = false) {}
     virtual void ShowPeerBody(const BodyChange& p_Change, const Transform& /*p_Avatar*/, const Pose& /*p_Pose*/) { ApplyPeerBody(p_Change); }
+    virtual void ShowPeerWorldBody(const BodyFrame& p_Frame) { ApplyPeerBody(p_Frame.change, p_Frame.pose); }
     virtual void ResetBodySync() {}
     // NPCs alert in our game by its own doing (not alerts we copied from the partner).
     virtual void CollectAlerts(std::vector<NpcAlert>& p_Out) { (void)p_Out; }
@@ -670,8 +678,7 @@ private:
     std::vector<NpcState> m_SharedScratch;
     std::string m_OwnerCheck;
     std::vector<ItemChange> m_ItemScratch;
-    std::vector<BodyChange> m_BodyChanges;
-    std::vector<BodyChange> m_HeldBodies;
+    BodyUpdates m_BodyUpdates;
     struct BodyAnimation {
         Pose pose;
         bool atGrip = false;
@@ -690,12 +697,17 @@ private:
         double lastMotion;
         double lastPose = -100.0;
         bool applied = false;
+        Pose pose;
         TimedBuffer<Transform> motion { 0.1, 24 };
         TimedBuffer<BodyAnimation> poses { 0.1, 24 };
+        TimedBuffer<BodyFrame> loose { 0.1, 24 };
     };
     std::unordered_map<uint64_t, std::deque<PeerBodyPhase>> m_PeerBodies;
     std::unordered_map<uint64_t, uint32_t> m_SentBodyPhases;
     BodyAnimation m_BodyAnimationScratch;
+    BodyFrame m_LooseBodyScratch;
+    double m_NextLooseBodySend = 0.0;
+    size_t m_NextLooseBody = 0;
     uint32_t m_NextBodySequence = 0;
     MsgAlerts m_AlertSend;
     double m_NextAlertSend = 0.0;

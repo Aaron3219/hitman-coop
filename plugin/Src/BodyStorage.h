@@ -6,6 +6,7 @@
 
 class ZActor;
 class ZHitman5;
+struct float4;
 
 namespace BodyStorage {
 
@@ -19,8 +20,11 @@ struct Contents {
 bool Available();
 bool Read(const void* p_Container, Contents& p_Out);
 bool Store(const TEntityRef<ZActor>& p_Body, const ZEntityRef& p_Ref, void* p_Container, bool& p_BecameFull);
-// The target owned by the active player movement. Dumping takes it over from dragging.
-bool GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body, bool& p_Dumping);
+enum class Action { Drag, Container, OverEdge };
+// The native disposal movement owns the target after dragging gives it up.
+bool GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body, Action& p_Action);
+// Relocate all the live rigid bodies by the same world delta, preserving the ragdoll's joints.
+bool TranslateRagdoll(const ZActor* p_Body, const float4& p_From, const float4& p_To);
 // Rig index of the limb held by the native drag constraint, or -1.
 int32_t DragGripBone(const ZActor* p_Body);
 ZActor* GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMovements);

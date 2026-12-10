@@ -25,7 +25,7 @@ namespace coop {
 // 31: visible equipment is sampled with the avatar and carries the model's relative transform.
 // 32: body transitions and skeleton samples play on the avatar's timeline.
 // 35: animated roots in world space, and held body poses relative to the avatar's grip.
-constexpr uint32_t kProtocolVersion = 35;
+constexpr uint32_t kProtocolVersion = 37;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -341,8 +341,27 @@ struct BodyChange {
     Transform xf;
     bool dead = false;
     uint64_t container = 0; // the scene instance that holds a hidden body
+    bool overEdge = false;  // ledge/rail disposal, through the landing
 
     bool Held() const { return phase == BodyPhase::Dragging || phase == BodyPhase::Dumping; }
+    bool Loose() const { return !Held() && phase != BodyPhase::Hidden; }
+    bool Moving() const { return Held() || phase == BodyPhase::Released; }
+    bool WorldPose() const { return Loose() || (phase == BodyPhase::Dumping && overEdge); }
+};
+
+// The actor transform is for physics placement. The evaluated root's position and
+// rotation are absolute, even when the actor's origin is still back at the ledge.
+struct BodyFrame {
+    BodyChange change;
+    Pose pose;
+
+    friend BodyFrame Lerp(const BodyFrame& a, const BodyFrame& b, float t) {
+        if (a.pose.rotations.size() != b.pose.rotations.size())
+            return t < 0.5f ? a : b;
+        auto s_Change = t < 1.f ? a.change : b.change;
+        s_Change.xf = coop::Lerp(a.change.xf, b.change.xf, t);
+        return { s_Change, coop::Lerp(a.pose, b.pose, t) };
+    }
 };
 
 struct MsgBody {
@@ -351,8 +370,8 @@ struct MsgBody {
     BodyChange change;
     uint32_t timeMs = 0;
     enum Update : uint8_t { Transition, Motion, Snapshot } update = Transition;
-    Pose pose; // motion only
-    bool atGrip = false; // the root is relative to the grip when set, or 47's animated root
+    Pose pose; // absolute root for WorldPose(), avatar-relative during other held motion
+    bool atGrip = false; // held motion: relative to the grip when set, or 47's animated root
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

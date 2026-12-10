@@ -1328,6 +1328,8 @@ void Session::OnSyncChanged(bool p_Synced) {
     m_World.ClearRemoteOutfit();
     m_PeerBodies.clear();
     m_SentBodyPhases.clear();
+    m_NextLooseBodySend = 0.0;
+    m_NextLooseBody = 0;
     m_World.ApplyPeerAlerts({});
     ReleasePuppets();
 
@@ -1357,7 +1359,7 @@ void Session::SendWorldSnapshot() {
     // Queue the complete state before later live changes. The connection's reliable window
     // paces its delivery and gives subsequent changes precedence over restored values.
     for (const auto& s_Body : s_World.bodies)
-        m_Conn->SendReliable(MsgType::Body, Encode(MsgBody { m_Epoch, ++m_NextBodySequence, s_Body, 0, MsgBody::Snapshot }));
+        m_Conn->SendReliable(MsgType::Body, Encode(MsgBody { m_Epoch, ++m_NextBodySequence, s_Body.change, 0, MsgBody::Snapshot, s_Body.pose }));
 
     for (const auto& s_Item : s_World.items)
         m_Conn->SendReliable(MsgType::Item, Encode(MsgItem { m_Epoch, s_Item }));
@@ -1578,33 +1580,53 @@ void Session::UpdateBodies(double p_Now) {
 
     PlayPeerBodies(p_Now);
 
-    m_BodyChanges.clear();
-    m_HeldBodies.clear();
-    m_World.CollectBodyChanges(m_BodyChanges, m_HeldBodies);
+    auto& [s_Changes, s_HeldBodies, s_Moving] = m_BodyUpdates;
+    s_Changes.clear();
+    s_HeldBodies.clear();
+    s_Moving.clear();
+    m_World.CollectBodyChanges(m_BodyUpdates, [&](uint64_t p_Id) {
+        // A local sedative or thrown object can knock out an NPC driven by the partner.
+        // The game adapter already excludes copies put down by incoming outcomes.
+        return OwnerOf(p_Id) == MyOwner() || m_KnownDown.contains(p_Id) || InContact(p_Id) || m_World.KilledHere(p_Id);
+    });
 
     const uint32_t s_TimeMs = static_cast<uint32_t>(static_cast<uint64_t>(p_Now * 1000.0));
-    const auto s_SendTransition = [&](const BodyChange& p_Change) {
+    const auto s_SendTransition = [&](const BodyChange& p_Change, const Pose& p_Pose) {
         const uint32_t s_Sequence = ++m_NextBodySequence;
-        m_Conn->SendReliable(MsgType::Body, Encode(MsgBody { m_Epoch, s_Sequence, p_Change, s_TimeMs }));
+        m_Conn->SendReliable(MsgType::Body, Encode(MsgBody { m_Epoch, s_Sequence, p_Change, s_TimeMs, MsgBody::Transition, p_Pose }));
         return s_Sequence;
     };
 
-    for (const auto& s_Change : m_BodyChanges) {
-        const uint32_t s_Sequence = s_SendTransition(s_Change);
-        if (s_Change.Held())
+    for (const auto& [s_Change, s_Pose] : s_Changes) {
+        const uint32_t s_Sequence = s_SendTransition(s_Change, s_Pose);
+        if (s_Change.Moving())
             m_SentBodyPhases.insert_or_assign(s_Change.id, s_Sequence);
         else
             m_SentBodyPhases.erase(s_Change.id);
     }
 
+    // Independent of the avatar stream. Round-robin the budget when many ragdolls are
+    // falling together. The reliable endpoint for each one is always sent above.
+    if (!s_Moving.empty() && p_Now >= m_NextLooseBodySend) {
+        constexpr size_t c_LooseFramesPerTick = 4;
+        m_NextLooseBodySend = std::max(m_NextLooseBodySend + 1.0 / 30.0, p_Now);
+        for (size_t i = 0; i < std::min(c_LooseFramesPerTick, s_Moving.size()); ++i) {
+            const auto& [s_Change, s_Pose] = s_Moving[m_NextLooseBody++ % s_Moving.size()];
+            auto [s_Phase, s_New] = m_SentBodyPhases.try_emplace(s_Change.id, 0);
+            if (s_New)
+                s_Phase->second = s_SendTransition(s_Change, s_Pose);
+            m_Conn->SendUnreliable(MsgType::Body, Encode(MsgBody { m_Epoch, s_Phase->second, s_Change, s_TimeMs, MsgBody::Motion, s_Pose }));
+        }
+    }
+
     if (!m_AvatarSentThisTick)
         return;
 
-    for (const auto& s_Held : m_HeldBodies) {
+    for (const auto& s_Held : s_HeldBodies) {
         // After reconnect we can already be in the middle of a local drag.
         auto [s_Phase, s_New] = m_SentBodyPhases.try_emplace(s_Held.id, 0);
         if (s_New)
-            s_Phase->second = s_SendTransition(s_Held);
+            s_Phase->second = s_SendTransition(s_Held, {});
 
         MsgBody s_Frame { m_Epoch, s_Phase->second, s_Held, s_TimeMs, MsgBody::Motion };
         const bool s_UseGrip = s_Held.phase == BodyPhase::Dragging && m_LocalGripSent;
@@ -1620,7 +1642,7 @@ void Session::ReceiveBody(const MsgBody& p_Body, double p_Now) {
     const auto& s_Change = p_Body.change;
 
     if (p_Body.update == MsgBody::Snapshot) {
-        m_World.ApplyPeerBody(s_Change);
+        m_World.ApplyPeerBody(s_Change, p_Body.pose, true);
         return;
     }
 
@@ -1631,11 +1653,17 @@ void Session::ReceiveBody(const MsgBody& p_Body, double p_Now) {
 
         for (auto& s_Phase : s_Track->second) {
             if (s_Phase.sequence != p_Body.sequence || s_Phase.change.phase != s_Change.phase ||
+                s_Phase.change.overEdge != s_Change.overEdge ||
                 static_cast<int32_t>(p_Body.timeMs - s_Phase.timeMs) < 0)
                 continue;
 
-            s_Phase.motion.Push(p_Now, p_Body.timeMs, s_Change.xf);
             s_Phase.lastMotion = p_Now;
+            if (s_Change.WorldPose()) {
+                s_Phase.loose.Push(p_Now, p_Body.timeMs, { s_Change, p_Body.pose });
+                break;
+            }
+
+            s_Phase.motion.Push(p_Now, p_Body.timeMs, s_Change.xf);
             if (!p_Body.pose.rotations.empty()) {
                 s_Phase.poses.Push(p_Now, p_Body.timeMs, { p_Body.pose, p_Body.atGrip });
                 s_Phase.lastPose = p_Now;
@@ -1656,14 +1684,32 @@ void Session::ReceiveBody(const MsgBody& p_Body, double p_Now) {
     if (!s_Phases.empty() && static_cast<int32_t>(p_Body.sequence - s_Phases.back().sequence) <= 0)
         return;
 
+    if (!s_Phases.empty() && s_Phases.back().change.WorldPose() && s_Change.Loose() &&
+        s_Phases.back().change.overEdge == s_Change.overEdge && !p_Body.pose.rotations.empty()) {
+        // Continue interpolating to the next reliable release or landing keyframe.
+        auto s_Endpoint = s_Change;
+        s_Endpoint.phase = s_Phases.back().change.phase;
+        s_Phases.back().loose.Push(p_Now, p_Body.timeMs, { s_Endpoint, p_Body.pose });
+        s_Phases.back().lastMotion = p_Now;
+    }
+
     constexpr size_t c_MaxQueuedPhases = 16;
     if (s_Phases.size() >= c_MaxQueuedPhases)
         s_Phases.pop_front();
     s_Phases.push_back({ s_Change, p_Body.sequence, p_Body.timeMs, p_Now, p_Now });
+    auto& s_Phase = s_Phases.back();
+    s_Phase.pose = p_Body.pose;
+    if (s_Change.WorldPose() && s_Change.Moving()) {
+        s_Phase.loose.SetHoldGap(0.18);
+        if (!p_Body.pose.rotations.empty())
+            s_Phase.loose.Push(p_Now, p_Body.timeMs, { s_Change, p_Body.pose });
+    }
 }
 
 void Session::PlayPeerBodies(double p_Now) {
     const auto s_Due = [&](const PeerBodyPhase& p_Phase) {
+        if (!m_RemotePlaybackTime && p_Phase.change.WorldPose())
+            return p_Now - p_Phase.received >= m_Config.interpolationMin;
         if (p_Now - p_Phase.received >= m_Config.interpolationMax + 0.15)
             return true; // a stopped avatar stream must not block a release or hide
 
@@ -1677,13 +1723,22 @@ void Session::PlayPeerBodies(double p_Now) {
             auto& s_Phase = s_Phases.front();
 
             if (!s_Phase.applied) {
-                m_World.ApplyPeerBody(s_Phase.change);
+                m_World.ApplyPeerBody(s_Phase.change, s_Phase.pose);
                 s_Phase.applied = true;
             }
 
-            if (!s_Phase.change.Held() || (s_Phases.size() > 1 && s_Due(s_Phases[1]))) {
+            if (!s_Phase.change.Moving() || (s_Phases.size() > 1 && s_Due(s_Phases[1]))) {
                 s_Phases.pop_front();
                 continue;
+            }
+
+            if (s_Phase.change.WorldPose()) {
+                if (p_Now - s_Phase.lastMotion <= 0.75) {
+                    const auto s_Time = m_RemotePlaybackTime ? m_RemotePlaybackTime : s_Phase.loose.PlaybackTime(p_Now);
+                    if (s_Time && s_Phase.loose.SampleAt(*s_Time, m_LooseBodyScratch))
+                        m_World.ShowPeerWorldBody(m_LooseBodyScratch);
+                }
+                break;
             }
 
             auto s_Change = s_Phase.change;

@@ -553,14 +553,15 @@ static void WritePose(ByteWriter& w, const Pose& pose) {
         w.U32(PackQuat(pose.rotations[i]));
 }
 
-static bool ReadPose(ByteReader& r, Pose& pose) {
+static bool ReadPose(ByteReader& r, Pose& pose, bool p_WorldRoot = false) {
     for (Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
         if (!r.F32(s_Pos->x) || !r.F32(s_Pos->y) || !r.F32(s_Pos->z))
             return false;
 
-        // Root and pelvis are offsets from the character's origin: a few metres at most.
+        // The pelvis is parent-relative, even when the root is in world space.
+        const float s_Max = p_WorldRoot && s_Pos == &pose.rootPos ? 100000.f : 10.f;
         if (!std::isfinite(s_Pos->x) || !std::isfinite(s_Pos->y) || !std::isfinite(s_Pos->z) ||
-            std::fabs(s_Pos->x) > 10.f || std::fabs(s_Pos->y) > 10.f || std::fabs(s_Pos->z) > 10.f)
+            std::fabs(s_Pos->x) > s_Max || std::fabs(s_Pos->y) > s_Max || std::fabs(s_Pos->z) > s_Max)
             return r.Fail();
     }
 
@@ -764,10 +765,13 @@ void MsgBody::Write(ByteWriter& w) const {
     w.U8(static_cast<uint8_t>(change.phase));
     WriteTransform(w, change.xf);
     w.Bool(change.dead);
+    w.Bool(change.overEdge);
 
     if (change.phase == BodyPhase::Hidden)
         w.U64(change.container);
-    if (update == Motion) {
+    if (change.WorldPose())
+        WritePose(w, pose);
+    else if (change.Held() && update == Motion) {
         w.Bool(atGrip);
         WritePose(w, pose);
     }
@@ -778,7 +782,8 @@ bool MsgBody::Read(ByteReader& r) {
 
     if (!r.U32(epoch) || !r.U32(sequence) || !r.U32(timeMs) || !r.U8(s_Update) || s_Update > Snapshot ||
         !r.U64(change.id) || !change.id ||
-        !r.U8(s_Phase) || s_Phase >= static_cast<uint8_t>(BodyPhase::Count) || !ReadTransform(r, change.xf) || !r.Bool(change.dead))
+        !r.U8(s_Phase) || s_Phase >= static_cast<uint8_t>(BodyPhase::Count) || !ReadTransform(r, change.xf) ||
+        !r.Bool(change.dead) || !r.Bool(change.overEdge))
         return false;
 
     update = static_cast<Update>(s_Update);
@@ -786,10 +791,15 @@ bool MsgBody::Read(ByteReader& r) {
     change.container = 0;
     pose = {};
     atGrip = false;
-    if (update == Motion)
-        return change.Held() && r.Bool(atGrip) && ReadPose(r, pose) && pose.rotations.size() != 1 && (!atGrip || !pose.rotations.empty());
-
-    return change.phase != BodyPhase::Hidden || r.U64(change.container);
+    if (update == Motion && !change.Moving())
+        return r.Fail();
+    if (change.overEdge && (change.phase == BodyPhase::Dragging || change.phase == BodyPhase::NaturalRest))
+        return r.Fail();
+    if (change.WorldPose())
+        return ReadPose(r, pose, true) && pose.rotations.size() != 1 && (update != Motion || !pose.rotations.empty());
+    if (change.Held() && update == Motion)
+        return r.Bool(atGrip) && ReadPose(r, pose) && pose.rotations.size() != 1 && (!atGrip || !pose.rotations.empty());
+    return change.phase != BodyPhase::Hidden || (r.U64(change.container) && (!change.overEdge || !change.container));
 }
 
 void MsgAlerts::Write(ByteWriter& w) const {
