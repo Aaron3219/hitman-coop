@@ -327,11 +327,15 @@ TEST(Session_VictimStreamsAndReleases) {
     REQUIRE(d.StepUntilSynced(2.0));
 
     // The client's 47 chokes an NPC: its pose and place reach the host while it lasts.
-    d.clientWorld.pose.rotations.resize(2);
     d.clientWorld.victim.id = 77;
-    d.clientWorld.victim.pose.rotations.assign(231, Quat {});
     d.clientWorld.victim.xf.pos = { 2.f, 1.f, 0.f };
     d.clientWorld.victim.flags = NpcFlag_Alive;
+    d.Step(0.5);
+    REQUIRE(d.hostWorld.remoteVictim.id == 77);
+    CHECK(d.hostWorld.remoteVictim.pose.rotations.empty());
+
+    d.clientWorld.pose.rotations.resize(2);
+    d.clientWorld.victim.pose.rotations.assign(231, Quat {});
 
     for (int i = 0; i < 120; ++i)
         d.Step(1.0 / 60.0);
@@ -968,17 +972,22 @@ TEST(Session_NpcPosesReachTheOtherGame) {
     d.ClientLoads(c_Miami, 5, 0.f);
     d.hostWorld.player.pos = { 2.f, 0.f, 0.f };
     d.clientWorld.player.pos = { 3.f, 0.f, 0.f }; // the host is nearer NPC 0, and the client near too
+    const Quat s_NpcFacing { 0.f, 0.f, 0.707107f, 0.707107f };
+    d.hostWorld.npcs.at(0x1000).xf.rot = s_NpcFacing;
     Pose s_Pose;
     s_Pose.rotations.assign(5, Quat { 0.f, 0.f, 0.f, 1.f });
+    s_Pose.rotations[0] = { 0.707107f, 0.f, 0.f, 0.707107f };
     s_Pose.rotations[2] = Quat { 0.f, 0.7071f, 0.f, 0.7071f };
     d.hostWorld.npcPoses[0x1000] = s_Pose;
     d.Start();
     REQUIRE(d.StepUntilSynced(2.0));
-    d.Step(2.0);
+    d.Step(2.0, false);
 
     CHECK(std::find(d.hostWorld.watchedNpcs.begin(), d.hostWorld.watchedNpcs.end(), 0x1000) != d.hostWorld.watchedNpcs.end());
     REQUIRE(d.clientWorld.shownNpcPoses.count(0x1000));
     CHECK(std::fabs(d.clientWorld.shownNpcPoses[0x1000].rotations[2].y - 0.7071f) < 0.01f);
+    REQUIRE(d.clientWorld.npcRoots.contains(0x1000));
+    CHECK(AngleBetween(d.clientWorld.npcRoots.at(0x1000), Multiply(s_NpcFacing, s_Pose.rotations.front())) < 0.01f);
 }
 
 // Puppets near the partner follow closely even over a laggy, lossy link.
@@ -1089,7 +1098,12 @@ TEST(Session_KnockoutCommitsOnTheVictimsPlaybackTimeline) {
 
     const auto s_Placement = d.hostWorld.victim.xf;
     d.hostWorld.victim = {};
-    d.Step(0.36, false);
+    const auto s_Replica = d.clientWorld.npcs.at(c_Victim);
+    d.clientWorld.npcs.erase(c_Victim);
+    d.Step(11.0, false);
+    CHECK(!d.clientWorld.knockOuts.count(c_Victim));
+    d.clientWorld.npcs.emplace(c_Victim, s_Replica);
+    d.Step(1.0, false);
     CHECK(d.clientWorld.knockOuts[c_Victim] == 1);
     REQUIRE(d.clientWorld.outcomePlacement);
     CHECK(Distance(d.clientWorld.outcomePlacement->pos, s_Placement.pos) < 0.001f);
@@ -2278,13 +2292,15 @@ TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
     world.pose.rotations.resize(2);
     world.pose.rootPos = { 0.4f, 0.f, 0.f };
     world.pose.rotations.front() = { 0.f, 0.f, 1.f, 0.f };
+    world.localGripOffset = Vec3 { 0.25f, -0.65f, 0.2f };
+    world.localBodyAtGrip = true;
     world.localBodyPose.rotations.resize(2);
     d.onStep = [&](double now) {
         world.player.pos.x = static_cast<float>(2.0 * (now - start));
         // A missing body capture must preserve the attachment through a network frame.
         world.localBodyPose.rotations.resize(now - dumpStart > 0.36 && now - dumpStart < 0.48 ? 0 : 2);
         if (body.Held()) {
-            body.xf.pos.x = world.player.pos.x - 1.f;
+            body.xf.pos.x = world.player.pos.x - (body.phase == BodyPhase::Dragging ? 3.f : 1.f);
             body.xf.pos.z = body.phase == BodyPhase::Dumping ? static_cast<float>(now - dumpStart) : 0.f;
             world.localBodyPose.rootPos.z = body.xf.pos.z * 0.5f;
             world.heldBodies = { body };
@@ -2305,6 +2321,13 @@ TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
     REQUIRE(watch.peerBodies.size() == 2);
     CHECK(watch.peerBodies[0].phase == BodyPhase::Dragging);
     CHECK(watch.peerBodies[1].phase == BodyPhase::Dumping);
+    REQUIRE(watch.remoteAnimatedRoot);
+    CHECK(AngleBetween(watch.remoteAnimatedRoot->rot, { 0.f, 0.f, 1.f, 0.f }) < 0.01f);
+    CHECK(std::count_if(watch.peerBodyFrames.begin(), watch.peerBodyFrames.end(), [](const auto& frame) {
+        return frame.change.phase == BodyPhase::Dragging && !frame.pose.rotations.empty() &&
+            std::abs(frame.avatar.pos.x - frame.change.xf.pos.x - 3.15f) < 0.025f &&
+            std::abs(frame.avatar.pos.y - 0.65f) < 0.005f && std::abs(frame.avatar.pos.z - 0.2f) < 0.005f;
+    }) > 15);
 
     d.Step(0.3);
     REQUIRE(watch.peerBodies.size() == 3);

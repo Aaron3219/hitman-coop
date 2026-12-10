@@ -122,6 +122,8 @@ TEST(Script_ConversationStartsWithoutWaitingForNearbyPromptState) {
     std::string s_Name;
     uint32_t s_Target = 0;
     CHECK(PrepareReplay(s_Sent.front(), s_Name, s_Target) == Replay::Input && s_Target == PinId("Start"));
+    CHECK(PrepareReplay(s_Sent.front(), s_Name, s_Target) == Replay::Input);
+    CommitReplay(s_Sent.front());
     CHECK(PrepareReplay(s_Sent.front(), s_Name, s_Target) == Replay::Skip);
     Clear();
 }
@@ -258,6 +260,72 @@ TEST(Script_ConversationCompletionFollowsTemplateForwardsToTheNativeValue) {
     CHECK(s_Graph.Values() == std::unordered_set<const void*>{ &s_Bool });
 }
 
+TEST(Script_TalkToKeepsTheRequestLocalAndSharesTheFinishedConversation) {
+    int s_Activation, s_Conversation, s_Camera;
+    const std::vector<Watched> s_Watched {
+        { .object = &s_Activation, .key = 1, .source = Source::LocalStoryActivation },
+        { .object = &s_Conversation, .key = 2, .shared = true, .source = Source::StoryScene },
+        { .object = &s_Camera, .key = 3, .source = Source::LocalPresentation }
+    };
+    SetWatched(s_Watched);
+    CHECK(!BlocksReplay(&s_Activation, PinId("SetTrue")));
+    OnPin(&s_Activation, PinId("OnTrue"), Value_None, 0, nullptr, false);
+    OnPin(&s_Conversation, PinId("OnStart"), Value_None, 0, nullptr, false);
+    OnPin(&s_Conversation, PinId("OnAborted"), Value_None, 0, nullptr, false);
+    OnPin(&s_Conversation, PinId("OnDone"), Value_None, 0, nullptr, false);
+
+    std::vector<Fired> s_Sent;
+    REQUIRE(Take(s_Sent) && s_Sent.size() == 2);
+    const auto& s_Start = s_Sent.front();
+    const auto& s_Done = s_Sent.back();
+    CHECK(s_Start.key == 2 && s_Start.pin == PinId("OnStart"));
+    CHECK(!Restorable(s_Start) && !IsVoice(s_Start));
+    CHECK(s_Done.key == 2 && s_Done.pin == PinId("OnDone"));
+    CHECK(!Restorable(s_Done) && !IsVoice(s_Done));
+
+    SetWatched(s_Watched);
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    CHECK(PrepareReplay(s_Start, s_Name, s_Target) == Replay::Output && s_Target == s_Start.pin);
+    CHECK(PrepareReplay(s_Done, s_Name, s_Target) == Replay::Output && s_Target == s_Done.pin);
+    {
+        ReplayScope s_Replay;
+        CHECK(BlocksReplay(&s_Activation, PinId("SetTrue")));
+        CHECK(!BlocksReplay(&s_Activation, PinId("SetFalse")));
+        CHECK(BlocksReplay(&s_Camera, PinId("Start")));
+        CHECK(!BlocksReplay(&s_Conversation, s_Done.pin));
+    }
+    CommitReplay(s_Done);
+    CHECK(PrepareReplay(s_Done, s_Name, s_Target) == Replay::Skip);
+    Clear();
+}
+
+TEST(Script_ProgressCanFollowTheCompletionOfALocalSequence) {
+    using MissionGraph::Flow;
+    CHECK(MissionGraph::FollowsOutcome(Flow::LocalPresentation, Flow::Relay, true, false, true));
+    CHECK(!MissionGraph::FollowsOutcome(Flow::LocalPresentation, Flow::Relay, true, false, false));
+    CHECK(MissionGraph::FollowsOutcome(Flow::Action, Flow::Predicate, true, false, true));
+    CHECK(!MissionGraph::FollowsOutcome(Flow::Action, Flow::LocalPresentation, true, false, true));
+    CHECK(!MissionGraph::FollowsOutcome(Flow::Action, Flow::Predicate, false, true, true));
+}
+
+TEST(Script_RejectedInputCanBeRetriedBeforeItIsCommitted) {
+    int s_Objective;
+    SetWatched({ { .object = &s_Objective, .key = 1, .shared = true, .source = Source::Objective } });
+    const Fired s_Completed { 1, PinId("SetCompleted") };
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    REQUIRE(PrepareReplay(s_Completed, s_Name, s_Target) == Replay::Input);
+    {
+        ReplayScope s_Replay;
+        OnPin(&s_Objective, s_Target, Value_None, 0, nullptr, true);
+    }
+    CHECK(PrepareReplay(s_Completed, s_Name, s_Target) == Replay::Input);
+    CommitReplay(s_Completed);
+    CHECK(PrepareReplay(s_Completed, s_Name, s_Target) == Replay::Skip);
+    Clear();
+}
+
 TEST(Script_CompletionFollowsRelayAndSetterForwardsWithoutPlaybackFlags) {
     using namespace MissionGraph;
     int s_TalkTo, s_Fork, s_Wrapper, s_Setter, s_Value, s_PrepareEscort, s_WrongSide;
@@ -298,9 +366,14 @@ TEST(Script_StoryDoesNotReturnToTheStaffAfterTheEscort) {
     });
     std::string s_Name;
     uint32_t s_Target = 0;
-    CHECK(PrepareReplay({ 2, PinId("OnCurrent") }, s_Name, s_Target) == Replay::Input && s_Target == PinId("SetCurrent"));
-    CHECK(PrepareReplay({ 1, PinId("OnCurrent") }, s_Name, s_Target) == Replay::Skip);
-    CHECK(PrepareReplay({ 3, PinId("OnTrue") }, s_Name, s_Target) == Replay::Input && s_Target == PinId("SetTrue"));
-    CHECK(PrepareReplay({ 3, PinId("OnTrue") }, s_Name, s_Target) == Replay::Skip);
+    const Fired s_Escort { 1, PinId("OnCurrent") }, s_Done { 2, PinId("OnCurrent") }, s_Flag { 3, PinId("OnTrue") };
+    CHECK(PrepareReplay(s_Done, s_Name, s_Target) == Replay::Input && s_Target == PinId("SetCurrent"));
+    CHECK(PrepareReplay(s_Escort, s_Name, s_Target) == Replay::Input);
+    CommitReplay(s_Done);
+    CHECK(PrepareReplay(s_Escort, s_Name, s_Target) == Replay::Skip);
+    CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Input && s_Target == PinId("SetTrue"));
+    CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Input);
+    CommitReplay(s_Flag);
+    CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Skip);
     Clear();
 }

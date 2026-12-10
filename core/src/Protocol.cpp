@@ -312,6 +312,16 @@ void MsgAvatarState::Write(ByteWriter& w) const {
             w.U8(s_Item.attachmentPivot ? 1 : 0);
         }
     }
+    w.Bool(animatedRoot.has_value());
+    if (animatedRoot) {
+        WriteTransform(w, *animatedRoot);
+        w.Bool(gripOffset.has_value());
+        if (gripOffset) {
+            w.F32(gripOffset->x);
+            w.F32(gripOffset->y);
+            w.F32(gripOffset->z);
+        }
+    }
 }
 
 bool MsgAvatarState::Read(ByteReader& r) {
@@ -336,6 +346,21 @@ bool MsgAvatarState::Read(ByteReader& r) {
                 return false;
     }
 
+    bool s_HasRoot = false;
+    animatedRoot.reset();
+    gripOffset.reset();
+    if (!r.Bool(s_HasRoot))
+        return false;
+    if (s_HasRoot) {
+        bool s_HasGrip = false;
+        if (!ReadTransform(r, animatedRoot.emplace()) || Distance(animatedRoot->pos, xf.pos) > 10.f || !r.Bool(s_HasGrip))
+            return false;
+        if (s_HasGrip) {
+            auto& s_Grip = gripOffset.emplace();
+            if (!r.F32(s_Grip.x) || !r.F32(s_Grip.y) || !r.F32(s_Grip.z) || !(Length(s_Grip) <= 3.f))
+                return false;
+        }
+    }
     return true;
 }
 
@@ -345,6 +370,10 @@ MsgAvatarState Lerp(const MsgAvatarState& p_From, const MsgAvatarState& p_To, fl
 
     MsgAvatarState s_Result = p_From;
     s_Result.xf = Lerp(p_From.xf, p_To.xf, p_T);
+    if (p_From.animatedRoot || p_To.animatedRoot)
+        s_Result.animatedRoot = Lerp(p_From.animatedRoot.value_or(p_From.xf), p_To.animatedRoot.value_or(p_To.xf), p_T);
+    if (p_From.gripOffset && p_To.gripOffset)
+        s_Result.gripOffset = Lerp(*p_From.gripOffset, *p_To.gripOffset, p_T);
     for (auto& s_Item : s_Result.equipment) {
         if (!s_Item.id)
             continue;
@@ -738,8 +767,10 @@ void MsgBody::Write(ByteWriter& w) const {
 
     if (change.phase == BodyPhase::Hidden)
         w.U64(change.container);
-    if (update == Motion)
+    if (update == Motion) {
+        w.Bool(atGrip);
         WritePose(w, pose);
+    }
 }
 
 bool MsgBody::Read(ByteReader& r) {
@@ -754,8 +785,9 @@ bool MsgBody::Read(ByteReader& r) {
     change.phase = static_cast<BodyPhase>(s_Phase);
     change.container = 0;
     pose = {};
+    atGrip = false;
     if (update == Motion)
-        return change.Held() && ReadPose(r, pose) && pose.rotations.size() != 1;
+        return change.Held() && r.Bool(atGrip) && ReadPose(r, pose) && pose.rotations.size() != 1 && (!atGrip || !pose.rotations.empty());
 
     return change.phase != BodyPhase::Hidden || r.U64(change.container);
 }

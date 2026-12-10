@@ -41,16 +41,18 @@ public:
         return true;
     }
 
-    void ShowRemoteAvatar(const coop::Transform& p_Xf) override {
+    void ShowRemoteAvatar(const coop::Transform& p_Xf, const std::optional<coop::Transform>& p_AnimatedRoot = {}) override {
         if (!remoteShown)
             ++remoteSpawns;
 
         remoteShown = true;
         remoteXf = p_Xf;
+        remoteAnimatedRoot = p_AnimatedRoot;
     }
 
     void HideRemoteAvatar() override {
         remoteShown = false;
+        remoteAnimatedRoot.reset();
         remoteEquipment = {};
         ++remoteHides;
     }
@@ -58,11 +60,12 @@ public:
     coop::Equipment GetLocalEquipment(const coop::Transform&) const override { return localEquipment; }
     void ShowRemoteEquipment(const coop::Transform&, const coop::Equipment& p_Equipment) override { remoteEquipment = p_Equipment; }
 
-    bool GetLocalPose(const coop::Transform&, coop::Pose& p_Out) override {
+    bool GetLocalPose(const coop::Transform&, coop::Pose& p_Out, std::optional<coop::Vec3>& p_GripOffset) override {
         if (!inScene || pose.rotations.empty())
             return false;
 
         p_Out = pose;
+        p_GripOffset = localGripOffset;
         return true;
     }
 
@@ -155,9 +158,14 @@ public:
             s_It->second.flags &= ~coop::NpcFlag_Alive;
     }
 
-    void ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<coop::Transform>& p_Placement) override {
+    bool ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<coop::Transform>& p_Placement) override {
+        const auto s_Actor = npcs.find(p_Id);
+        if (s_Actor == npcs.end())
+            return false;
+        if (!s_Actor->second.Alive() || (!p_Dead && (s_Actor->second.flags & coop::NpcFlag_Pacified)))
+            return true;
         outcomePlacement = p_Placement;
-        IGameWorld::ApplyNpcOutcome(p_Id, p_Dead, p_Placement);
+        return IGameWorld::ApplyNpcOutcome(p_Id, p_Dead, p_Placement);
     }
 
     std::optional<coop::Transform> outcomePlacement;
@@ -175,10 +183,14 @@ public:
         p_Changes.swap(bodyChanges);
         p_Held = heldBodies;
     }
-    bool GetLocalBodyPose(uint64_t, const coop::Transform&, coop::Pose& p_Out) override {
+    bool GetLocalBodyPose(uint64_t, const coop::Transform&, bool p_HaveGrip, coop::Pose& p_Out, bool& p_AtGrip) override {
         p_Out = localBodyPose;
+        p_AtGrip = p_HaveGrip && localBodyAtGrip;
         return !p_Out.rotations.empty();
     }
+    std::optional<coop::Transform> remoteAnimatedRoot;
+    std::optional<coop::Vec3> localGripOffset;
+    bool localBodyAtGrip = false;
     void ApplyPeerBody(const coop::BodyChange& p_Change) override { peerBodies.push_back(p_Change); }
     void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transform& p_Avatar, const coop::Pose& p_Pose) override {
         peerBodyFrames.push_back({ p_Change, p_Pose, p_Avatar });

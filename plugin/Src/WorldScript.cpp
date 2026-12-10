@@ -79,7 +79,9 @@ bool IsMilestone(WorldScript::Source p_Source, uint32_t p_Pin) {
         case WorldScript::Source::StoryState: return p_Pin == PinId("OnCurrent");
         case WorldScript::Source::MissionValue: return p_Pin == PinId("OnValue");
         case WorldScript::Source::StoryReveal: return p_Pin == PinId("OnTrue");
-        case WorldScript::Source::LocalPresentation: return false;
+        case WorldScript::Source::LocalPresentation:
+        case WorldScript::Source::LocalStoryActivation: return false;
+        case WorldScript::Source::StoryScene: return p_Pin == PinId("OnStart") || WorldScript::SceneCompleted(p_Pin);
         case WorldScript::Source::Action: return WorldScript::ActionCompleted(p_Pin);
     }
 
@@ -113,14 +115,13 @@ uint32_t CaptureOutput(WorldScript::Source p_Source) {
     switch (p_Source) {
         case WorldScript::Source::CameraScan: return PinId("Out");
         case WorldScript::Source::CameraHack: return PinId("Out06");
-        case WorldScript::Source::ProgressFlag: return PinId("OnTrue");
-        case WorldScript::Source::StoryState: return PinId("OnCurrent");
         default: return 0;
     }
 }
 
 uint64_t DuplicateWindow(WorldScript::Source p_Source) {
-    return p_Source == WorldScript::Source::Conversation || p_Source == WorldScript::Source::Narrator
+    return p_Source == WorldScript::Source::Conversation || p_Source == WorldScript::Source::Narrator ||
+        p_Source == WorldScript::Source::StoryScene
         ? c_ConversationDuplicateMs : c_DuplicateMs;
 }
 
@@ -259,7 +260,11 @@ bool WorldScript::BlocksReplay(void* p_Object, uint32_t p_Pin) {
     std::shared_lock s_Lock(g_Mutex);
     const auto s_It = g_ByObject.find(p_Object);
 
-    return s_It != g_ByObject.end() && s_It->second.source == Source::LocalPresentation && LocalPresentationInput(p_Pin);
+    if (s_It == g_ByObject.end())
+        return false;
+    const auto s_Source = s_It->second.source;
+    return (s_Source == Source::LocalPresentation && LocalPresentationInput(p_Pin)) ||
+        (s_Source == Source::LocalStoryActivation && (p_Pin == PinId("SetTrue") || p_Pin == PinId("SetValue")));
 }
 
 void WorldScript::StartPeerVoice(void* p_Object, bool p_Narration) {
@@ -309,6 +314,10 @@ bool WorldScript::BlocksPeerVoiceOutput(void* p_Object, uint32_t p_Pin) {
 }
 
 void WorldScript::OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName, bool p_Input) {
+    // Input hooks observe dispatch before the game accepts it. The caller commits a successful replay.
+    if (p_Input && Replaying())
+        return;
+
     std::shared_lock s_WatchLock(g_Mutex);
     const auto s_It = g_ByObject.find(p_Object);
 
@@ -496,7 +505,7 @@ bool WorldScript::Restorable(const Fired& p_Fired) {
         return false;
 
     const auto& s_Watch = g_ByObject.at(s_Key->second);
-    return s_Watch.shared && !IsVoiceSource(s_Watch.source) && p_Fired.kind != Value_Hero &&
+    return s_Watch.shared && !IsVoiceSource(s_Watch.source) && s_Watch.source != Source::StoryScene && p_Fired.kind != Value_Hero &&
         IsMilestone(s_Watch.source, p_Fired.pin) && HasReplayPayload(s_Watch.source, p_Fired);
 }
 
@@ -530,31 +539,43 @@ WorldScript::Replay WorldScript::PrepareReplay(const Fired& p_Fired, std::string
 
     {
         std::lock_guard s_Lock(g_FiredMutex);
-        PinSeen& s_Seen = g_PinSeen[QuietKey(p_Fired.key, p_Fired.pin)];
-        auto& s_Stage = g_StoryStages[static_cast<size_t>(s_Entry.storyTrack)];
-        const bool s_Story = s_Entry.storyTrack != StoryTrack::None;
-
-        if (s_Story && s_Entry.storyStage <= s_Stage)
+        const auto s_Stage = g_StoryStages[static_cast<size_t>(s_Entry.storyTrack)];
+        if (s_Entry.storyTrack != StoryTrack::None && s_Entry.storyStage <= s_Stage)
             return Replay::Skip;
 
-        if (s_Entry.source != Source::MissionValue && s_Seen.applied && s_Seen.kind == p_Fired.kind && s_Seen.bits == p_Fired.bits &&
-            (PlaysOnce(s_Entry.source) || s_Now - s_Seen.applied < DuplicateWindow(s_Entry.source)))
-            return Replay::Skip;
-
-        if (s_Story)
-            s_Stage = s_Entry.storyStage;
-
-        s_Seen.applied = s_Now;
-        s_Seen.fromPeer = s_Now;
-        s_Seen.kind = p_Fired.kind;
-        s_Seen.bits = p_Fired.bits;
+        const auto s_Seen = g_PinSeen.find(QuietKey(p_Fired.key, p_Fired.pin));
+        if (s_Entry.source != Source::MissionValue && s_Seen != g_PinSeen.end()) {
+            const auto& s_Recent = s_Seen->second;
+            if (s_Recent.applied && s_Recent.kind == p_Fired.kind && s_Recent.bits == p_Fired.bits &&
+                (PlaysOnce(s_Entry.source) || s_Now - s_Recent.applied < DuplicateWindow(s_Entry.source)))
+                return Replay::Skip;
+        }
     }
 
     p_Name = s_Entry.name;
     p_TargetPin = s_Entry.source == Source::MissionValue ? (p_Fired.bits ? PinId("SetTrue") : PinId("SetFalse")) :
         (s_ReplayInput ? s_ReplayInput : p_Fired.pin);
-    g_Applied.fetch_add(1, std::memory_order_relaxed);
     return s_ReplayInput || CapturesInput(s_Entry.source) ? Replay::Input : Replay::Output;
+}
+
+void WorldScript::CommitReplay(const Fired& p_Fired) {
+    std::shared_lock s_WatchLock(g_Mutex);
+    const auto s_Key = g_ByKey.find(p_Fired.key);
+    if (s_Key == g_ByKey.end())
+        return;
+
+    const auto& s_Entry = g_ByObject.at(s_Key->second);
+    std::lock_guard s_Lock(g_FiredMutex);
+    const uint64_t s_Now = GetTickCount64();
+    auto& s_Seen = g_PinSeen[QuietKey(p_Fired.key, p_Fired.pin)];
+    s_Seen.applied = s_Seen.fromPeer = s_Now;
+    s_Seen.kind = p_Fired.kind;
+    s_Seen.bits = p_Fired.bits;
+    if (s_Entry.storyTrack != StoryTrack::None) {
+        auto& s_Stage = g_StoryStages[static_cast<size_t>(s_Entry.storyTrack)];
+        s_Stage = std::max(s_Stage, s_Entry.storyStage);
+    }
+    g_Applied.fetch_add(1, std::memory_order_relaxed);
 }
 
 WorldScript::ReplayScope::ReplayScope() {

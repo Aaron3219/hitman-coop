@@ -1614,6 +1614,7 @@ void HitmanCoop::ProcessCommands(double p_Now) {
 
 void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     std::lock_guard s_Lock(m_SessionMutex);
+    PoseHook::AdvanceFrame();
 
     const double s_Now = Now();
     const double s_FrameGap = m_LastFrame > 0.0 ? s_Now - m_LastFrame : 0.0;

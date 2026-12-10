@@ -43,10 +43,10 @@ public:
     coop::SceneDesc CurrentScene() const override { return m_Scene; }
     bool GetLocalAvatar(coop::Transform& p_Out) const override;
     bool GetLocalOutfit(coop::OutfitDesc& p_Out) const override;
-    void ShowRemoteAvatar(const coop::Transform& p_Xf) override;
+    void ShowRemoteAvatar(const coop::Transform& p_Xf, const std::optional<coop::Transform>& p_AnimatedRoot = {}) override;
     void HideRemoteAvatar() override;
     void SetRemoteOutfit(const coop::OutfitDesc& p_Outfit) override;
-    bool GetLocalPose(const coop::Transform& p_Frame, coop::Pose& p_Out) override;
+    bool GetLocalPose(const coop::Transform& p_Frame, coop::Pose& p_Out, std::optional<coop::Vec3>& p_GripOffset) override;
     void ShowRemotePose(const coop::Pose& p_Pose) override;
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override;
     void SetRemoteSkeleton(const std::vector<int16_t>& p_Parents) override;
@@ -89,7 +89,7 @@ public:
     void ApplyPendingPuppets();
     std::vector<PoseHook::Bone> m_NpcPoseBones;
     void KillNpc(uint64_t p_Id) override;
-    void ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<coop::Transform>& p_Placement) override;
+    bool ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<coop::Transform>& p_Placement) override;
     void OnPeerMissionEvent(const std::string& p_Name, const std::string& p_Json) override;
     void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) override;
     void OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) override;
@@ -101,7 +101,7 @@ public:
     void ApplyPeerItem(const coop::ItemChange& p_Change) override;
     void ResetItems() override;
     void CollectBodyChanges(std::vector<coop::BodyChange>& p_Changes, std::vector<coop::BodyChange>& p_Held) override;
-    bool GetLocalBodyPose(uint64_t p_Id, const coop::Transform& p_Avatar, coop::Pose& p_Pose) override;
+    bool GetLocalBodyPose(uint64_t p_Id, const coop::Transform& p_Avatar, bool p_HaveGrip, coop::Pose& p_Pose, bool& p_AtGrip) override;
     void ApplyPeerBody(const coop::BodyChange& p_Change) override;
     void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transform& p_Avatar, const coop::Pose& p_Pose) override;
     void ResetBodySync() override;
@@ -534,7 +534,17 @@ public:
         ZEntityRef playing, screenplay;
     };
     std::vector<StoryScene> m_StoryScenes;
+    struct StoryTalk {
+        ZEntityRef root, activated;
+    };
+    std::vector<StoryTalk> m_StoryTalks;
+    struct StoryActivity {
+        ZEntityRef state;
+        const char* property;
+    };
+    std::unordered_map<uint64_t, StoryActivity> m_StoryActivity;
     std::unordered_set<uint64_t> m_StoryActors;
+    std::unordered_set<const ZActor*> m_LocalTalkActors;
     double m_NextStoryActorScan = 0.0;
     void UpdateStoryActors();
     uint64_t m_SelectedStory = 0;
@@ -575,6 +585,7 @@ public:
     void UpdateMissionPresence();
     struct PendingMissionAction {
         double until = 0.0;
+        double retryAt = 0.0;
         WorldScript::Fired pin;
         std::string questItem;
         uint64_t questSpawner = 0;
@@ -758,6 +769,7 @@ private:
     void PickLocalVictim();
     ZActor* m_LocalVictim = nullptr;
     uint64_t m_LocalVictimId = 0;
+    double m_LocalCombatTargetAt = -100.0;
     std::optional<coop::Transform> m_RemoteVictimFrame;
     std::vector<PoseHook::Bone> m_VictimBones;
     // The partner's victim, posed and placed as on their screen.
@@ -771,6 +783,7 @@ private:
     int m_RemoteVictimRigDiffer = 0;
     std::unordered_set<ZActor*> m_RigRejected; // test only
     coop::Transform m_PartnerSentXf; // where the partner said they are, before the stand-in follows
+    std::optional<coop::Transform> m_PartnerAnimatedRoot;
     bool m_HasPartnerSentXf = false;
 
     // Scene items (see coop::ItemChange). Ours: what our 47 holds, and ones it let go of, followed
@@ -899,7 +912,7 @@ private:
     void KillForPartner(ZActor* p_Actor, EDamageEvent p_Event, EDeathBehavior p_Behavior);
     bool PacifyForPartner(ZActor* p_Actor);
     // Knocks out (alive) or kills the partner's victim here, as it is on their screen.
-    void PutDown(ZActor* p_Actor, uint64_t p_Id, uint8_t p_Flags);
+    bool PutDown(ZActor* p_Actor, uint64_t p_Id, uint8_t p_Flags);
     // Its AI held still while the partner has it: standing beside our 47's takedown, it saw that
     // and raised the alarm, though the partner was taking it down at the same moment.
     bool m_RemoteVictimStilled = false;

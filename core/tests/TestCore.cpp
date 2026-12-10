@@ -97,10 +97,21 @@ TEST(Protocol_RoundTripAll) {
         m.timeMs = 99;
         m.xf.pos = { 1.5f, -2.25f, 30.f };
         m.xf.rot = Normalize({ 0.1f, 0.7f, -0.2f, 0.6f });
+        m.animatedRoot = Transform { { 1.5f, -1.25f, 30.5f }, { 0.f, 0.f, 1.f, 0.f } };
+        m.gripOffset = Vec3 { 0.2f, -0.4f, 0.7f };
         CHECK(Decode(Encode(m), o));
         CHECK(o.epoch == 3 && o.timeMs == 99);
         CHECK(Distance(o.xf.pos, m.xf.pos) < 1e-6f);
         CHECK(AngleBetween(o.xf.rot, m.xf.rot) < 0.001f);
+        REQUIRE(o.animatedRoot && o.gripOffset);
+        CHECK(Distance(o.animatedRoot->pos, m.animatedRoot->pos) < 0.001f);
+        CHECK(AngleBetween(o.animatedRoot->rot, m.animatedRoot->rot) < 0.001f);
+        CHECK(Distance(*o.gripOffset, *m.gripOffset) < 0.001f);
+        m.gripOffset->z = 4.f;
+        CHECK(!Decode(Encode(m), o));
+        m.animatedRoot.reset();
+        REQUIRE(Decode(Encode(m), o));
+        CHECK(!o.animatedRoot && !o.gripOffset);
     }
     {
         MsgNpcSnapshot m, o;
@@ -398,6 +409,7 @@ TEST(Protocol_BodyRoundTripAndValidation) {
     m.change.dead = true;
     m.pose.rotations.assign(kMaxPoseBones, Quat {});
     m.pose.pelvisPos.x = 0.5f;
+    m.atGrip = true;
     const auto motion = Encode(m);
     MsgBody decoded;
     CHECK(motion.size() <= kMaxMessageSize);
@@ -408,6 +420,9 @@ TEST(Protocol_BodyRoundTripAndValidation) {
     CHECK(decoded.change.dead);
     CHECK(Distance(decoded.change.xf.pos, m.change.xf.pos) < 0.001f);
     CHECK(decoded.pose.rotations.size() == kMaxPoseBones && decoded.pose.pelvisPos.x == 0.5f);
+    CHECK(decoded.atGrip);
+    m.pose = {};
+    CHECK(!Decode(Encode(m), decoded));
 
     m.change.phase = BodyPhase::Hidden;
     m.change.container = 0xabcd0123456789efull;
@@ -417,7 +432,7 @@ TEST(Protocol_BodyRoundTripAndValidation) {
     auto stored = Encode(m);
     REQUIRE(Decode(stored, decoded));
     CHECK(decoded.update == MsgBody::Snapshot && decoded.change.container == m.change.container);
-    CHECK(decoded.pose.rotations.empty());
+    CHECK(decoded.pose.rotations.empty() && !decoded.atGrip);
     stored.pop_back();
     CHECK(!Decode(stored, decoded));
 

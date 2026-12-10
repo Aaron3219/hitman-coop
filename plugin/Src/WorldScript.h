@@ -19,7 +19,8 @@ namespace WorldScript {
 
 enum class Source {
     Action, Pickup, LevelObjective, Objective, Breadcrumb, CameraScan, CameraHack,
-    Conversation, Narrator, ProgressFlag, StoryState, MissionValue, StoryReveal, LocalPresentation
+    Conversation, Narrator, ProgressFlag, StoryState, MissionValue, StoryReveal, LocalPresentation,
+    StoryScene, LocalStoryActivation
 };
 
 enum class StoryTrack { None, StaffEscort, Butler, Ingram, Count };
@@ -51,6 +52,19 @@ constexpr bool ActionCompleted(uint32_t p_Pin) {
         case PinId("ItemUsed"):
         case PinId("OnUsed"):
         case PinId("OnSuccess"): return true;
+        default: return false;
+    }
+}
+
+constexpr bool SceneCompleted(uint32_t p_Pin) {
+    switch (p_Pin) {
+        case PinId("Done"):
+        case PinId("OnDone"):
+        case PinId("Completed"):
+        case PinId("OnCompleted"):
+        case PinId("Finished"):
+        case PinId("AudioDone"):
+        case PinId("OnFinished"): return true;
         default: return false;
     }
 }
@@ -156,6 +170,7 @@ bool Restorable(const Fired& p_Fired);
 
 enum class Replay { Missing, Skip, Input, Output };
 Replay PrepareReplay(const Fired& p_Fired, std::string& p_Name, uint32_t& p_TargetPin);
+void CommitReplay(const Fired& p_Fired);
 
 class ReplayScope {
 public:

@@ -42,7 +42,7 @@ public:
     virtual bool GetLocalOutfit(OutfitDesc& p_Out) const = 0;
 
     // Spawns the partner's stand-in on first call, then moves it.
-    virtual void ShowRemoteAvatar(const Transform& p_Xf) = 0;
+    virtual void ShowRemoteAvatar(const Transform& p_Xf, const std::optional<Transform>& p_AnimatedRoot = {}) = 0;
     virtual void HideRemoteAvatar() = 0;
     virtual Equipment GetLocalEquipment(const Transform& /*p_Avatar*/) const { return {}; }
     virtual void ShowRemoteEquipment(const Transform& /*p_Avatar*/, const Equipment& /*p_Equipment*/) {}
@@ -51,7 +51,7 @@ public:
 
     // Skeleton pose of the local 47 / for the partner's stand-in. Optional: a world without
     // skeletons (the connection test) keeps the defaults.
-    virtual bool GetLocalPose(const Transform& /*p_Frame*/, Pose& /*p_Out*/) { return false; }
+    virtual bool GetLocalPose(const Transform& /*p_Frame*/, Pose& /*p_Out*/, std::optional<Vec3>& /*p_GripOffset*/) { return false; }
     // Our 47's skeleton (each bone's parent), the layout GetLocalPose is in; false if not known.
     virtual bool GetLocalSkeleton(std::vector<int16_t>& /*p_Out*/) { return false; }
     // The partner's, whenever it changes (empty: not known).
@@ -69,11 +69,13 @@ public:
     virtual void ListNpcs(std::vector<NpcState>& p_Out) const = 0;
     virtual void SetNpcTransform(uint64_t p_Id, const Transform& p_Xf, std::optional<Quat> p_Root = {}) = 0;
     virtual void KillNpc(uint64_t p_Id) = 0;
-    virtual void ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<Transform>& /*p_Placement*/) {
+    // False while the actor is unavailable or the engine has yet to apply the result.
+    virtual bool ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<Transform>& /*p_Placement*/) {
         if (p_Dead)
             KillNpc(p_Id);
         else
             KnockOutNpc(p_Id);
+        return true;
     }
     // The game itself said the NPC was killed here, a moment ago (its Kill event). A world that
     // can't tell says yes.
@@ -104,7 +106,8 @@ public:
     virtual void ResetItems() {}
     // Body transitions are reliable. While held, rendered poses go on the avatar cadence.
     virtual void CollectBodyChanges(std::vector<BodyChange>& /*p_Changes*/, std::vector<BodyChange>& /*p_Held*/) {}
-    virtual bool GetLocalBodyPose(uint64_t /*p_Id*/, const Transform& /*p_Avatar*/, Pose& /*p_Pose*/) { return false; }
+    virtual bool GetLocalBodyPose(uint64_t /*p_Id*/, const Transform& /*p_Avatar*/, bool /*p_HaveGrip*/, Pose& /*p_Pose*/,
+        bool& /*p_AtGrip*/) { return false; }
     virtual void ApplyPeerBody(const BodyChange& /*p_Change*/) {}
     virtual void ShowPeerBody(const BodyChange& p_Change, const Transform& /*p_Avatar*/, const Pose& /*p_Pose*/) { ApplyPeerBody(p_Change); }
     virtual void ResetBodySync() {}
@@ -521,7 +524,11 @@ private:
     PoseBuffer m_RemotePose;
     std::optional<double> m_RemotePlaybackTime;
     std::optional<Transform> m_RemotePairedFrame;
-    std::optional<Transform> m_LocalPairedFrame;
+    std::optional<Transform> m_RemoteGripFrame;
+    Vec3 m_RemoteGripOffset;
+    double m_RemoteGripAt = -100.0;
+    Transform m_LocalAvatarFrame;
+    bool m_LocalGripSent = false;
     bool m_AvatarSentThisTick = false;
     Pose m_PoseScratch;
     uint64_t m_PosesReceived = 0;
@@ -531,7 +538,14 @@ private:
         uint8_t flags = 0;
 
         friend VictimMotion Lerp(const VictimMotion& a, const VictimMotion& b, float t) {
-            return { coop::Lerp(a.xf, b.xf, t), coop::Lerp(a.pose, b.pose, t), t < 1.f ? a.flags : b.flags };
+            VictimMotion s_Result { coop::Lerp(a.xf, b.xf, t), {}, t < 1.f ? a.flags : b.flags };
+            if (a.pose.rotations.empty())
+                s_Result.pose = b.pose;
+            else if (b.pose.rotations.empty())
+                s_Result.pose = a.pose;
+            else
+                s_Result.pose = coop::Lerp(a.pose, b.pose, t);
+            return s_Result;
         }
     };
     TimedBuffer<VictimMotion> m_VictimMotion;
@@ -559,7 +573,13 @@ private:
     std::unordered_map<uint64_t, bool> m_HostNpcAlive;      // host: last seen alive state
     std::unordered_map<uint64_t, NpcState> m_HostNpcs;      // client: latest host state
     std::unordered_set<uint64_t> m_HostDead;                // client: deaths announced by the host
-    struct NpcOutcome { uint32_t timeMs; double received; bool dead; std::optional<Transform> placement; };
+    struct NpcOutcome {
+        uint32_t timeMs;
+        double received;
+        bool dead;
+        std::optional<Transform> placement;
+        double retryAt = 0.0;
+    };
     MsgNpcDied MakeNpcOutcome(uint64_t p_Id, uint32_t p_TimeMs) const;
     std::unordered_map<uint64_t, NpcOutcome> m_NpcOutcomes;
     std::unordered_map<uint64_t, bool> m_ClientNpcAlive;    // client: last seen local alive state
@@ -590,7 +610,10 @@ private:
         std::optional<Quat> root;
 
         friend NpcMotion Lerp(const NpcMotion& a, const NpcMotion& b, float t) {
-            return { coop::Lerp(a.xf, b.xf, t), a.root && b.root ? std::optional(Nlerp(*a.root, *b.root, t)) : t < 0.5f ? a.root : b.root };
+            NpcMotion s_Result { coop::Lerp(a.xf, b.xf, t), {} };
+            if (a.root || b.root)
+                s_Result.root = Nlerp(a.root.value_or(a.xf.rot), b.root.value_or(b.xf.rot), t);
+            return s_Result;
         }
     };
     struct Puppet {
@@ -649,6 +672,16 @@ private:
     std::vector<ItemChange> m_ItemScratch;
     std::vector<BodyChange> m_BodyChanges;
     std::vector<BodyChange> m_HeldBodies;
+    struct BodyAnimation {
+        Pose pose;
+        bool atGrip = false;
+
+        friend BodyAnimation Lerp(const BodyAnimation& a, const BodyAnimation& b, float t) {
+            if (a.atGrip != b.atGrip)
+                return t < 1.f ? a : b;
+            return { coop::Lerp(a.pose, b.pose, t), a.atGrip };
+        }
+    };
     struct PeerBodyPhase {
         BodyChange change;
         uint32_t sequence;
@@ -658,11 +691,11 @@ private:
         double lastPose = -100.0;
         bool applied = false;
         TimedBuffer<Transform> motion { 0.1, 24 };
-        PoseBuffer poses { 0.1, 24 };
+        TimedBuffer<BodyAnimation> poses { 0.1, 24 };
     };
     std::unordered_map<uint64_t, std::deque<PeerBodyPhase>> m_PeerBodies;
     std::unordered_map<uint64_t, uint32_t> m_SentBodyPhases;
-    Pose m_BodyPoseScratch;
+    BodyAnimation m_BodyAnimationScratch;
     uint32_t m_NextBodySequence = 0;
     MsgAlerts m_AlertSend;
     double m_NextAlertSend = 0.0;

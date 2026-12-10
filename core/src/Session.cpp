@@ -209,6 +209,7 @@ void Session::ResetSceneState() {
     m_WasSynced = false;
     m_RemoteAvatar.Clear();
     m_RemotePlaybackTime.reset();
+    m_RemoteGripAt = -100.0;
     m_RemotePose.Clear();
     ResetVictim();
     m_HostNpcAlive.clear();
@@ -537,6 +538,7 @@ void Session::Tick(double p_Now, float p_Dt) {
         UpdateSkeleton(p_Now);
         UpdateAvatar(p_Now);
         UpdateNpcOutcomes(p_Now);
+        UpdateBodies(p_Now);
         UpdateItems();
         UpdateAlerts(p_Now);
         UpdateSharedNpcs(p_Now);
@@ -557,8 +559,6 @@ void Session::Tick(double p_Now, float p_Dt) {
 
             m_NpcScanDt = 0.f;
         }
-
-        UpdateBodies(p_Now);
     }
 
     FlushTo(p_Now);
@@ -842,8 +842,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                     m_VictimId = s_Victim.id;
                 }
 
-                if (!s_Victim.body.pose.rotations.empty())
-                    m_VictimMotion.Push(p_Now, s_Victim.body.timeMs, { s_Victim.xf, std::move(s_Victim.body.pose), s_Victim.flags });
+                m_VictimMotion.Push(p_Now, s_Victim.body.timeMs, { s_Victim.xf, std::move(s_Victim.body.pose), s_Victim.flags });
                 m_VictimLastReceive = p_Now;
 
                 // The client's 47 on a standing NPC: the client's game runs it (unless our 47 is
@@ -1036,7 +1035,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             s_Puppet.pose.Push(p_Now, s_Pose.timeMs, s_Decoded);
             s_Puppet.lastPose = p_Now;
             if (!s_Puppet.hasMotionTime || static_cast<int32_t>(s_Pose.timeMs - s_Puppet.motionTimeMs) > 0) {
-                s_Puppet.latest = { s_Pose.xf, s_Decoded.rotations.empty() ? std::nullopt : std::optional(s_Decoded.rotations.front()) };
+                s_Puppet.latest = { s_Pose.xf, s_Decoded.rotations.empty() ? std::nullopt : std::optional(PoseRootInWorld(s_Pose.xf, s_Decoded).rot) };
                 s_Puppet.motion.Push(p_Now, s_Pose.timeMs, s_Puppet.latest);
                 s_Puppet.motionTimeMs = s_Pose.timeMs;
                 s_Puppet.hasMotionTime = true;
@@ -1064,8 +1063,9 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 !IsSynced())
                 break;
 
-            // Only kill NPCs we know are alive; the death is then announced back by UpdateNpcsHost.
-            if (const auto s_It = m_HostNpcAlive.find(s_Request.id); s_It != m_HostNpcAlive.end() && s_It->second) {
+            // An identified paired victim can finish before the host's first scan of that actor.
+            const auto s_It = m_HostNpcAlive.find(s_Request.id);
+            if ((s_It != m_HostNpcAlive.end() && s_It->second) || (s_Request.placement && s_It == m_HostNpcAlive.end())) {
                 Log(LogLevel::Debug, "npc", "client killed %016llx: killed here too", static_cast<unsigned long long>(s_Request.id));
                 QueueNpcOutcome(s_Request, true, p_Now);
             }
@@ -1340,6 +1340,7 @@ void Session::OnSyncChanged(bool p_Synced) {
 
     m_RemoteAvatar.Clear();
     m_RemotePlaybackTime.reset();
+    m_RemoteGripAt = -100.0;
     m_RemotePose.Clear();
     ResetVictim();
     m_NpcOutcomes.clear();
@@ -1403,8 +1404,9 @@ void Session::UpdateSkeleton(double p_Now) {
 
 void Session::UpdateAvatar(double p_Now) {
     m_AvatarSentThisTick = false;
-    m_LocalPairedFrame.reset();
+    m_LocalGripSent = false;
     m_RemotePairedFrame.reset();
+    m_RemoteGripFrame.reset();
     if (!IsSynced())
         return;
 
@@ -1416,37 +1418,41 @@ void Session::UpdateAvatar(double p_Now) {
         if (m_World.GetLocalAvatar(s_State.xf)) {
             m_AvatarSentThisTick = true;
             s_State.equipment = m_World.GetLocalEquipment(s_State.xf);
-            m_Conn->SendUnreliable(MsgType::AvatarState, Encode(s_State));
 
             // The pose goes with the same timestamp, so both play back in step.
             MsgPose s_Pose;
             s_Pose.epoch = m_Epoch;
             s_Pose.timeMs = s_State.timeMs;
 
-            if (m_World.GetLocalPose(s_State.xf, s_Pose.pose) && !s_Pose.pose.rotations.empty()) {
-                m_Conn->SendUnreliable(MsgType::Pose, Encode(s_Pose));
-                m_LocalPairedFrame = PoseRootInWorld(s_State.xf, s_Pose.pose);
+            const bool s_HavePose = m_World.GetLocalPose(s_State.xf, s_Pose.pose, s_State.gripOffset) && !s_Pose.pose.rotations.empty();
+            if (s_HavePose) {
+                const auto s_Root = PoseRootInWorld(s_State.xf, s_Pose.pose);
+                if (Distance(s_State.xf.pos, s_Root.pos) <= 10.f) {
+                    s_State.animatedRoot = s_Root;
+                    m_LocalGripSent = s_State.gripOffset.has_value();
+                }
             }
+            m_Conn->SendUnreliable(MsgType::AvatarState, Encode(s_State));
+            if (s_HavePose)
+                m_Conn->SendUnreliable(MsgType::Pose, Encode(s_Pose));
 
             m_VictimSend.body.epoch = m_Epoch;
             m_VictimSend.body.timeMs = s_State.timeMs;
 
-            const auto* s_Frame = m_LocalPairedFrame ? &*m_LocalPairedFrame : nullptr;
+            const auto* s_Frame = s_State.animatedRoot ? &*s_State.animatedRoot : &s_State.xf;
+            m_LocalAvatarFrame = *s_Frame;
             if (m_World.GetLocalVictim(s_Frame, m_VictimSend.id, m_VictimSend.xf, m_VictimSend.body.pose, m_VictimSend.flags)) {
                 m_Conn->SendUnreliable(MsgType::VictimPose, Encode(m_VictimSend));
 
-                // Standing (not yet down): ours to run while we are on it.
-                if ((m_VictimSend.flags & NpcFlag_Alive) && !(m_VictimSend.flags & NpcFlag_Pacified)) {
-                    const bool s_New = m_VictimSend.id != m_ContactId || !InContact(m_ContactId);
-                    m_ContactId = m_VictimSend.id;
-                    m_ContactUntil = p_Now + 1.5;
+                const bool s_Standing = (m_VictimSend.flags & NpcFlag_Alive) && !(m_VictimSend.flags & NpcFlag_Pacified);
+                const bool s_New = m_VictimSend.id != m_ContactId || p_Now >= m_ContactUntil;
+                if (s_New || s_Standing)
                     m_ContactPlacement = m_VictimSend.xf;
+                m_ContactId = m_VictimSend.id;
+                m_ContactUntil = p_Now + 1.5;
 
-                    if (s_New && m_Role == SessionRole::Client)
-                        ReconcilePuppets();
-                }
-                else if (m_VictimSend.id == m_ContactId)
-                    m_ContactUntil = p_Now + 1.5;
+                if (s_New && s_Standing && m_Role == SessionRole::Client)
+                    ReconcilePuppets();
             }
         }
 
@@ -1471,18 +1477,27 @@ void Session::UpdateAvatar(double p_Now) {
 
     const bool s_HaveAvatar = m_RemotePlaybackTime && m_RemoteAvatar.SampleAt(*m_RemotePlaybackTime, s_State);
     if (s_HaveAvatar) {
-        m_World.ShowRemoteAvatar(s_State.xf);
+        m_World.ShowRemoteAvatar(s_State.xf, s_State.animatedRoot);
         m_World.ShowRemoteEquipment(s_State.xf, s_State.equipment);
         m_RemoteAvatarShown = true;
 
-        if (m_RemotePose.SampleAt(*m_RemotePlaybackTime, m_PoseScratch) && !m_PoseScratch.rotations.empty()) {
+        if (m_RemotePose.SampleAt(*m_RemotePlaybackTime, m_PoseScratch) && !m_PoseScratch.rotations.empty())
             m_World.ShowRemotePose(m_PoseScratch);
-            m_RemotePairedFrame = PoseRootInWorld(s_State.xf, m_PoseScratch);
+
+        m_RemotePairedFrame = s_State.animatedRoot.value_or(s_State.xf);
+        if (s_State.gripOffset) {
+            m_RemoteGripOffset = *s_State.gripOffset;
+            m_RemoteGripAt = p_Now;
+        }
+        if (p_Now - m_RemoteGripAt <= 0.25) {
+            m_RemoteGripFrame = m_RemotePairedFrame;
+            m_RemoteGripFrame->pos = m_RemoteGripFrame->pos + Rotate(m_RemoteGripFrame->rot, m_RemoteGripOffset);
         }
     }
 
     // The partner's takedown victim, played back on the same delay as the partner.
-    if (m_VictimId != 0 && p_Now - m_VictimLastReceive > 0.6)
+    const double s_VictimHold = m_NpcOutcomes.contains(m_VictimId) ? 1.5 : 0.6;
+    if (m_VictimId != 0 && p_Now - m_VictimLastReceive > s_VictimHold)
         ResetVictim();
     else if (m_VictimId != 0 && m_RemotePairedFrame && m_VictimMotion.SampleAt(*m_RemotePlaybackTime, m_VictimScratch)) {
         m_World.ShowRemoteVictim(m_VictimId, m_VictimScratch.xf, *m_RemotePairedFrame, m_VictimScratch.pose, m_VictimScratch.flags);
@@ -1499,36 +1514,45 @@ MsgNpcDied Session::MakeNpcOutcome(uint64_t p_Id, uint32_t p_TimeMs) const {
 
 void Session::QueueNpcOutcome(const MsgNpcDied& p_Outcome, bool p_Dead, double p_Now) {
     const NpcOutcome s_Outcome { p_Outcome.timeMs, p_Now, p_Dead, p_Outcome.placement };
-    const auto [s_It, s_New] = m_NpcOutcomes.try_emplace(p_Outcome.id, s_Outcome);
-    if (!s_New && p_Dead && !s_It->second.dead)
-        s_It->second = s_Outcome;
+    if (const auto s_It = m_NpcOutcomes.find(p_Outcome.id); s_It != m_NpcOutcomes.end()) {
+        if (p_Dead && !s_It->second.dead)
+            s_It->second = s_Outcome;
+    }
+    else if (m_NpcOutcomes.size() < 4096)
+        m_NpcOutcomes.emplace(p_Outcome.id, s_Outcome);
 }
 
 void Session::UpdateNpcOutcomes(double p_Now) {
     for (auto s_It = m_NpcOutcomes.begin(); s_It != m_NpcOutcomes.end();) {
-        const auto [s_Time, s_Received, s_Dead, s_Placement] = s_It->second;
-        const bool s_Ready = m_RemotePlaybackTime && *m_RemotePlaybackTime >= UnwrapSenderTime(s_Time / 1000.0, *m_RemotePlaybackTime);
-        const bool s_PairedHere = s_It->first == m_World.LocalPairedNpc();
-        if ((!s_Ready && p_Now - s_Received < m_Config.interpolationMax + 0.15) || s_PairedHere) {
+        const uint64_t s_Id = s_It->first;
+        auto& s_Outcome = s_It->second;
+        const double s_Age = p_Now - s_Outcome.received;
+        const bool s_Ready = m_RemotePlaybackTime &&
+            *m_RemotePlaybackTime >= UnwrapSenderTime(s_Outcome.timeMs / 1000.0, *m_RemotePlaybackTime);
+        if (p_Now < s_Outcome.retryAt || (!s_Ready && s_Age < m_Config.interpolationMax + 0.15) || s_Id == m_World.LocalPairedNpc()) {
             ++s_It;
             continue;
         }
 
-        const uint64_t s_Id = s_It->first;
-        s_It = m_NpcOutcomes.erase(s_It);
         m_World.ClearNpcPose(s_Id);
         if (m_Puppeted.erase(s_Id))
             m_World.SetNpcPuppet(s_Id, false);
         m_Puppets.erase(s_Id);
 
-        if (s_Dead) {
-            if (m_Role == SessionRole::Client)
-                m_HostDead.insert(s_Id);
-            if (m_Role == SessionRole::Host || s_Placement)
-                m_World.ApplyNpcOutcome(s_Id, true, s_Placement);
+        const bool s_Done = (!s_Outcome.dead && m_KnownDown.contains(s_Id)) ||
+            m_World.ApplyNpcOutcome(s_Id, s_Outcome.dead, s_Outcome.placement);
+        if (!s_Done) {
+            // NPCs can activate long after the packet arrived. Keep the outcome for this scene.
+            s_Outcome.retryAt = p_Now + (s_Age < 2.0 ? 0.1 : 0.5);
+            ++s_It;
+            continue;
         }
-        else if (m_KnownDown.insert(s_Id).second)
-            m_World.ApplyNpcOutcome(s_Id, false, s_Placement);
+        if (s_Outcome.dead && m_Role == SessionRole::Client)
+            m_HostDead.insert(s_Id);
+        if (!s_Outcome.dead)
+            m_KnownDown.insert(s_Id);
+
+        s_It = m_NpcOutcomes.erase(s_It);
         if (m_VictimId == s_Id)
             ResetVictim();
         m_NpcCacheValid = false;
@@ -1583,8 +1607,11 @@ void Session::UpdateBodies(double p_Now) {
             s_Phase->second = s_SendTransition(s_Held);
 
         MsgBody s_Frame { m_Epoch, s_Phase->second, s_Held, s_TimeMs, MsgBody::Motion };
-        if (!m_LocalPairedFrame || !m_World.GetLocalBodyPose(s_Held.id, *m_LocalPairedFrame, s_Frame.pose))
+        const bool s_UseGrip = s_Held.phase == BodyPhase::Dragging && m_LocalGripSent;
+        if (!m_World.GetLocalBodyPose(s_Held.id, m_LocalAvatarFrame, s_UseGrip, s_Frame.pose, s_Frame.atGrip)) {
             s_Frame.pose = {};
+            s_Frame.atGrip = false;
+        }
         m_Conn->SendUnreliable(MsgType::Body, Encode(s_Frame));
     }
 }
@@ -1610,7 +1637,7 @@ void Session::ReceiveBody(const MsgBody& p_Body, double p_Now) {
             s_Phase.motion.Push(p_Now, p_Body.timeMs, s_Change.xf);
             s_Phase.lastMotion = p_Now;
             if (!p_Body.pose.rotations.empty()) {
-                s_Phase.poses.Push(p_Now, p_Body.timeMs, p_Body.pose);
+                s_Phase.poses.Push(p_Now, p_Body.timeMs, { p_Body.pose, p_Body.atGrip });
                 s_Phase.lastPose = p_Now;
             }
             break;
@@ -1662,9 +1689,16 @@ void Session::PlayPeerBodies(double p_Now) {
             auto s_Change = s_Phase.change;
             if (m_RemotePlaybackTime && p_Now - s_Phase.lastMotion <= 0.75 &&
                 s_Phase.motion.SampleAt(*m_RemotePlaybackTime, s_Change.xf)) {
-                if (!m_RemotePairedFrame || p_Now - s_Phase.lastPose > 0.75 || !s_Phase.poses.SampleAt(*m_RemotePlaybackTime, m_BodyPoseScratch))
-                    m_BodyPoseScratch = {};
-                m_World.ShowPeerBody(s_Change, m_RemotePairedFrame.value_or(Transform {}), m_BodyPoseScratch);
+                if (p_Now - s_Phase.lastPose > 0.75 || !s_Phase.poses.SampleAt(*m_RemotePlaybackTime, m_BodyAnimationScratch)) {
+                    m_World.ShowPeerBody(s_Change, {}, {});
+                }
+                else {
+                    const auto& s_Frame = m_BodyAnimationScratch.atGrip ? m_RemoteGripFrame : m_RemotePairedFrame;
+                    if (s_Frame)
+                        m_World.ShowPeerBody(s_Change, *s_Frame, m_BodyAnimationScratch.pose);
+                    else
+                        m_World.ApplyPeerBody(s_Change);
+                }
             }
             break;
         }
@@ -1704,12 +1738,13 @@ static bool KnockedOut(const NpcState& p_Npc) { return p_Npc.Alive() && (p_Npc.f
 bool Session::MayTellDeath(uint64_t p_Id, bool p_FirstSight, double p_Now, uint8_t p_Ours, bool& p_Decided) {
     p_Decided = false;
     const double s_Since = m_DeadSince.try_emplace(p_Id, p_Now).first->second;
-    const double s_Confirm = p_FirstSight || m_KnownDown.count(p_Id) ? m_Config.deathConfirmDown : m_Config.deathConfirm;
+    const bool s_Paired = p_Id == m_ContactId && p_Now < m_ContactUntil && m_ContactPlacement;
+    const double s_Confirm = !s_Paired && (p_FirstSight || m_KnownDown.count(p_Id)) ? m_Config.deathConfirmDown : m_Config.deathConfirm;
 
     if (p_Now - s_Since < s_Confirm)
         return false;
 
-    const bool s_Ours = OwnerOf(p_Id) == p_Ours;
+    const bool s_Ours = OwnerOf(p_Id) == p_Ours || s_Paired;
 
     if (s_Ours || m_World.KilledHere(p_Id)) {
         p_Decided = true;
@@ -1778,13 +1813,15 @@ void Session::UpdateNpcsClient(float p_Dt) {
         }
         else {
             const auto s_Prev = m_ClientNpcAlive.find(s_Npc.id);
+            const bool s_FirstSight = s_Prev == m_ClientNpcAlive.end();
+            const bool s_Paired = s_Npc.id == m_ContactId && m_TickNow < m_ContactUntil && m_ContactPlacement;
 
             // Killed here: ask the host, who owns NPCs, to make it official (once it is ours to
             // tell: see MayTellDeath).
-            if (s_Prev != m_ClientNpcAlive.end() && s_Prev->second && !s_Alive) {
+            if (!s_Alive && (s_FirstSight ? s_Paired : s_Prev->second)) {
                 bool s_Decided = false;
 
-                if (MayTellDeath(s_Npc.id, false, m_TickNow, NpcOwner_Client, s_Decided) && m_KillRequested.insert(s_Npc.id).second)
+                if (MayTellDeath(s_Npc.id, s_FirstSight, m_TickNow, NpcOwner_Client, s_Decided) && m_KillRequested.insert(s_Npc.id).second)
                     m_Conn->SendReliable(MsgType::NpcKillRequest, Encode(MakeNpcOutcome(s_Npc.id, s_Time)));
 
                 if (!s_Decided)

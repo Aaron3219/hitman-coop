@@ -1,5 +1,6 @@
 #include "PoseHook.h"
 #include "CrashGuards.h"
+#include "RigScan.h"
 #include <unordered_map>
 
 #include <Windows.h>
@@ -25,6 +26,7 @@ struct PoseSample {
     std::vector<PoseHook::Bone> bones;
     float world[16] {};
     uint64_t capturedAt = 0;
+    uint64_t frame = 0;
     bool final = false;
 };
 
@@ -39,8 +41,14 @@ std::atomic<void*> g_BodySource { nullptr };
 std::atomic<void*> g_AvatarAnimator { nullptr };
 std::atomic<void*> g_FinalTarget { nullptr };
 std::atomic<uint32_t> g_FinalTargetCount { 0 };
-PoseSample g_AvatarSample;
-PoseSample g_BodySample;
+std::atomic<uint64_t> g_Frame { 1 };
+std::array<PoseSample, 2> g_AvatarSamples;
+std::array<PoseSample, 2> g_BodySamples;
+std::vector<int32_t> g_GripParents;
+std::array<int32_t, 2> g_Hands { -1, -1 };
+const void* g_BodyRigAnimator = nullptr;
+size_t g_BodyRigBones = 0;
+std::vector<int32_t> g_BodyParents;
 std::atomic<int> g_BodyWorldLayout { 0 };
 struct BodyPlayback {
     std::vector<PoseHook::Bone> bones;
@@ -196,12 +204,30 @@ void CapturePose(PoseSample& p_Sample, const PoseHook::Bone* p_Bones, uint32_t p
     p_Sample.final = p_Final;
 }
 
-bool PoseInFrame(const PoseSample& p_Sample, const coop::Transform& p_Frame, std::vector<PoseHook::Bone>& p_Out) {
+void CaptureAttachmentPose(std::array<PoseSample, 2>& p_Samples, const PoseHook::Bone* p_Bones, uint32_t p_Count,
+    const void* p_World, bool p_Final) {
+    const uint64_t s_Frame = g_Frame.load(std::memory_order_relaxed);
+    auto& s_Latest = p_Samples.front();
+    if (s_Latest.frame == s_Frame && s_Latest.capturedAt && s_Latest.final && !p_Final)
+        return;
+    float s_World[16];
+    if (!p_World || !PeekWorld(p_World, s_World))
+        return;
+    if (s_Latest.frame != s_Frame)
+        std::swap(p_Samples[0], p_Samples[1]);
+    s_Latest.bones.assign(p_Bones, p_Bones + p_Count);
+    std::memcpy(s_Latest.world, s_World, sizeof(s_World));
+    s_Latest.capturedAt = GetTickCount64();
+    s_Latest.frame = s_Frame;
+    s_Latest.final = p_Final;
+}
+
+bool SampleWorldRoot(const PoseSample& p_Sample, const coop::Vec3& p_Near, coop::Transform& p_Out) {
     using namespace DirectX;
     if (p_Sample.bones.size() < 2 || !p_Sample.capturedAt || GetTickCount64() - p_Sample.capturedAt > 150)
         return false;
 
-    const float s_Pos[] { p_Frame.pos.x, p_Frame.pos.y, p_Frame.pos.z };
+    const float s_Pos[] { p_Near.x, p_Near.y, p_Near.z };
     float s_Rows[4][3];
     if (!WorldRows(p_Sample.world, s_Pos, s_Rows, true, p_Sample.final ? g_BodyWorldLayout : g_PinLayout))
         return false;
@@ -215,19 +241,75 @@ bool PoseInFrame(const PoseSample& p_Sample, const coop::Transform& p_Frame, std
 
     XMMATRIX s_From = XMMatrixRotationQuaternion(XMQuaternionNormalize(s_Bone));
     s_From.r[3] = XMVectorSet(s_Root.pos[0], s_Root.pos[1], s_Root.pos[2], 1.f);
-    const auto& s_Rot = p_Frame.rot;
-    XMMATRIX s_Frame = XMMatrixRotationQuaternion(XMQuaternionNormalize(XMVectorSet(s_Rot.x, s_Rot.y, s_Rot.z, s_Rot.w)));
-    s_Frame.r[3] = XMVectorSet(s_Pos[0], s_Pos[1], s_Pos[2], 1.f);
-    const XMMATRIX s_Converted = s_From * WorldMatrix(s_Rows) * XMMatrixInverse(nullptr, s_Frame);
-    XMFLOAT4 s_NewRot;
-    XMStoreFloat4(&s_NewRot, XMQuaternionNormalize(XMQuaternionRotationMatrix(s_Converted)));
-    const float s_New[] { s_NewRot.x, s_NewRot.y, s_NewRot.z, s_NewRot.w };
-    p_Out = p_Sample.bones;
-    WriteRotation(p_Out.front(), s_New);
-    p_Out.front().pos[0] = XMVectorGetX(s_Converted.r[3]);
-    p_Out.front().pos[1] = XMVectorGetY(s_Converted.r[3]);
-    p_Out.front().pos[2] = XMVectorGetZ(s_Converted.r[3]);
+    const XMMATRIX s_WorldRoot = s_From * WorldMatrix(s_Rows);
+    XMFLOAT4 s_WorldRotation;
+    XMStoreFloat4(&s_WorldRotation, XMQuaternionNormalize(XMQuaternionRotationMatrix(s_WorldRoot)));
+    p_Out = { { XMVectorGetX(s_WorldRoot.r[3]), XMVectorGetY(s_WorldRoot.r[3]), XMVectorGetZ(s_WorldRoot.r[3]) },
+        { s_WorldRotation.x, s_WorldRotation.y, s_WorldRotation.z, s_WorldRotation.w } };
     return true;
+}
+
+void RootInFrame(const coop::Transform& p_Root, const coop::Transform& p_Frame, PoseHook::Bone& p_Out) {
+    const auto s_Inverse = coop::Conjugate(p_Frame.rot);
+    const auto s_Rot = coop::Normalize(coop::Multiply(s_Inverse, p_Root.rot));
+    const auto s_At = coop::Rotate(s_Inverse, p_Root.pos - p_Frame.pos);
+    const float s_New[] { s_Rot.x, s_Rot.y, s_Rot.z, s_Rot.w };
+    WriteRotation(p_Out, s_New);
+    p_Out.pos[0] = s_At.x;
+    p_Out.pos[1] = s_At.y;
+    p_Out.pos[2] = s_At.z;
+}
+
+bool PoseInFrame(const PoseSample& p_Sample, const coop::Transform& p_Frame, std::vector<PoseHook::Bone>& p_Out) {
+    coop::Transform s_Root;
+    if (!SampleWorldRoot(p_Sample, p_Frame.pos, s_Root))
+        return false;
+    p_Out = p_Sample.bones;
+    RootInFrame(s_Root, p_Frame, p_Out.front());
+    return true;
+}
+
+// Walking the parent chain gives the joint position in the evaluated root's space.
+std::optional<coop::Vec3> BoneOffset(const PoseSample& p_Sample, const std::vector<int32_t>& p_Parents, int32_t p_Bone) {
+    if (p_Sample.bones.size() != p_Parents.size() || p_Bone <= 0 || static_cast<size_t>(p_Bone) >= p_Parents.size())
+        return std::nullopt;
+    coop::Vec3 s_At {};
+    for (int32_t i = p_Bone; i > 0;) {
+        const auto& s_Bone = p_Sample.bones[i];
+        const coop::Quat s_Rotation { s_Bone.rot[0], s_Bone.rot[1], s_Bone.rot[2], s_Bone.rot[3] };
+        const float s_Length = coop::Dot(s_Rotation, s_Rotation);
+        const int32_t s_Parent = p_Parents[i];
+        if (s_Parent < 0 || s_Parent >= i || !std::isfinite(s_Length) || s_Length < 0.1f)
+            return std::nullopt;
+        s_At = coop::Rotate(coop::Normalize(s_Rotation), s_At) + coop::Vec3 { s_Bone.pos[0], s_Bone.pos[1], s_Bone.pos[2] };
+        i = s_Parent;
+    }
+    return coop::Length(s_At) <= 3.f ? std::optional(s_At) : std::nullopt;
+}
+
+std::optional<coop::Vec3> GripOffset(const PoseSample& p_Avatar) {
+    const auto s_Left = BoneOffset(p_Avatar, g_GripParents, g_Hands[0]);
+    const auto s_Right = BoneOffset(p_Avatar, g_GripParents, g_Hands[1]);
+    return s_Left && s_Right ? std::optional((*s_Left + *s_Right) * 0.5f) : std::nullopt;
+}
+
+void AnchorGrabbedLimb(const PoseSample& p_Body, const void* p_RigAnimator, int32_t p_GripBone, PoseHook::Bone& p_Root) {
+    if (!p_RigAnimator || p_GripBone < 0)
+        return;
+    if (p_RigAnimator != g_BodyRigAnimator || p_Body.bones.size() != g_BodyRigBones) {
+        g_BodyRigAnimator = p_RigAnimator;
+        g_BodyRigBones = p_Body.bones.size();
+        auto s_Rig = RigScan::FindParents(p_RigAnimator, g_BodyRigBones, 0);
+        g_BodyParents = s_Rig.empty() ? std::vector<int32_t> {} : std::move(s_Rig.front().parents);
+    }
+    if (const auto s_Joint = BoneOffset(p_Body, g_BodyParents, p_GripBone)) {
+        const coop::Quat s_Rot { p_Root.rot[0], p_Root.rot[1], p_Root.rot[2], p_Root.rot[3] };
+        const auto s_Offset = coop::Rotate(s_Rot, *s_Joint);
+        // The root moves opposite the joint offset so the grabbed limb stays at the grip.
+        p_Root.pos[0] = -s_Offset.x;
+        p_Root.pos[1] = -s_Offset.y;
+        p_Root.pos[2] = -s_Offset.z;
+    }
 }
 
 void CaptureRoot(void* p_Animator, const PoseHook::Bone& p_Root, const void* p_World, bool p_Final) {
@@ -259,31 +341,31 @@ PoseHook::Pin MakePin(void* p_Animator, const coop::Transform& p_Frame) {
         { p_Frame.pos.x, p_Frame.pos.y, p_Frame.pos.z }, {} };
 }
 
-bool ApplyExtraPose(void* p_Animator, int p_Slot, PoseHook::Bone* p_Bones, uint32_t p_Count, const void* p_World,
+void ApplyExtraPose(void* p_Animator, int p_Slot, PoseHook::Bone* p_Bones, uint32_t p_Count, const void* p_World,
     std::atomic<int>& p_Layout, bool& p_Pinned) {
     if (p_Slot < 0 || p_Animator != g_Extras[p_Slot])
-        return false;
+        return;
     if (!g_ExtraNativeCount[p_Slot] || g_ExtraPoses[p_Slot].empty())
         g_ExtraNative[p_Slot].assign(p_Bones, p_Bones + p_Count);
     g_ExtraNativeCount[p_Slot] = p_Count;
 
     const auto& s_Pose = g_ExtraPoses[p_Slot];
-    if (s_Pose.size() != p_Count)
-        return false;
-    auto s_Root = s_Pose.front();
     const auto& s_Pin = g_ExtraPins[p_Slot];
+    if (s_Pose.empty() || (s_Pose.size() != p_Count && !s_Pin))
+        return;
+    auto s_Root = s_Pose.front();
     if (s_Pin) {
         if (!ApplyPin(s_Root, *s_Pin, p_World, p_Layout))
-            return false;
+            return;
         p_Pinned = false;
     }
-    for (uint32_t i = 0; i < p_Count; ++i) {
+    const uint32_t s_Copy = s_Pose.size() == p_Count ? p_Count : 1;
+    for (uint32_t i = 0; i < s_Copy; ++i) {
         const auto& s_From = i == 0 ? s_Root : s_Pose[i];
         WriteRotation(p_Bones[i], s_From.rot);
         if (i < 2)
             std::memcpy(p_Bones[i].pos, s_From.pos, sizeof(p_Bones[i].pos));
     }
-    return true;
 }
 
 // Moves the root bone so the skeleton stands where the pin says, whatever the character's own
@@ -303,7 +385,8 @@ bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_
     XMMATRIX s_Wanted = XMMatrixRotationQuaternion(XMQuaternionNormalize(XMVectorSet(p_Pin.rot[0], p_Pin.rot[1], p_Pin.rot[2], p_Pin.rot[3])));
     s_Wanted.r[3] = XMVectorSet(p_Pin.pos[0], p_Pin.pos[1], p_Pin.pos[2], 1.f);
     XMVECTOR s_Det;
-    const XMMATRIX s_Fix = XMMatrixMultiply(s_Wanted, XMMatrixInverse(&s_Det, s_Actual));
+    const XMMATRIX s_ToLocal = XMMatrixInverse(&s_Det, s_Actual);
+    const XMMATRIX s_Fix = s_Wanted * s_ToLocal;
 
     // How far off the character's own transform is: nothing to do when it is where it should be.
     const XMVECTOR s_FixRot = XMQuaternionNormalize(XMQuaternionRotationMatrix(s_Fix));
@@ -312,21 +395,26 @@ bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_
 
     if (!std::isfinite(s_Angle) || !std::isfinite(s_Off))
         return false;
-
-    if (p_Pin.animatedRoot) {
-        const auto& s_Root = *p_Pin.animatedRoot;
-        const float s_Rotation[] { s_Root.x, s_Root.y, s_Root.z, s_Root.w };
-        WriteRotation(p_Root, s_Rotation);
-    }
-
-    if (s_Angle < 0.004f && s_Off < 0.004f) {
+    const bool s_Aligned = s_Angle < 0.004f && s_Off < 0.004f;
+    if (s_Aligned && !p_Pin.worldRotation && !p_Pin.worldPosition) {
         g_PinAligned.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
     XMMATRIX s_Bone = XMMatrixRotationQuaternion(XMQuaternionNormalize(XMVectorSet(p_Root.rot[0], p_Root.rot[1], p_Root.rot[2], p_Root.rot[3])));
     s_Bone.r[3] = XMVectorSet(p_Root.pos[0], p_Root.pos[1], p_Root.pos[2], 1.f);
-    const XMMATRIX s_New = XMMatrixMultiply(s_Bone, s_Fix);
+    XMMATRIX s_Draw = s_Bone * s_Wanted;
+    if (p_Pin.worldRotation) {
+        const auto& s_Root = *p_Pin.worldRotation;
+        const auto s_Translation = s_Draw.r[3];
+        s_Draw = XMMatrixRotationQuaternion(XMQuaternionNormalize(XMVectorSet(s_Root.x, s_Root.y, s_Root.z, s_Root.w)));
+        s_Draw.r[3] = s_Translation;
+    }
+    if (p_Pin.worldPosition) {
+        const auto& s_Root = *p_Pin.worldPosition;
+        s_Draw.r[3] = XMVectorSet(s_Root.x, s_Root.y, s_Root.z, 1.f);
+    }
+    const XMMATRIX s_New = s_Draw * s_ToLocal;
     XMFLOAT4 s_Rot;
     XMStoreFloat4(&s_Rot, XMQuaternionNormalize(XMQuaternionRotationMatrix(s_New)));
     const float s_Q[4] = { s_Rot.x, s_Rot.y, s_Rot.z, s_Rot.w };
@@ -334,6 +422,10 @@ bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_
     p_Root.pos[0] = XMVectorGetX(s_New.r[3]);
     p_Root.pos[1] = XMVectorGetY(s_New.r[3]);
     p_Root.pos[2] = XMVectorGetZ(s_New.r[3]);
+    if (s_Aligned) {
+        g_PinAligned.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     g_PinCorrected.fetch_add(1, std::memory_order_relaxed);
 
     const float s_Degrees = s_Angle * 57.29578f;
@@ -357,8 +449,8 @@ bool ReadablePose(const uint8_t* p_Out, PoseHook::Bone*& p_Bones, uint32_t& p_Co
 void CaptureTarget(const PoseHook::Bone* p_Bones, uint32_t p_Count, const void* p_World, std::atomic<int>& p_Layout);
 
 void ApplyTargetPose(PoseHook::Bone* p_Bones, uint32_t p_Count, const void* p_World, const PoseHook::Pin* p_Pin,
-    std::atomic<int>& p_Layout) {
-    if (g_HasTargetPose) {
+    std::atomic<int>& p_Layout, bool p_CopyPose = true) {
+    if (p_CopyPose && g_HasTargetPose) {
         const uint32_t s_Copy = g_TargetMap.empty() ? std::min<uint32_t>(p_Count, static_cast<uint32_t>(g_TargetPose.size()))
                                                     : std::min<uint32_t>(p_Count, static_cast<uint32_t>(g_TargetMap.size()));
         for (uint32_t i = 0; i < s_Copy; ++i) {
@@ -401,8 +493,7 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
         std::lock_guard s_Lock(g_Mutex);
         if (p_This == g_FinalTarget) {
             g_FinalTargetCount = s_Count;
-            if (s_Count == g_TargetCount)
-                ApplyTargetPose(s_Bones, s_Count, p_World, s_Pinned ? &s_Pin : nullptr, g_BodyWorldLayout);
+            ApplyTargetPose(s_Bones, s_Count, p_World, s_Pinned ? &s_Pin : nullptr, g_BodyWorldLayout, s_Count == g_TargetCount);
         }
         return;
     }
@@ -414,8 +505,7 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
             CapturePose(g_SourcePoses[1], s_Bones, s_Count, p_World, true);
         if (s_Watched >= 0 && p_This == g_Watched[s_Watched])
             CapturePose(g_WatchedPoses[s_Watched], s_Bones, s_Count, p_World, true);
-        if (ApplyExtraPose(p_This, s_Extra, s_Bones, s_Count, p_World, g_BodyWorldLayout, s_Pinned))
-            s_Pin.animatedRoot.reset();
+        ApplyExtraPose(p_This, s_Extra, s_Bones, s_Count, p_World, g_BodyWorldLayout, s_Pinned);
     }
     if (s_Pinned)
         ApplyPin(s_Bones[0], s_Pin, p_World, g_BodyWorldLayout);
@@ -424,9 +514,9 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
 
     std::lock_guard s_Lock(g_BodyMutex);
     if (p_This == g_AvatarAnimator)
-        CapturePose(g_AvatarSample, s_Bones, s_Count, p_World, true);
+        CaptureAttachmentPose(g_AvatarSamples, s_Bones, s_Count, p_World, true);
     if (p_This == g_BodySource)
-        CapturePose(g_BodySample, s_Bones, s_Count, p_World, true);
+        CaptureAttachmentPose(g_BodySamples, s_Bones, s_Count, p_World, true);
 
     const auto s_Playback = g_BodyPlayback.find(p_This);
     if (s_Playback == g_BodyPlayback.end())
@@ -516,10 +606,13 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
 
         CapturePose(g_SourcePoses[s_Source], s_Bones, s_Count, p_World);
         g_SourceFresh[s_Source] = true;
+        if (s_Source == 0) {
+            std::lock_guard s_BodyLock(g_BodyMutex);
+            CaptureAttachmentPose(g_AvatarSamples, s_Bones, s_Count, p_World, false);
+        }
     }
 
-    if (ApplyExtraPose(p_This, s_Extra, s_Bones, s_Count, p_World, g_PinLayout, s_Pinned))
-        s_Pin.animatedRoot.reset();
+    ApplyExtraPose(p_This, s_Extra, s_Bones, s_Count, p_World, g_PinLayout, s_Pinned);
 
     // After the partner's pose is in: the whole skeleton as it stands in the partner's game.
     if (s_Pinned && !s_IsTarget)
@@ -530,7 +623,7 @@ void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint6
         g_TargetCount = s_Count;
         g_TargetNative.assign(s_Bones, s_Bones + s_Count);
         if (g_FinalTargetCount != s_Count)
-            ApplyTargetPose(s_Bones, s_Count, p_World, s_Pinned ? &s_Pin : nullptr, g_PinLayout);
+            ApplyTargetPose(s_Bones, s_Count, p_World, s_Pinned && !g_FinalTargetCount ? &s_Pin : nullptr, g_PinLayout);
     }
 }
 
@@ -635,7 +728,9 @@ void PoseHook::WatchBody(void* p_Animator) {
         return;
     std::lock_guard s_Lock(g_BodyMutex);
     g_BodySource = p_Animator;
-    g_BodySample.capturedAt = 0;
+    g_BodyRigAnimator = nullptr;
+    for (auto& s_Sample : g_BodySamples)
+        s_Sample.capturedAt = 0;
 }
 
 void PoseHook::WatchAvatar(void* p_Animator) {
@@ -643,15 +738,46 @@ void PoseHook::WatchAvatar(void* p_Animator) {
         return;
     std::lock_guard s_Lock(g_BodyMutex);
     g_AvatarAnimator = p_Animator;
-    g_AvatarSample.capturedAt = 0;
+    for (auto& s_Sample : g_AvatarSamples)
+        s_Sample.capturedAt = 0;
 }
 
-bool PoseHook::BodyPose(void* p_Animator, const coop::Transform& p_Frame, std::vector<Bone>& p_Out) {
-    if (!p_Animator)
+void PoseHook::AdvanceFrame() {
+    g_Frame.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PoseHook::SetGripRig(const std::vector<int16_t>& p_Parents, std::array<int32_t, 2> p_Hands) {
+    std::lock_guard s_Lock(g_BodyMutex);
+    g_GripParents.assign(p_Parents.begin(), p_Parents.end());
+    g_Hands = p_Hands;
+    for (auto& s_Hand : g_Hands)
+        if (s_Hand <= 0 || static_cast<size_t>(s_Hand) >= g_GripParents.size())
+            s_Hand = -1;
+}
+
+bool PoseHook::BodyPose(void* p_Animator, const void* p_RigAnimator, int32_t p_GripBone, const coop::Transform& p_Frame, bool p_HaveGrip,
+    std::vector<Bone>& p_Out, bool& p_AtGrip) {
+    std::lock_guard s_Lock(g_BodyMutex);
+    if (!p_Animator || g_BodySource != p_Animator)
         return false;
 
-    std::lock_guard s_Lock(g_BodyMutex);
-    return g_BodySource == p_Animator && PoseInFrame(g_BodySample, p_Frame, p_Out);
+    for (const auto& s_Body : g_BodySamples) {
+        for (const auto& s_Avatar : g_AvatarSamples) {
+            coop::Transform s_Attachment;
+            if (s_Body.frame != s_Avatar.frame || !SampleWorldRoot(s_Avatar, p_Frame.pos, s_Attachment))
+                continue;
+            const auto s_Grip = p_HaveGrip ? GripOffset(s_Avatar) : std::nullopt;
+            if (s_Grip)
+                s_Attachment.pos = s_Attachment.pos + coop::Rotate(s_Attachment.rot, *s_Grip);
+            if (PoseInFrame(s_Body, s_Attachment, p_Out)) {
+                p_AtGrip = s_Grip.has_value();
+                if (p_AtGrip)
+                    AnchorGrabbedLimb(s_Body, p_RigAnimator, p_GripBone, p_Out.front());
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void PoseHook::SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release) {
@@ -685,9 +811,12 @@ void PoseHook::ClearBodyPose(void* p_Animator) {
 void PoseHook::ClearBodyPoses() {
     std::lock_guard s_Lock(g_BodyMutex);
     g_AvatarAnimator = nullptr;
-    g_AvatarSample.capturedAt = 0;
     g_BodySource = nullptr;
-    g_BodySample.capturedAt = 0;
+    g_BodyRigAnimator = nullptr;
+    for (auto& s_Sample : g_AvatarSamples)
+        s_Sample.capturedAt = 0;
+    for (auto& s_Sample : g_BodySamples)
+        s_Sample.capturedAt = 0;
     g_BodyPlayback.clear();
     g_BodyPlaybackCount = 0;
 }
@@ -782,16 +911,31 @@ bool PoseHook::TakeSourcePose(std::vector<Bone>& p_Out, size_t p_Channel) {
     return true;
 }
 
-bool PoseHook::SourcePoseInFrame(const coop::Transform& p_Frame, std::vector<Bone>& p_Out, size_t p_Channel) {
+bool PoseHook::SourcePoseInFrame(const coop::Transform& p_Frame, std::vector<Bone>& p_Out, size_t p_Channel,
+    std::optional<coop::Vec3>* p_Grip) {
     if (p_Channel >= c_Channels)
         return false;
+    if (p_Grip)
+        p_Grip->reset();
+    std::optional<coop::Transform> s_FinalRoot;
     if (p_Channel == 0) {
         std::lock_guard s_Lock(g_BodyMutex);
-        if (g_AvatarSample.bones.size() == g_SourceCount && PoseInFrame(g_AvatarSample, p_Frame, p_Out))
+        const auto& s_Sample = g_AvatarSamples.front();
+        if (s_Sample.bones.size() == g_SourceCount && PoseInFrame(s_Sample, p_Frame, p_Out)) {
+            if (p_Grip)
+                *p_Grip = GripOffset(s_Sample);
             return true;
+        }
+        coop::Transform s_Root;
+        if (s_Sample.final && SampleWorldRoot(s_Sample, p_Frame.pos, s_Root))
+            s_FinalRoot = s_Root;
     }
     std::lock_guard s_Lock(g_Mutex);
-    return PoseInFrame(g_SourcePoses[p_Channel], p_Frame, p_Out);
+    if (!PoseInFrame(g_SourcePoses[p_Channel], p_Frame, p_Out))
+        return false;
+    if (s_FinalRoot)
+        RootInFrame(*s_FinalRoot, p_Frame, p_Out.front());
+    return true;
 }
 
 bool PoseHook::SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose, const coop::Transform* p_Frame) {
@@ -929,7 +1073,7 @@ void PoseHook::SetRootSources(const std::vector<void*>& p_Animators) {
     g_ReadRoots.store(!g_RootSources.empty(), std::memory_order_relaxed);
 }
 
-std::optional<coop::Quat> PoseHook::RootInFrame(void* p_Animator, const coop::Transform& p_Frame) {
+std::optional<coop::Quat> PoseHook::WorldRootRotation(void* p_Animator, const coop::Transform& p_Frame) {
     AnimatedRoot s_Root;
     {
         std::lock_guard s_Lock(g_RootMutex);
@@ -949,10 +1093,8 @@ std::optional<coop::Quat> PoseHook::RootInFrame(void* p_Animator, const coop::Tr
     if (!std::isfinite(XMVectorGetX(XMVector4LengthSq(s_Bone))) || XMVectorGetX(XMVector4LengthSq(s_Bone)) < 0.1f)
         return std::nullopt;
     const XMVECTOR s_Animated = XMQuaternionRotationMatrix(WorldMatrix(s_Rows));
-    const auto& s_Q = p_Frame.rot;
-    const XMVECTOR s_ToLocal = XMVectorSet(-s_Q.x, -s_Q.y, -s_Q.z, s_Q.w);
     XMFLOAT4 s_Result;
-    XMStoreFloat4(&s_Result, XMQuaternionNormalize(XMQuaternionMultiply(XMQuaternionMultiply(s_Bone, s_Animated), s_ToLocal)));
+    XMStoreFloat4(&s_Result, XMQuaternionNormalize(XMQuaternionMultiply(s_Bone, s_Animated)));
     return coop::Quat { s_Result.x, s_Result.y, s_Result.z, s_Result.w };
 }
 

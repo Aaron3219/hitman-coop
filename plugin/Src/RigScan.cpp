@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <set>
+#include <string_view>
 
 namespace {
 // Only plainly readable, committed pages. Reading a guard page this way silently clears its
@@ -134,6 +135,48 @@ std::vector<RigScan::Found> RigScan::FindParents(const void* p_Animator, size_t 
     }
 
     return s_Found;
+}
+
+std::array<int32_t, 2> RigScan::FindHands(const void* p_Animator, size_t p_Bones) {
+    std::array<int32_t, 2> s_Hands { -1, -1 };
+    // The same Morpheme rig name table the engine looks up for R_Hand and L_Hand.
+    // Its string order need not match pose order: the IDs are the bone indices.
+    struct Names {
+        uint32_t count;
+        uint32_t bytes;
+        uint64_t ids;
+        uint64_t offsets;
+        uint64_t strings;
+    } s_Names {};
+    uint64_t s_Rig = 0, s_Table = 0;
+    if (!p_Animator || !Read(reinterpret_cast<uintptr_t>(p_Animator) + 0x50, &s_Rig, sizeof(s_Rig)) ||
+        !LooksLikePointer(s_Rig) || !Read(s_Rig + 0x20, &s_Table, sizeof(s_Table)) || !LooksLikePointer(s_Table) ||
+        !Read(s_Table, &s_Names, sizeof(s_Names)) || !s_Names.count || s_Names.count > 1024 ||
+        !s_Names.bytes || s_Names.bytes > 65536 || !LooksLikePointer(s_Names.ids) || !LooksLikePointer(s_Names.offsets) ||
+        s_Names.strings < 0x10000 || s_Names.strings >= 0x00007FFFFFFFFFFFull)
+        return s_Hands;
+
+    std::vector<uint32_t> s_Ids(s_Names.count), s_Offsets(s_Names.count);
+    std::vector<char> s_Strings(s_Names.bytes);
+    if (!Read(s_Names.ids, s_Ids.data(), s_Ids.size() * sizeof(uint32_t)) ||
+        !Read(s_Names.offsets, s_Offsets.data(), s_Offsets.size() * sizeof(uint32_t)) ||
+        !Read(s_Names.strings, s_Strings.data(), s_Strings.size()))
+        return s_Hands;
+
+    for (size_t i = 0; i < s_Ids.size(); ++i) {
+        if (s_Offsets[i] >= s_Strings.size() || s_Ids[i] == 0 || s_Ids[i] >= p_Bones)
+            continue;
+        const char* s_Name = s_Strings.data() + s_Offsets[i];
+        const auto* s_End = static_cast<const char*>(std::memchr(s_Name, 0, s_Strings.size() - s_Offsets[i]));
+        if (!s_End)
+            continue;
+        const std::string_view s_Bone(s_Name, s_End);
+        if (s_Bone == "L_Hand" || s_Bone == "l_hand")
+            s_Hands[0] = static_cast<int32_t>(s_Ids[i]);
+        if (s_Bone == "R_Hand" || s_Bone == "r_hand")
+            s_Hands[1] = static_cast<int32_t>(s_Ids[i]);
+    }
+    return s_Hands;
 }
 
 std::string RigScan::Words(const void* p_At, size_t p_Size) {

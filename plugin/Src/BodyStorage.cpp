@@ -112,6 +112,61 @@ bool ReadVictim(ZHitman5* p_Player, const VictimMovement& p_Movement, ZActor*& p
     }
 }
 
+using CloseCombatOpponent = const TEntityRef<ZActor>* (*)(const void*);
+
+struct CloseCombat {
+    uint32_t movementOffset = 0;
+    uint8_t targetsOffset = 0;
+    CloseCombatOpponent opponent = nullptr;
+};
+
+CloseCombat ResolveCloseCombat() {
+    auto s_Construction = CrashGuards::FindAll(
+        "48 8D 55 ?? 48 89 45 ?? 48 8B CF E8 ?? ?? ?? ?? EB 03 49 8B C7 48 89 83 ?? ?? ?? ?? "
+        "66 44 89 7D ?? E8 ?? ?? ?? ?? 45 33 C9 4C 8D 45 ?? BA ?? ?? ?? ??");
+    const auto s_Constructor = CrashGuards::FindAll(
+        "45 33 C0 C7 41 20 FF FF FF FF 4C 89 41 30 48 8D 05 ?? ?? ?? ?? 48 89 01 4C 89 41 10 4C 89 41 18 "
+        "C7 41 08 FF FF FF FF 66 C7 41 0C 00 00 C7 41 24 01 00 00 00 C7 41 28 10 00 00 00");
+    const auto s_Selection = CrashGuards::FindAll(
+        "48 8B 4F ?? 44 88 BF ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 4F 38 48 8B D8 48 8B 91 ?? ?? ?? ?? "
+        "48 8B 8A ?? ?? ?? ?? 48 8B 82 ?? ?? ?? ?? 48 89 4C 24 30 48 89 44 24 38 48 85 DB");
+    const auto s_Selector = CrashGuards::FindAll(
+        "48 8B D1 33 C9 44 8B C1 4C 8B 4A 38 4D 85 C9 74 ?? 38 4A 78 75 ?? 38 4A 79 48 8D 42 30");
+    if (s_Constructor.size() != 1 || s_Selection.size() != 1 || s_Selector.size() != 1 ||
+        CallTarget(s_Selection.front() + 11) != s_Selector.front())
+        return {};
+    std::erase_if(s_Construction, [&](uintptr_t p_Site) { return CallTarget(p_Site + 11) != s_Constructor.front(); });
+    if (s_Construction.size() != 1)
+        return {};
+
+    CloseCombat s_Lookup;
+    std::memcpy(&s_Lookup.movementOffset, reinterpret_cast<const void*>(s_Construction.front() + 24), sizeof(uint32_t));
+    s_Lookup.targetsOffset = *reinterpret_cast<const uint8_t*>(s_Selection.front() + 3);
+    if (!s_Lookup.movementOffset || s_Lookup.movementOffset >= 0x1238 || s_Lookup.movementOffset % alignof(void*) ||
+        s_Lookup.targetsOffset < 0x48 || s_Lookup.targetsOffset >= 0x80 || s_Lookup.targetsOffset % alignof(void*))
+        return {};
+
+    s_Lookup.opponent = reinterpret_cast<CloseCombatOpponent>(s_Selector.front());
+    return s_Lookup;
+}
+
+ZActor* ReadCloseCombatOpponent(ZHitman5* p_Player, const CloseCombat& p_Combat) noexcept {
+    if (!p_Combat.opponent)
+        return nullptr;
+    __try {
+        const auto* s_Move = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(p_Player) + p_Combat.movementOffset);
+        if (!s_Move || *reinterpret_cast<const ZHitman5* const*>(s_Move + 0x38) != p_Player ||
+            *reinterpret_cast<const EBaseMovementType*>(s_Move + 0x28) != EBaseMovementType::eMovementCloseCombat)
+            return nullptr;
+        const auto* s_Targets = *reinterpret_cast<const void* const*>(s_Move + p_Combat.targetsOffset);
+        const auto* s_Target = s_Targets ? p_Combat.opponent(s_Targets) : nullptr;
+        return s_Target && s_Target->m_entityRef ? s_Target->m_pInterfaceRef : nullptr;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
 bool ReadPlayerBody(PlayerBody p_Read, ZHitman5* p_Player, ZActor*& p_Body) noexcept {
     __try {
         TEntityRef<ZActor> s_Target;
@@ -121,6 +176,23 @@ bool ReadPlayerBody(PlayerBody p_Read, ZHitman5* p_Player, ZActor*& p_Body) noex
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
+    }
+}
+
+int32_t ReadDragGrip(const ZActor* p_Body, uint32_t p_Offset) noexcept {
+    __try {
+        const auto* s_Constraint = reinterpret_cast<const uint8_t*>(p_Body->m_pRagdollHandler);
+        if (!s_Constraint || !*reinterpret_cast<void* const*>(s_Constraint + p_Offset))
+            return -1;
+
+        const auto s_Limb = *reinterpret_cast<const BoneId_Enum*>(s_Constraint + p_Offset + 12);
+        using Bone = BoneId_Enum;
+        if (s_Limb == Bone::LEFT_HAND || s_Limb == Bone::RIGHT_HAND || s_Limb == Bone::LEFT_FOOT || s_Limb == Bone::RIGHT_FOOT)
+            return *reinterpret_cast<const int32_t*>(s_Constraint + p_Offset + 8);
+        return -1;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
     }
 }
 
@@ -232,6 +304,29 @@ bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, 
     return s_Read && ReadPlayerBody(s_Read, p_Player, p_Body) && (p_ActiveMovements || p_Body);
 }
 
+int32_t BodyStorage::DragGripBone(const ZActor* p_Body) {
+    if (!p_Body)
+        return -1;
+
+    static const uint32_t s_Offset = [] {
+        // The native ragdoll drag setup stores the constraint, its mapped rig index and its named bone ID.
+        const auto s_Sites = CrashGuards::FindAll(
+            "48 89 83 ?? ?? ?? ?? 48 85 C0 74 ?? 89 BB ?? ?? ?? ?? 44 89 BB ?? ?? ?? ?? "
+            "48 8B 05 ?? ?? ?? ?? 48 89 83 ?? ?? ?? ?? 83 FE 02");
+        if (s_Sites.size() != 1)
+            return uint32_t { 0 };
+
+        const auto* s_Code = reinterpret_cast<const uint8_t*>(s_Sites.front());
+        uint32_t s_Constraint = 0, s_RigIndex = 0, s_BoneId = 0;
+        std::memcpy(&s_Constraint, s_Code + 3, sizeof(s_Constraint));
+        std::memcpy(&s_RigIndex, s_Code + 14, sizeof(s_RigIndex));
+        std::memcpy(&s_BoneId, s_Code + 21, sizeof(s_BoneId));
+        return s_Constraint >= 0x20 && s_Constraint < 0x180 && s_Constraint % alignof(void*) == 0 &&
+            s_RigIndex == s_Constraint + 8 && s_BoneId == s_Constraint + 12 ? s_Constraint : 0;
+    }();
+    return s_Offset ? ReadDragGrip(p_Body, s_Offset) : -1;
+}
+
 ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMovements) {
     if (!p_Player || !p_ActiveMovements)
         return nullptr;
@@ -262,6 +357,11 @@ ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMoveme
         if ((p_ActiveMovements & (uint64_t { 1 } << static_cast<unsigned>(s_Move.type))) &&
             ReadVictim(p_Player, s_Move, s_Victim) && s_Victim)
             return s_Victim;
+    }
+    if (p_ActiveMovements & (uint64_t { 1 } << static_cast<unsigned>(Move::eMovementCloseCombat))) {
+        // Front-facing takedowns and combat use the opponent selected by the combat movement.
+        static const auto s_Combat = ResolveCloseCombat();
+        return ReadCloseCombatOpponent(p_Player, s_Combat);
     }
     return nullptr;
 }

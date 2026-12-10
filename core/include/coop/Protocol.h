@@ -24,7 +24,8 @@ namespace coop {
 // 30: a fresh connection ID accompanies each session packet.
 // 31: visible equipment is sampled with the avatar and carries the model's relative transform.
 // 32: body transitions and skeleton samples play on the avatar's timeline.
-constexpr uint32_t kProtocolVersion = 34;
+// 35: animated roots in world space, and held body poses relative to the avatar's grip.
+constexpr uint32_t kProtocolVersion = 35;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -131,7 +132,7 @@ struct NpcState {
     uint8_t flags = 0;
     uint8_t tension = 0; // its own alert level (EGameTension) in the lister's game; not sent
     uint32_t authority = 0;
-    Quat rootRotation;
+    Quat rootRotation; // world-space rotation of the evaluated skeleton root
 
     bool Alive() const { return (flags & NpcFlag_Alive) != 0; }
 };
@@ -211,6 +212,8 @@ struct MsgAvatarState {
     uint32_t timeMs = 0; // sender clock
     Transform xf;
     Equipment equipment;
+    std::optional<Transform> animatedRoot; // the visible root in world space, sampled with xf
+    std::optional<Vec3> gripOffset;        // grip in animatedRoot's space
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
@@ -348,7 +351,8 @@ struct MsgBody {
     BodyChange change;
     uint32_t timeMs = 0;
     enum Update : uint8_t { Transition, Motion, Snapshot } update = Transition;
-    Pose pose; // motion only, with the final skeleton root relative to 47's animated root
+    Pose pose; // motion only
+    bool atGrip = false; // the root is relative to the grip when set, or 47's animated root
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

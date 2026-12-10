@@ -13,6 +13,11 @@ namespace MissionGraph {
 
 enum class Flow { Other, Action, Relay, Predicate, LocalPresentation };
 
+constexpr bool FollowsOutcome(Flow p_From, Flow p_To, bool p_PrivateFrom, bool p_PrivateTo, bool p_Completed) {
+    return p_To != Flow::LocalPresentation && !p_PrivateTo &&
+        (p_Completed || (p_From != Flow::LocalPresentation && !p_PrivateFrom));
+}
+
 struct Connection {
     size_t from;
     size_t to;
@@ -47,20 +52,6 @@ inline std::vector<bool> LocalSources(std::span<const Flow> p_Nodes, std::span<c
     }
 
     return s_Sources;
-}
-
-constexpr bool SceneCompleted(uint32_t p_Pin) {
-    using WorldScript::PinId;
-    switch (p_Pin) {
-        case PinId("Done"):
-        case PinId("OnDone"):
-        case PinId("Completed"):
-        case PinId("OnCompleted"):
-        case PinId("Finished"):
-        case PinId("AudioDone"):
-        case PinId("OnFinished"): return true;
-        default: return false;
-    }
 }
 
 enum class Side { Input, Output };
@@ -126,6 +117,8 @@ inline constexpr uint64_t c_ScreenplayRoleEntity = 0x8CEC3FE1AF9B7887;
 inline constexpr uint64_t c_DramaProxy = 0x00900EB78F2E0F5E;
 inline constexpr uint64_t c_TalkTo = 0x00C0E761C7C18EA7;
 inline constexpr uint64_t c_TalkToLambic = 0x0091B55E6C41F785;
+inline constexpr uint64_t c_TalkToActivated = 0x429E3EE9D6F947CB;
+inline constexpr uint64_t c_TalkToLambicActivated = 0x48AE16BC01D9B548;
 inline constexpr uint64_t c_Opportunity = 0x00F0DE6F7BD2126A;
 inline constexpr uint64_t c_OpportunityTracked = 0xEFF872E2C5A6F284;
 inline constexpr uint64_t c_OpportunityHintTracked = 0xDD12BBBB71E6B79F;
@@ -145,9 +138,13 @@ inline constexpr uint64_t c_StateSetTemplate = 0x00C854B2D821C680;
 inline constexpr uint64_t c_StateSetProxy = 0xD6ED03FEB3794C79;
 inline constexpr uint64_t c_DartmoorScenario = 0x0061ABD80908FB2A;
 
+constexpr bool TalkTo(uint64_t p_Blueprint) {
+    return p_Blueprint == c_TalkTo || p_Blueprint == c_TalkToLambic;
+}
+
 constexpr bool ScenePlayback(uint64_t p_Blueprint) {
-    return p_Blueprint == c_DramaSituation || p_Blueprint == c_DramaProxy || p_Blueprint == c_TalkTo ||
-        p_Blueprint == c_TalkToLambic || p_Blueprint == c_ActorOneLiner || p_Blueprint == c_DialogLine || p_Blueprint == c_IntelSpeech;
+    return p_Blueprint == c_DramaSituation || p_Blueprint == c_DramaProxy || TalkTo(p_Blueprint) ||
+        p_Blueprint == c_ActorOneLiner || p_Blueprint == c_DialogLine || p_Blueprint == c_IntelSpeech;
 }
 
 constexpr bool LocalPlayerOnly(uint64_t p_Blueprint) {

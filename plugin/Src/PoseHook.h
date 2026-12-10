@@ -38,7 +38,8 @@ void SetFinalTarget(void* p_Animator);
 // The source's latest pose. False if none has been captured since the last call.
 bool TakeSourcePose(std::vector<Bone>& p_Out, size_t p_Channel = 0);
 // Samples the pose and its animation transform together, then converts the root to p_Frame.
-bool SourcePoseInFrame(const coop::Transform& p_Frame, std::vector<Bone>& p_Out, size_t p_Channel = 0);
+bool SourcePoseInFrame(const coop::Transform& p_Frame, std::vector<Bone>& p_Out, size_t p_Channel = 0,
+    std::optional<coop::Vec3>* p_Grip = nullptr);
 // The pose the target is given every frame until cleared. Bones beyond the target's count are
 // ignored; translations are only applied to bone 0 and 1 (root and pelvis) unless p_AllPositions,
 // so the stand-in keeps its own limb lengths.
@@ -63,14 +64,17 @@ bool WatchedPose(void* p_Animator, const coop::Transform& p_Frame, std::vector<B
 void* BodyAnimator(const void* p_Character);
 void WatchAvatar(void* p_Animator);
 void WatchBody(void* p_Animator);
-bool BodyPose(void* p_Animator, const coop::Transform& p_Frame, std::vector<Bone>& p_Out);
+void AdvanceFrame();
+void SetGripRig(const std::vector<int16_t>& p_Parents, std::array<int32_t, 2> p_Hands);
+bool BodyPose(void* p_Animator, const void* p_RigAnimator, int32_t p_GripBone, const coop::Transform& p_Frame, bool p_HaveGrip,
+    std::vector<Bone>& p_Out, bool& p_AtGrip);
 void SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release = false);
 void ReleaseBodyPose(void* p_Animator);
 void ClearBodyPose(void* p_Animator);
 void ClearBodyPoses();
 // Capture the visible root cheaply for actors outside the full-pose budget.
 void SetRootSources(const std::vector<void*>& p_Animators);
-std::optional<coop::Quat> RootInFrame(void* p_Animator, const coop::Transform& p_Frame);
+std::optional<coop::Quat> WorldRootRotation(void* p_Animator, const coop::Transform& p_Frame);
 // Diagnostics: an extra target's own first bones (before ours) and its bone count.
     uint32_t NativePoseOf(void* p_Animator, std::vector<Bone>& p_Out);
     void ClearExtraPoses();
@@ -85,7 +89,8 @@ struct Pin {
     void* animator;
     float rot[4];
     float pos[3];
-    std::optional<coop::Quat> animatedRoot;
+    std::optional<coop::Quat> worldRotation;
+    std::optional<coop::Vec3> worldPosition;
 };
 // All pins at once, every frame (sorted in place; the vector is left holding the old pins).
 void SetPins(std::vector<Pin>& p_Pins);

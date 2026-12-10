@@ -31,6 +31,20 @@ inline Vec3 Lerp(Vec3 a, Vec3 b, float t) { return a + (b - a) * t; }
 
 inline float Dot(Quat a, Quat b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 
+inline Quat Multiply(Quat a, Quat b) {
+    return { a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z };
+}
+
+inline Quat Conjugate(Quat q) { return { -q.x, -q.y, -q.z, q.w }; }
+
+inline Vec3 Rotate(Quat q, Vec3 v) {
+    const Quat s_Rotated = Multiply(Multiply(q, { v.x, v.y, v.z, 0.f }), Conjugate(q));
+    return { s_Rotated.x, s_Rotated.y, s_Rotated.z };
+}
+
 inline Quat Normalize(Quat q) {
     const float s_Len = std::sqrt(Dot(q, q));
 
@@ -73,21 +87,7 @@ struct Pose {
 
 // The pose must contain a root rotation.
 inline Transform PoseRootInWorld(const Transform& p_Frame, const Pose& p_Pose) {
-    const auto& q = p_Frame.rot;
-    const Vec3 v { q.x, q.y, q.z };
-    const auto s_Cross = [](Vec3 a, Vec3 b) {
-        return Vec3 { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
-    };
-    const Vec3 s_Offset = p_Pose.rootPos;
-    const Vec3 s_TwiceCross = s_Cross(v, s_Offset) * 2.f;
-    const auto& b = p_Pose.rotations.front();
-    return {
-        p_Frame.pos + s_Offset + s_TwiceCross * q.w + s_Cross(v, s_TwiceCross),
-        Normalize({ q.w * b.x + q.x * b.w + q.y * b.z - q.z * b.y,
-            q.w * b.y - q.x * b.z + q.y * b.w + q.z * b.x,
-            q.w * b.z + q.x * b.y - q.y * b.x + q.z * b.w,
-            q.w * b.w - q.x * b.x - q.y * b.y - q.z * b.z }),
-    };
+    return { p_Frame.pos + Rotate(p_Frame.rot, p_Pose.rootPos), Normalize(Multiply(p_Frame.rot, p_Pose.rotations.front())) };
 }
 
 inline Pose Lerp(const Pose& a, const Pose& b, float t) {
