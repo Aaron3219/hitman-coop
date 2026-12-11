@@ -1523,7 +1523,9 @@ void Session::UpdateAvatar(double p_Now) {
     const bool s_EndReached = m_VictimEndMs && m_RemotePlaybackTime &&
         *m_RemotePlaybackTime >= UnwrapSenderTime(*m_VictimEndMs / 1000.0, *m_RemotePlaybackTime);
     const double s_Silence = p_Now - m_VictimLastReceive;
-    if (s_EndReached && m_VictimOutcome == PairOutcome::None)
+    // An outcome the scans told is here already: held for it like one the end told.
+    const bool s_OutcomeHere = m_VictimOutcome != PairOutcome::None || m_NpcOutcomes.contains(m_VictimId);
+    if (s_EndReached && !s_OutcomeHere)
         ResetVictim("let go standing");
     else if (m_VictimEndMs && s_Silence > m_Config.victimOutcomeHold)
         ResetVictim("its outcome couldn't be applied in time, it is applied when it can");
@@ -1555,14 +1557,17 @@ void Session::OnPeerVictim(const MsgVictimPose& p_Msg, double p_Now) {
         return;
     }
 
-    if (s_Accept == VictimPairReceiver::Accept::Begin) {
+    // A new pair, or more of the one played after this game let it go when it fell silent.
+    const bool s_Begin = s_Accept == VictimPairReceiver::Accept::Begin;
+    if (s_Begin || m_VictimId != p_Msg.id) {
         ResetVictim(m_VictimId ? "the partner's next pair began" : nullptr);
         m_VictimId = p_Msg.id;
         m_VictimPair = p_Msg.pair;
         m_FirstVictimUpdateMs = p_Msg.body.timeMs;
         m_VictimInStats = {};
         m_VictimInStats.began = p_Now;
-        Log(LogLevel::Debug, "victim", "partner's pair %u with %016llx began", p_Msg.pair, static_cast<unsigned long long>(p_Msg.id));
+        Log(LogLevel::Debug, "victim", "partner's pair %u with %016llx %s", p_Msg.pair, static_cast<unsigned long long>(p_Msg.id),
+            s_Begin ? "began" : "taken up again after a silence");
     }
 
     m_VictimLastReceive = p_Now;
@@ -1572,7 +1577,7 @@ void Session::OnPeerVictim(const MsgVictimPose& p_Msg, double p_Now) {
         m_VictimMotion.Push(p_Now, p_Msg.body.timeMs, { p_Msg.xf, p_Msg.body.pose, p_Msg.flags });
         if (m_Role == SessionRole::Host && (p_Msg.flags & NpcFlag_Alive) && !(p_Msg.flags & NpcFlag_Pacified)) {
             m_ClientChasedUntil[p_Msg.id] = p_Now + 1.5;
-            if (s_Accept == VictimPairReceiver::Accept::Begin)
+            if (s_Begin)
                 m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
         }
         return;

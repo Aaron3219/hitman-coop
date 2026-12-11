@@ -82,8 +82,10 @@ public:
             return p_Now - m_ReadAt <= m_Timings.readGrace ? Event {} : End(p_Now, PairOutcome::None, "the victim can't be read");
         m_ReadAt = p_Now;
 
+        // A death counts from the move letting go: while it holds the victim, a knock-out can read
+        // dead too (until its Pacify event, which can come well after the move).
         const bool s_Alive = (*p_Flags & NpcFlag_Alive) != 0;
-        if (s_Alive)
+        if (s_Alive || s_Seen)
             m_DeadSince.reset();
         else if (!m_DeadSince)
             m_DeadSince = p_Now;
@@ -102,13 +104,12 @@ public:
         if (s_Settled != PairOutcome::None)
             return End(p_Now, s_Settled, s_Settled == PairOutcome::Killed ? "killed" : "knocked out");
 
-        if (s_Alive) {
-            // On its feet: the move went on to another NPC, or let it go standing.
-            if (p_Move.candidate && p_Move.candidate != m_Id)
-                return End(p_Now, PairOutcome::None, "the move went on to another NPC");
-            if (!m_Takedown && s_Unseen > std::max(m_Timings.readGrace, m_Timings.upWait))
-                return End(p_Now, PairOutcome::None, "let go on its feet");
-        }
+        // The move went on to another NPC (a chain): that one's takedown streams from its start.
+        // Nothing settled here yet, so the NPC scans tell this one's outcome.
+        if (p_Move.candidate && p_Move.candidate != m_Id)
+            return End(p_Now, PairOutcome::None, "the move went on to another NPC");
+        if (s_Alive && !m_Takedown && s_Unseen > std::max(m_Timings.readGrace, m_Timings.upWait))
+            return End(p_Now, PairOutcome::None, "let go on its feet");
 
         // Reads as dead but not for long enough to count (a knock-out before its Pacify event),
         // or still up after a takedown: wait for the game to settle it, a while at most. Then no

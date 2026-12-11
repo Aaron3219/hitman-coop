@@ -373,11 +373,13 @@ void ApplyExtraPose(void* p_Animator, int p_Slot, PoseHook::Bone* p_Bones, uint3
     s_Counts.nativeBones = p_Count;
     if (s_Pose.empty())
         return;
-    // A pose for another skeleton (the character's other animator): a puppet still gets its
-    // placement from the root; a full-only slot is left to its own animation, and counted.
-    if (s_Pose.size() != p_Count && (!s_Pin || g_ExtraFullOnly[p_Slot])) {
+    // A pose for another skeleton (the character's other animator): a pinned slot still gets its
+    // placement from the root; a full-only one is left to its own animation.
+    const bool s_Whole = s_Pose.size() == p_Count;
+    if (!s_Whole) {
         ++s_Counts.otherBones;
-        return;
+        if (!s_Pin || g_ExtraFullOnly[p_Slot])
+            return;
     }
     auto s_Root = s_Pose.front();
     if (s_Pin) {
@@ -387,7 +389,7 @@ void ApplyExtraPose(void* p_Animator, int p_Slot, PoseHook::Bone* p_Bones, uint3
         }
         p_Pinned = false;
     }
-    ++s_Counts.applied;
+    s_Counts.applied += s_Whole ? 1 : 0;
     const uint32_t s_Copy = s_Pose.size() == p_Count ? p_Count : 1;
     for (uint32_t i = 0; i < s_Copy; ++i) {
         const auto& s_From = i == 0 ? s_Root : s_Pose[i];

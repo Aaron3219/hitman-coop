@@ -51,7 +51,7 @@ public:
     void ShowRemotePose(const coop::Pose& p_Pose) override;
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override;
     void SetRemoteSkeleton(const std::vector<int16_t>& p_Parents) override;
-    coop::PairMove LocalPairMove() override { return m_VictimSendOff ? coop::PairMove {} : m_PairMove; }
+    coop::PairMove LocalPairMove() override { return m_PairMove; }
     void HoldLocalPair(uint64_t p_Id) override;
     bool SampleLocalPair(coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override;
     bool ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override;
@@ -804,6 +804,7 @@ private:
     uint8_t m_RemoteVictimFlags = 0;
     void* m_RemoteVictimAnimator = nullptr;
     void* m_RemoteVictimInnerAnimator = nullptr;
+    PoseHook::ExtraCounts m_RemoteVictimOuterCounts, m_RemoteVictimInnerCounts; // of its animators until now (logged at release)
     std::vector<PoseHook::Bone> m_RemoteVictimBones;
     uint64_t m_VictimPosesShown = 0;
     int m_RemoteVictimRig = 0; // 0: not checked yet, 1: its skeleton fits the pose, -1: it doesn't

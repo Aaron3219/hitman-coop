@@ -191,6 +191,34 @@ TEST(VictimPair_TheTailRunningOutGuessesNoKill) {
     CHECK(t - s_LetGo < 1.1);
 }
 
+// A choke's victim can read dead (a knock-out before its Pacify event) while the move still
+// holds it: its death is counted from the move letting go only, so the knock-out still settles.
+TEST(VictimPair_DeadWhileHeldCountsFromTheLetGo) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.3, { 7, true }, c_Up);
+    CHECK(Run(s, t, 0.6, { 7, true }, c_Dead).kind == Kind::None);
+    CHECK(Run(s, t, 0.24, {}, c_Dead).kind == Kind::None);
+    const auto e = Run(s, t, 0.2, {}, c_Out);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::KnockedOut);
+}
+
+// A chain: 47 goes from one victim, down but not settled, straight to the next. The next one's
+// takedown must stream from its start, so the first pair ends once the move is on the other.
+TEST(VictimPair_TheMoveGoingOnToAnotherNpcEndsADownVictimsPair) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    const double s_Switch = t;
+    const auto e = Run(s, t, 1.0, { 9, true }, c_Dead);
+    CHECK(e.kind == Kind::End && e.id == 7 && e.outcome == PairOutcome::None);
+    CHECK(t - s_Switch < 0.3);
+    const auto b = s.Update(t + c_Tick, { 9, true }, std::nullopt);
+    CHECK(b.kind == Kind::Begin && b.id == 9);
+}
+
 // The victim can't be read for a tick (its transform, the NPC table refreshing): the pair holds.
 TEST(VictimPair_AMomentUnreadableKeepsThePair) {
     VictimPairSender s;

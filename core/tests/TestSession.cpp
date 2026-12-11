@@ -423,6 +423,66 @@ TEST(Session_TheHostRefusesAPairedKillOfAnNpcDeadThere) {
     CHECK_MSG(d.hostWorld.deathOutcomes[c_Npc] == 0, "the client's kill isn't applied to an NPC dead here");
 }
 
+// The stream falls silent mid-takedown (a burst of loss, a hitch): the watcher lets its copy go,
+// and takes it up again with the pair's next frames.
+TEST(Session_AVictimStreamThatResumesIsPlayedAgain) {
+    Duo d(28);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.pose.rotations.resize(2);
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+    d.clientWorld.victimTakedown = true;
+    d.Step(1.0, false);
+    REQUIRE(d.hostWorld.remoteVictim.id == c_Npc);
+
+    d.net->config.cut = true;
+    d.Step(0.9, false);
+    d.net->config.cut = false;
+    CHECK(d.hostWorld.remoteVictim.id == 0 && d.hostWorld.remoteVictimReleases == 1);
+    d.Step(0.8, false);
+    CHECK(d.clientWorld.heldPair == c_Npc);
+    CHECK_MSG(d.hostWorld.remoteVictim.id == c_Npc, "the pair's next frames are played again");
+}
+
+// The pair ends with nothing settled (picked up while it read dead for a moment); the attacker's
+// scans then tell the death. When that is here before the end plays, the copy waits for it,
+// rather than standing up for a moment and then dropping from wherever it got to.
+TEST(Session_AnOutcomeHereBeforeTheEndPlaysIsWaitedFor) {
+    SessionConfig s_Config;
+    s_Config.adaptiveDelay = false;
+    s_Config.interpolationDelay = 0.45;
+    Duo d(29, s_Config, s_Config);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.pose.rotations.resize(2);
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+    d.clientWorld.victimTakedown = true;
+    d.Step(1.0, false);
+    REQUIRE(d.hostWorld.remoteVictim.id == c_Npc);
+
+    d.clientWorld.victim = {};
+    d.clientWorld.npcs[c_Npc].flags = 0;
+    d.clientWorld.heldBody = c_Npc;
+    bool s_ReleasedFirst = false;
+    d.onStep = [&](double) {
+        if (d.hostWorld.remoteVictimReleases && !d.hostWorld.killCalls[c_Npc])
+            s_ReleasedFirst = true;
+    };
+    d.Step(2.0, false);
+    d.onStep = nullptr;
+    CHECK(d.clientWorld.heldPair == 0);
+    CHECK(d.hostWorld.killCalls[c_Npc] == 1);
+    CHECK_MSG(!s_ReleasedFirst, "held until the death was applied, not let go standing first");
+}
+
 // A fist fight let go with the NPC on its feet: the partner's copy is let go soon after, standing.
 TEST(Session_AFightLetGoStandingReleasesTheNpcSoon) {
     Duo d(24);

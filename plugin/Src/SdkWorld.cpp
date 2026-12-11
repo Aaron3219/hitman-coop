@@ -1745,10 +1745,12 @@ bool SdkWorld::SampleLocalPair(coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_
         return false;
 
     p_Flags = (Dead(m_LocalVictim) ? 0 : coop::NpcFlag_Alive) | (Pacified(m_LocalVictim) ? coop::NpcFlag_Pacified : 0);
+    if (m_VictimSendOff)
+        return true; // test toggle: the pair is held here, but no pose (and so nothing) is sent
 
     // One animator for the whole pair, so every pose has one bone count: the outer one, which has
-    // the paired animation and is what the partner's game draws, else the inner. Chosen again
-    // until the first pose is captured (the outer can be found a moment late), then kept.
+    // the paired animation and is what the partner's game draws, else the inner (no outer one to
+    // hook). Kept from the pair's first captured pose on.
     if (!m_LocalVictimPosed)
         m_LocalVictimFinal = PoseHook::BodyAnimator(m_LocalVictim) != nullptr;
     if (PoseHook::VictimPoseInFrame(p_Xf, m_VictimBones, m_LocalVictimFinal) && m_VictimBones.size() <= coop::kMaxPoseBones) {
@@ -1847,10 +1849,12 @@ bool SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
     if (s_Inner == s_Animator)
         s_Inner = nullptr;
     if (s_Inner != m_RemoteVictimInnerAnimator) {
+        m_RemoteVictimInnerCounts += PoseHook::TakeExtraCounts(m_RemoteVictimInnerAnimator);
         PoseHook::ClearPoseFor(m_RemoteVictimInnerAnimator);
         m_RemoteVictimInnerAnimator = s_Inner;
     }
     if (s_Animator != m_RemoteVictimAnimator) {
+        m_RemoteVictimOuterCounts += PoseHook::TakeExtraCounts(m_RemoteVictimAnimator);
         PoseHook::ClearPoseFor(m_RemoteVictimAnimator);
         m_RemoteVictimAnimator = s_Animator;
         m_RemoteVictimRig = 0;
@@ -1884,15 +1888,16 @@ bool SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
         }
     }
 
-    // All of the pose or none of it, on whichever of its animators has that skeleton (the outer
-    // one, normally): a pose for the other's bone count once moved only the root, and the NPC
-    // stood there in its own idle animation (see PoseHook::TakeExtraCounts, logged at release).
+    // The outer (drawn) animator gets all of the pose or none of it: a pose for the other's bone
+    // count once moved only its root, and the NPC stood there in its own idle animation. The inner
+    // one gets the whole pose when its count matches, else its root placement, so the two stay
+    // together (see PoseHook::TakeExtraCounts, logged at release).
     if (m_RemoteVictimRig > 0 && m_VictimTestApply != 2) {
         const auto* s_Frame = m_VictimTestApply == 0 ? &p_Xf : nullptr;
         if (PoseHook::SetPoseFor(s_Animator, m_RemoteVictimBones, s_Frame, true) && s_Frame)
             m_RemoteVictimFrame = p_Xf;
         if (s_Inner && !m_VictimTest)
-            PoseHook::SetPoseFor(s_Inner, m_RemoteVictimBones, s_Frame, true);
+            PoseHook::SetPoseFor(s_Inner, m_RemoteVictimBones, s_Frame);
     }
     else
         PoseHook::SetPoseFor(s_Animator, {});
@@ -1906,18 +1911,23 @@ void SdkWorld::ReleaseRemoteVictim() {
     m_RemoteVictim = nullptr;
     m_RemoteVictimFrame.reset();
 
-    if (!s_Actor || !m_InScene)
+    if (!s_Actor || !m_InScene) {
+        m_RemoteVictimOuterCounts = {};
+        m_RemoteVictimInnerCounts = {};
         return;
+    }
 
     if (m_Trace)
         m_Trace("victim: released " + std::string(s_Actor->m_sActorName.c_str()) + " flags " + std::to_string(m_RemoteVictimFlags));
 
     // How its pose took on each animator: one for another skeleton applies nothing there.
-    const auto s_Outer = PoseHook::TakeExtraCounts(m_RemoteVictimAnimator);
-    const auto s_Inner = PoseHook::TakeExtraCounts(m_RemoteVictimInnerAnimator);
+    auto s_Outer = std::exchange(m_RemoteVictimOuterCounts, {});
+    auto s_Inner = std::exchange(m_RemoteVictimInnerCounts, {});
+    s_Outer += PoseHook::TakeExtraCounts(m_RemoteVictimAnimator);
+    s_Inner += PoseHook::TakeExtraCounts(m_RemoteVictimInnerAnimator);
     CoopLog::Fmt(coop::LogLevel::Info, "victim",
         "%016llx let go (flags %u), %zu-bone pose: outer animator %u bones, %u updates posed, %u for another count, %u pin failures; "
-        "inner %u bones, %u posed, %u another count, %u pin failures",
+        "inner %u bones, %u posed, %u another count (root only), %u pin failures",
         static_cast<unsigned long long>(m_RemoteVictimId), m_RemoteVictimFlags, m_RemoteVictimBones.size(), s_Outer.nativeBones, s_Outer.applied,
         s_Outer.otherBones, s_Outer.pinFailed, s_Inner.nativeBones, s_Inner.applied, s_Inner.otherBones, s_Inner.pinFailed);
 

@@ -66,9 +66,17 @@ void ClearPoseFor(void* p_Animator);
 // What became of an extra target's pose in its animator's updates, since it was set up or last read.
 struct ExtraCounts {
     uint32_t applied = 0;     // updates given the whole pose
-    uint32_t otherBones = 0;  // the pose was for another bone count (nothing applied when full-only)
+    uint32_t otherBones = 0;  // the pose was for another bone count (only its root placed, or nothing when full-only)
     uint32_t pinFailed = 0;   // its world matrix couldn't be used, nothing applied
     uint32_t nativeBones = 0; // the animator's own bone count, last seen
+
+    ExtraCounts& operator+=(const ExtraCounts& p_Other) {
+        applied += p_Other.applied;
+        otherBones += p_Other.otherBones;
+        pinFailed += p_Other.pinFailed;
+        nativeBones = p_Other.nativeBones ? p_Other.nativeBones : nativeBones;
+        return *this;
+    }
 };
 ExtraCounts TakeExtraCounts(void* p_Animator);
 // Animators whose own pose is recorded (our NPCs near the partner, sent to them), and the latest.
