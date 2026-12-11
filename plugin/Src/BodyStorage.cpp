@@ -506,6 +506,10 @@ ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMoveme
         FindVictimMovement("44 88 7F 70 C6 87 6B 02 00 00 01 44 89 BF C1 06 00 00 EB ?? 49 8B FF "
             "48 89 BB ?? ?? ?? ??", 26, Move::eMovementContextKill),
         KickVictimMovement(),
+        // The finisher on a dazed or recovering NPC (ZHM5UnconsciousFinisher, a victim movement
+        // with its actor at +0x50, as the game's own victim condition counts it): read from the
+        // current-movement slot, since ReadVictim takes only the current movement anyway.
+        VictimMovement { BodyStorage::CurrentMovementSlot(), Move::eMovementRecoveryFinisher },
     };
     for (const auto& s_Move : s_Movements) {
         ZActor* s_Victim = nullptr;

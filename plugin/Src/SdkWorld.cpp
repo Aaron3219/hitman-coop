@@ -1684,7 +1684,7 @@ constexpr uint64_t c_TakedownMoves = MoveBit(EBaseMovementType::eMovementSnapNec
     MoveBit(EBaseMovementType::eMovementSilentTakedown) | MoveBit(EBaseMovementType::eMovementTakeDown) |
     MoveBit(EBaseMovementType::eMovementFiberWireKill) | MoveBit(EBaseMovementType::eMovementContextKill) |
     MoveBit(EBaseMovementType::eMovementPullVictimFromWindow) | MoveBit(EBaseMovementType::eMovementPushVictimThroughWindowAndRail) |
-    MoveBit(EBaseMovementType::eMovementKickVictimOverLedge);
+    MoveBit(EBaseMovementType::eMovementKickVictimOverLedge) | MoveBit(EBaseMovementType::eMovementRecoveryFinisher);
 }
 
 void SdkWorld::ReadLocalPairMove() {
