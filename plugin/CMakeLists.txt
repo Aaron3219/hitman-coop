@@ -81,6 +81,7 @@ if (COOP_BUILD_TESTS)
             tests/TestActorLists.cpp
             tests/TestStandInRetire.cpp
             tests/TestSceneClearHook.cpp
+            tests/TestHeroMovement.cpp
             Src/WorldScript.cpp
             Src/BlackBox.cpp
             Src/CrashGuards.cpp

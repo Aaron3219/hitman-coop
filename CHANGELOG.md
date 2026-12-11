@@ -21,6 +21,13 @@ Both players always need the same version.
   under 47's subdue prompt keeps streaming its pose until the takedown starts. Each pair writes
   one `victim` line to both players' logs. Both players need network protocol 39.
 
+- Takedowns are recognised at all. 47's moves were read from the wrong word of his state: a game
+  flag word (aiming, surrendering, "fired last frame") was taken for the list of his movements, so
+  no takedown was ever seen. The host's takedowns showed anyway, through the host's own NPC sync;
+  a joining player's stood still on both screens. They are now read from 47's current movement, as
+  the game's own takedown checks do, and only the current move can name a victim (a finished
+  move's old victim no longer starts a stream). Carrying and dumping bodies used the same reading.
+
 - Plays the partner's evaluated body pose on the avatar timeline during drags and dumps. The
   container is filled at the visible end of the move and the game's own HUD clears the actor's
   unconscious icon. Both players need network protocol 32.

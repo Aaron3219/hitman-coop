@@ -1,5 +1,8 @@
 #include "BodyStorage.h"
 
+#include "BlackBox.h"
+#include "HeroMovement.h"
+
 #include "CrashGuards.h"
 
 #include <Windows.h>
@@ -102,6 +105,22 @@ const VictimMovement& KickVictimMovement() {
     return s_Move;
 }
 
+bool ReadGuarded(const void* p_From, void* p_To, size_t p_Size) noexcept {
+    __try {
+        std::memcpy(p_To, p_From, p_Size);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// The movement object 47 is in now: every kind exists all mission long and keeps its last victim,
+// so one that isn't current names an NPC taken down long ago.
+bool IsCurrentMovement(const ZHitman5* p_Player, const void* p_Move) noexcept {
+    return HeroMovement::IsCurrent(p_Player, BodyStorage::CurrentMovementSlot(), p_Move, ReadGuarded);
+}
+
 bool ReadVictim(ZHitman5* p_Player, const VictimMovement& p_Movement, ZActor*& p_Body) noexcept {
     if (!p_Movement.playerOffset || p_Movement.playerOffset >= 0x1238 || p_Movement.playerOffset % alignof(void*) != 0)
         return false;
@@ -109,7 +128,7 @@ bool ReadVictim(ZHitman5* p_Player, const VictimMovement& p_Movement, ZActor*& p
     __try {
         const auto* s_Move = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(p_Player) + p_Movement.playerOffset);
         if (!s_Move || *reinterpret_cast<const ZHitman5* const*>(s_Move + 0x38) != p_Player ||
-            *reinterpret_cast<const EBaseMovementType*>(s_Move + 0x28) != p_Movement.type)
+            *reinterpret_cast<const EBaseMovementType*>(s_Move + 0x28) != p_Movement.type || !IsCurrentMovement(p_Player, s_Move))
             return false;
 
         p_Body = *reinterpret_cast<ZActor* const*>(s_Move + p_Movement.victimOffset);
@@ -199,7 +218,8 @@ ZActor* ReadCloseCombatOpponent(ZHitman5* p_Player, const CloseCombat& p_Combat)
     __try {
         const auto* s_Move = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(p_Player) + p_Combat.movementOffset);
         if (!s_Move || *reinterpret_cast<const ZHitman5* const*>(s_Move + 0x38) != p_Player ||
-            *reinterpret_cast<const EBaseMovementType*>(s_Move + 0x28) != EBaseMovementType::eMovementCloseCombat)
+            *reinterpret_cast<const EBaseMovementType*>(s_Move + 0x28) != EBaseMovementType::eMovementCloseCombat ||
+            !IsCurrentMovement(p_Player, s_Move))
             return nullptr;
         const auto* s_Targets = *reinterpret_cast<const void* const*>(s_Move + p_Combat.targetsOffset);
         const auto* s_Target = s_Targets ? p_Combat.opponent(s_Targets) : nullptr;
@@ -442,6 +462,24 @@ int32_t BodyStorage::DragGripBone(const ZActor* p_Body) {
             s_RigIndex == s_Constraint + 8 && s_BoneId == s_Constraint + 12 ? s_Constraint : 0;
     }();
     return s_Offset ? ReadDragGrip(p_Body, s_Offset) : -1;
+}
+
+uint32_t BodyStorage::CurrentMovementSlot() {
+    static const uint32_t s_Slot = [] {
+        const auto s_Sites = CrashGuards::FindAll(HeroMovement::c_SlotPattern);
+        const uint32_t s_Found = s_Sites.size() == 1 ? HeroMovement::SlotFromCode(reinterpret_cast<const uint8_t*>(s_Sites.front()), sizeof(ZHitman5)) : 0;
+        BlackBox::Note("victim", "hero's current movement: %s (%zu matches, slot 0x%x)", s_Found ? "found" : "not found", s_Sites.size(), s_Found);
+        return s_Found;
+    }();
+    return s_Slot;
+}
+
+uint64_t BodyStorage::CurrentMovementMask(const ZHitman5* p_Player) {
+    return HeroMovement::Mask(p_Player, CurrentMovementSlot(), ReadGuarded);
+}
+
+int32_t BodyStorage::CurrentMovementType(const ZHitman5* p_Player) {
+    return HeroMovement::Type(p_Player, CurrentMovementSlot(), ReadGuarded);
 }
 
 ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMovements) {

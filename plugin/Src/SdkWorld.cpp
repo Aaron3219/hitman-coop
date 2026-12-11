@@ -1632,25 +1632,19 @@ bool ActorDown(ZActor* p_Actor) {
     return p_Actor->IsDead() || Pacified(p_Actor);
 }
 
+// "1 << EBaseMovementType" of the movement 47 is in now (see HeroMovement.h), what the victim
+// and body lookups test.
 uint64_t HeroMovements(const ZHitman5* p_Hero) {
-    // Read the active movements tested by ZHeroVictimMovementConditionEntity. This
-    // field is separate from the SDK's movement restrictions. Resolve it from the
-    // native condition so an unknown game layout cannot freeze bystanders.
-    static const uint32_t s_Offset = [] {
-        const auto s_Matches = CrashGuards::FindAll(
-            "48 8B 51 20 48 8B D9 48 85 D2 0F 84 ? ? ? ? 0F B6 49 50 B8 01 00 00 00 48 D3 E0 48 85 82 ? ? ? ? 0F 97 C0 3A 43 38");
-        uint32_t s_Field = 0;
-        if (s_Matches.size() == 1)
-            std::memcpy(&s_Field, reinterpret_cast<const void*>(s_Matches.front() + 31), sizeof(s_Field));
-        if (!s_Field || s_Field % alignof(uint64_t) || s_Field > sizeof(ZHitman5) - sizeof(uint64_t))
-            s_Field = 0;
-        BlackBox::Note("victim", "native hero movement mask %s", s_Field ? "available" : "unavailable");
-        return s_Field;
+    static const bool s_Logged = [] {
+        const uint32_t s_Slot = BodyStorage::CurrentMovementSlot();
+        CoopLog::Fmt(s_Slot ? coop::LogLevel::Info : coop::LogLevel::Warn, "victim",
+            s_Slot ? "47's current movement found (hero +0x%x): takedowns and carried bodies are recognised"
+                   : "47's current movement not found in this game version (%x): takedowns and carried bodies can't be recognised",
+            s_Slot);
+        return true;
     }();
-    uint64_t s_Movements = 0;
-    if (p_Hero && s_Offset)
-        CopyGuarded(reinterpret_cast<const uint8_t*>(p_Hero) + s_Offset, &s_Movements, sizeof(s_Movements));
-    return s_Movements;
+    (void)s_Logged;
+    return BodyStorage::CurrentMovementMask(p_Hero);
 }
 
 }
@@ -1713,6 +1707,17 @@ void SdkWorld::ReadLocalPairMove() {
         s_Victim = nullptr;
     m_PairMove.candidate = NpcIdOf(s_Victim);
     m_PairMove.takedown = (s_Movements & c_TakedownMoves) != 0;
+
+    // Each change of 47's movement, with the victim it names: in the log, a takedown shows which
+    // movements it went through and from when its victim was known.
+    const int32_t s_Type = BodyStorage::CurrentMovementType(s_Player.m_pInterfaceRef);
+    if (s_Type != m_LastHeroMovement || m_PairMove.candidate != m_LastPairCandidate) {
+        CoopLog::Fmt(coop::LogLevel::Debug, "victim", "47's movement %d -> %d: victim %016llx%s, subdue target %016llx, body %016llx", m_LastHeroMovement,
+            s_Type, static_cast<unsigned long long>(m_PairMove.candidate), m_PairMove.takedown ? " (a takedown)" : "",
+            static_cast<unsigned long long>(m_SubdueTargetId), static_cast<unsigned long long>(m_PairMove.heldBody));
+        m_LastHeroMovement = s_Type;
+        m_LastPairCandidate = m_PairMove.candidate;
+    }
 
     // Keep sampling the held victim from its current animators (they can be replaced).
     if (m_LocalVictim && FindNpc(m_LocalVictimId) == m_LocalVictim)

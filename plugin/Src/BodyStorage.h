@@ -27,6 +27,12 @@ bool GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Bo
 bool TranslateRagdoll(const ZActor* p_Body, const float4& p_From, const float4& p_To);
 // Rig index of the limb held by the native drag constraint, or -1.
 int32_t DragGripBone(const ZActor* p_Body);
+// The hero's current movement as a mask, "1 << EBaseMovementType" (0: none or unreadable), what
+// GetPairedVictim and GetPlayerBody take (see HeroMovement.h), and its type (-1: none).
+uint64_t CurrentMovementMask(const ZHitman5* p_Player);
+int32_t CurrentMovementType(const ZHitman5* p_Player);
+// The hero's offset of its current movement, found from the game's code (0: not found).
+uint32_t CurrentMovementSlot();
 ZActor* GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMovements);
 ZActor* GetSubdueTarget(const ZHitman5* p_Player);
 void MarkHidden(ZActor* p_Body);

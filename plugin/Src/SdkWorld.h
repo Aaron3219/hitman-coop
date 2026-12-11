@@ -790,6 +790,8 @@ private:
     void ReadLocalPairMove();
     void RefreshSubdueTarget(const ZHitman5* p_Player);
     coop::PairMove m_PairMove;
+    int32_t m_LastHeroMovement = -1; // logged on change
+    uint64_t m_LastPairCandidate = 0;
     ZActor* m_LocalVictim = nullptr;
     uint64_t m_LocalVictimId = 0;
     bool m_LocalVictimFinal = false; // its poses come from the outer (final) animator, else the inner
