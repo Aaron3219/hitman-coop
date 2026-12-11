@@ -2,8 +2,9 @@
 
 **Regression on 2026-12-10:** the in-clear deletion sometimes kept the stand-in because its
 post-batch list check could not read the actor manager's "looking at" array. The next Dartmoor
-load crashed at the same decal instruction. Removing that check passed a focused reload on game
-3.300.1 on 2026-12-11; a two-player run of it and the reason the list can't be read remain open.
+load crashed at the same decal instruction. Removing that check passed a two-player run on Steam
+and Epic 3.300.1 on 2026-12-11 ("Two-player verification" below); why the list can't be read
+remains open.
 Where the stand-in can't be deleted inside the clear, it is no longer spawned ("Fail-safe" below).
 The sections before "Resolution" are the investigation that led to the original in-clear deletion.
 
@@ -205,7 +206,8 @@ remove `+0xf14f10`), factory slot 7 `+0xf1e4e0` (unregister) and slot 9 `+0xf1df
     the "looking at" array could not be read. The later change that treated wholly unreadable
     heap storage as freed passed this run, but the array's lifetime was not established.
 - Not covered: about 97 puppets at once, and game builds other than 3.300.0. The call site was
-  later also found on Steam 3.300.1 (2026-12-11 run below); 3.290.x and 3.280 are untested.
+  later also found on Steam and Epic 3.300.1 (2026-12-11 runs below); 3.290.x and 3.280 are
+  untested.
 
 ### Regression and candidate correction (2026-12-10)
 
@@ -277,6 +279,35 @@ which is a mitigation, not a fix.
 
 Not verified: whether the call site's pattern matches on 3.290.x and on 3.280 (the legacy build).
 Where it does not, players on those builds no longer see the stand-in at all.
+
+### Two-player verification (2026-12-11)
+
+The build with both changes on top of v17 (protocol 38), two players for about 16 minutes: the
+host on Steam 3.300.1, the guest on Epic 3.300.1. Both logs start with `scene clear hook: on`.
+
+| | Host (Steam) | Guest (Epic) |
+|---|---|---|
+| Stand-ins spawned | 9 | 8 |
+| Deleted inside a clear | 9 of 9 | 7 of 7 (the 8th was alive when the log was collected) |
+| `kept the stand-in`, `restart guard 2 kept`, `no stand-in` | 0 | 0 |
+| Crashes | none | none |
+
+What the host's log shows was run:
+
+- Dartmoor -> menu -> Dartmoor, twice: the sequence that crashed.
+- Dartmoor -> menu -> `scene_gecko_basic` -> menu -> Dartmoor.
+- Restart Mission four times (three in Dartmoor, one in the other mission), never back to back.
+
+The guest's log (info level, so without scene names) has the matching clears, among them one
+mission -> menu -> same mission round trip. On v16 and v17 the same kind of session kept the
+stand-in in 7 of 7 clears.
+
+Puppets: the guest's game ran 93 to 211 of them in the last report before each of its 7 deletes,
+the host's 0 to 20. This covers the "about 97 puppets" case left open above.
+
+Not covered: game 3.300.0 (both PCs had moved to 3.300.1), 3.290.x and 3.280, and several
+restarts in a row. Evidence is in `local/scene-resource-lifetimes/runs/standin-fix-v17-20261211/`
+(both logs).
 
 ## Actor lifecycle trace (for the next crash like this)
 
