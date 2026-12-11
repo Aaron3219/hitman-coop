@@ -14,6 +14,7 @@
 //                   | press <action> (that input action reads as pressed for one frame)
 //                   | actorai (traces the stand-in's AI setup next to a few NPCs')
 //                   | partner on|off (off: never spawn the stand-in)
+//                   | standin spawn (spawns the real stand-in beside 47, without a network peer)
 //                   | types <words> (writes matching engine types, properties and pins to <file>.types)
 //   <file>.status   rewritten twice a second
 //   <file>.trace    lifecycle lines (init, engine up, first frame), appended as they happen; the

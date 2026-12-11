@@ -1,8 +1,11 @@
 # RC-E: crash on loading a mission again after leaving it to the menu
 
-**Fixed:** the stand-in is now deleted inside the game's scene clear, at the step where the game
-deletes its own NPCs (see "Resolution" at the end). The sections before it are the investigation
-that led there.
+**Regression on 2026-12-10:** the in-clear deletion sometimes kept the stand-in because its
+post-batch list check could not read the actor manager's "looking at" array. The next Dartmoor
+load crashed at the same decal instruction. Removing that check passed a focused reload on game
+3.300.1 on 2026-12-11; a two-player run of it and the reason the list can't be read remain open.
+Where the stand-in can't be deleted inside the clear, it is no longer spawned ("Fail-safe" below).
+The sections before "Resolution" are the investigation that led to the original in-clear deletion.
 
 Addresses are Steam 3.300.0 RVAs (`HITMAN3.exe+...`) unless marked otherwise.
 
@@ -159,11 +162,11 @@ through Dartmoor -> menu:
   frame later (`VCRUNTIME140+0x4cc6` via `+0x123d4c7 <- +0x119977b`). It has to go inside the
   clear, where the NPCs' render nodes are released.
 
-### Fix
+### Initial fix
 
 `SceneClearHook` redirects one call site in `ZEntitySceneContext::ClearScene`: the step that
-deletes the scene's entities in one batch (`+0xb2061 call +0xb3600`; the batch holds the actor
-manager, whose destructor runs the outgoing pass, and the NPC bricks). The site is found by a
+deletes the scene's entities in one batch (`+0xb2061 call +0xb3600`; the batch includes the NPC
+bricks). The site is found by a
 pattern (at `+0xb2045`, one match; the site `+0xb205a`, Epic `+0xb197a`), and only its call's
 rel32 changes: to a near jump into an ordinary C++ function that makes the same call, then calls
 the mod. The game's own call stays, so crash reports, minidumps and the trace's stacks walk
@@ -171,11 +174,9 @@ through it, and nothing the mod throws reaches the game's frames.
 
 The clear detour registers the stand-in with restart guard 2 while it still has its original
 runtime ID. It releases the scene state, arms a callback for that scene context and returns
-`Continue` so the game and other detours can run. At the batch delete, `StandInRetire` calls
-`DeleteEntity` if the lists can be checked and none holds the actor. A well-formed heap array
-with wholly unreadable backing storage is treated as freed at this point. A malformed header
-or a partial read keeps the result unknown. Successful deletion removes the activation guard.
-The next frame, scene load or clear reports the outcome.
+`Continue` so the game and other detours can run. Once the scene's entity-delete batch has
+completed, `StandInRetire` calls `DeleteEntity` and removes the activation guard. The next frame,
+scene load or clear reports the outcome.
 
 Order in the clear, from the trace's stacks (RVAs):
 
@@ -201,10 +202,81 @@ remove `+0xf14f10`), factory slot 7 `+0xf1e4e0` (unregister) and slot 9 `+0xf1df
   Dartmoor -> menu -> Dartmoor, then Restart Mission twice. No crash, the stand-in deleted in all 3
   clears, and its destroy stack now walks through the mod into ClearScene (`+0xb2066`).
   - The first run of the rework crashed (RC-E): its stricter list check kept the stand-in because
-    the "looking at" array was unreadable. The actor manager is destroyed in the batch delete, and
-    TArray's destructor frees its storage but keeps the pointers. An unreadable heap array is now
-    noted ("storage not readable") instead of keeping the stand-in.
-- Not covered: about 97 puppets at once, and game builds other than 3.300.0 (the hook is off there).
+    the "looking at" array could not be read. The later change that treated wholly unreadable
+    heap storage as freed passed this run, but the array's lifetime was not established.
+- Not covered: about 97 puppets at once, and game builds other than 3.300.0. The call site was
+  later also found on Steam 3.300.1 (2026-12-11 run below); 3.290.x and 3.280 are untested.
+
+### Regression and candidate correction (2026-12-10)
+
+In the two-player sessions of 2026-12-10 (v16, three game starts from 19:44 to 22:05) the list
+check kept the stand-in in all 7 clears that had one, each time with `(couldn't read: looking at)`.
+The exception for wholly unreadable heap storage never applied there: the read failed some other
+way (a malformed header, a partial read or an implausible count).
+
+At 22:04:35 (restart clear) and 22:05:12 (exit-to-menu clear), the list check returned
+`(couldn't read: looking at)` and kept the stand-in. The next Dartmoor load crashed at
+`+0x13009e1` reading `0x62`, the same freed-render-node fault. The current dump does not contain
+the actor manager's array header, so it cannot identify which read failed or which of the two
+surviving stand-ins issued the decal command.
+
+Adversarial static review on 2026-12-11 found that the earlier explanation for the unreadable
+array was wrong. The manager destructor at `+0x1684e0` does call `+0xaa450` on
+`m_aActiveLookAtActors`, which frees storage and resets its header, but the trace's `Drained`
+event at `+0x16a0d1` does not prove that destructor ran. In the archived 3.300.0 `ClearScene`
+disassembly, after the batch callback at `+0xb2061`, code at `+0xb23de` calls `+0x16a940` on the
+same static actor manager. No destructor and reconstruction are visible in that function. The
+manager's destruction during the batch is unproven and conflicts with this later use.
+
+The 3.300.0 lifecycle trace shows the stand-in deactivated, set not alive and drained before the
+callback. All checked fixed lists are empty at the callback, but "looking at" is unreadable.
+Exactly what invalidates that array's backing storage, and whether it can still hold the
+stand-in, remain unresolved.
+
+There is stronger conditional evidence for list safety: `ZActor::SetAlive(false)` at `+0x14e479`
+calls `+0x14f040` on the observed alive-to-not-alive transition. That calls manager function
+`+0x16be50`, whose path through `+0x16c047` searches `m_aActiveLookAtActors` for the entity ref
+and removes its first match. The stand-in was in `alive` before the clear, and its `Alive not alive`
+event precedes the callback. Static analysis has not established that look-at entries are unique
+or ruled out reinsertion between that removal and the callback.
+
+The correction uses the completed batch as the deletion boundary and removes the list read from
+`StandInRetire`. Earlier 3.300.0 runs survived deletion at this point, so this is a candidate
+fix, not a proof that no manager list can retain the actor. The strongest of those runs is the
+two-player one under "Verified" (7 clears on each PC): the first in-clear delete (`b9eeb89`) read
+an unreadable array as empty, so it deleted the stand-in in the state the later check refused. The callback still keeps it if the
+batch was never reached or the engine delete function is unavailable. The diagnostic
+`ActorLifecycle` snapshot is the only remaining caller of `ActorLists::Holding`; its post-clear
+list reports are observational and may reflect an array in transition.
+
+A focused Steam UI run on 2026-12-11 used game **3.300.1** and spawned the real stand-in beside
+47 through the test channel, exited Dartmoor to the menu, then loaded Dartmoor again. The trace
+shows actor `0x1BB3ECBA0`
+spawned at 20:52:45, deleted in the scene batch callback at 20:54:25, and the next Dartmoor
+reaching level state 10 at 20:57:18. The game remained running past that point, with no new crash
+dump. This run used no network peer or puppets. Evidence is in
+`local/scene-resource-lifetimes/runs/rootfix-batch-20261210/steam-ui-dartmoor-reload-20261211.trace`.
+This run does not verify the original crash on 3.300.0. That binary is preserved under
+`local/scene-resource-lifetimes/fixture/steamapps/common/HITMAN 3/Retail/HITMAN3.exe` for static
+analysis. The next static step is to trace all writes and removals for `m_aActiveLookAtActors`
+and the stand-in's path through them; if that does not settle list safety, capture the raw three
+header words immediately before and after the batch in one targeted 3.300.0 run.
+
+### Fail-safe: no stand-in that can't be deleted (2026-12-11)
+
+A stand-in kept through a clear is the cause of RC-E, and nothing after the clear can delete it
+safely. Until now that was still the outcome wherever the in-clear delete could not run: the call
+site not found in a game build, or the engine's delete function missing. `SpawnPartner` now asks
+`StandInRetire::SpawnBlocker` first and spawns no stand-in in those cases. The player gets the
+existing "your partner can't be shown" notice and follows the marker and radar dot. The log's
+start lines and the bug report name the hook's state (`scene clear hook: on` or `off`).
+
+One path can still keep a stand-in: the hook is installed but the batch step is not reached in a
+clear (another mod's detour ending the clear early). Restart guard 2 then stops its activation,
+which is a mitigation, not a fix.
+
+Not verified: whether the call site's pattern matches on 3.290.x and on 3.280 (the legacy build).
+Where it does not, players on those builds no longer see the stand-in at all.
 
 ## Actor lifecycle trace (for the next crash like this)
 

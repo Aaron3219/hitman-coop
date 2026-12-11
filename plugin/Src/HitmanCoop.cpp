@@ -463,6 +463,9 @@ void HitmanCoop::WriteLogHeader(int p_Patches) {
     }
 
     CoopLog::Fmt(LogLevel::Info, "start", "game patches: %d of %d (%s)", p_Patches, CrashGuards::Count(), CrashGuards::Report().c_str());
+    // Without it the stand-in can't be deleted with a scene, so none is spawned (StandInRetire.h).
+    CoopLog::Fmt(SceneClearHook::Installed() ? LogLevel::Info : LogLevel::Warn, "start", "scene clear hook: %s",
+        SceneClearHook::Installed() ? "on" : "off (its call site wasn't found in this game build: the partner is shown by marker only)");
     // The game's own settings file, as the setup tuned it (made again here after a game update).
     CoopLog::Fmt(LogLevel::Info, "start", "game files: %s", GameTweaks::CheckAndHeal(s_Game).c_str());
     CoopLog::Fmt(LogLevel::Info, "start", "crash reports: %zu of the mod's functions can be named%s, a crash dump is %s", CrashTrace::SymbolCount(),

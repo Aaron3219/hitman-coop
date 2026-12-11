@@ -154,6 +154,12 @@ struct SdkWorld::SceneClearing {
     ZActor* actor = nullptr;
 };
 
+namespace {
+    bool CanDeleteEntities() {
+        return Globals::EntityManager && Functions::ZEntityManager_DeleteEntity && Functions::ZEntityManager_DeleteEntity->Exists();
+    }
+}
+
 void SdkWorld::BeginSceneClear(const void* p_Scene) {
     // A clear no frame followed (two in a row) is settled first.
     FinishSceneClear();
@@ -173,16 +179,8 @@ void SdkWorld::BeginSceneClear(const void* p_Scene) {
         ActorLifecycle::Mark("the game's clear deleted the scene's entities", true);
         ZActor* const s_Actor = s_Clearing->actor;
         s_Clearing->clear.SceneDeleted(
-            [s_Actor] {
-                ActorLists::Check s_Check = ActorLists::Holding(s_Actor, true);
-
-                if (s_Check.held == ActorLists::Held::No && !s_Check.detail.empty())
-                    CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "stand-in %p: in no list %s", static_cast<void*>(s_Actor), s_Check.detail.c_str());
-
-                return s_Check;
-            },
             [&] {
-                if (!Globals::EntityManager || !Functions::ZEntityManager_DeleteEntity || !Functions::ZEntityManager_DeleteEntity->Exists())
+                if (!CanDeleteEntities())
                     return false;
                 CoopLog::Fmt(coop::LogLevel::Debug, "lifetime", "stand-in %p: deleting it with the scene's entities", static_cast<void*>(s_Actor));
                 Functions::ZEntityManager_DeleteEntity->Call(Globals::EntityManager, s_Clearing->standIn, {});
@@ -1175,6 +1173,16 @@ SdkWorld::Spawn SdkWorld::WaitFor(const char* p_What) {
 }
 
 SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
+    // A stand-in the mod couldn't delete inside the game's scene clear is never spawned
+    // (StandInRetire.h): kept through a clear, it crashed the next load of its mission.
+    if (const std::string s_Blocker = StandInRetire::SpawnBlocker(SceneClearHook::Installed(), CanDeleteEntities()); !s_Blocker.empty()) {
+        Logger::Error("[HitmanCoop] The partner stand-in is not spawned: {}.", s_Blocker);
+        CoopLog::Fmt(coop::LogLevel::Error, "lifetime", "no stand-in: %s", s_Blocker.c_str());
+        NotifyAs(ToastKind::Warning, "Your partner can't be shown on this game version. Co-op still works: follow their marker and radar dot.");
+        m_SpawnFailure = s_Blocker;
+        return Spawn::Failed;
+    }
+
     const auto s_Scene = Globals::Hitman5Module->m_pEntitySceneContext->m_pScene;
 
     if (!s_Scene)
@@ -2520,6 +2528,16 @@ std::string SdkWorld::DescribeCamera() const {
 }
 
 std::string SdkWorld::StandInTest(const std::string& p_What) {
+    if (p_What == "spawn") {
+        // Test channel: exercise the real stand-in and scene-clear path without a network peer.
+        coop::Transform s_Local;
+        if (!GetLocalAvatar(s_Local))
+            return "standin spawn: no local avatar";
+        s_Local.pos.x += 2.f;
+        ShowRemoteAvatar(s_Local, std::nullopt);
+        return "standin spawn: " + DescribeStandIn();
+    }
+
     if (!m_PartnerActor || !m_Partner)
         return "standin: none";
 

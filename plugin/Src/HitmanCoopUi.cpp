@@ -7,6 +7,7 @@
 #include "CrashGuards.h"
 #include "GameTweaks.h"
 #include "PoseHook.h"
+#include "SceneClearHook.h"
 #include "WorldScript.h"
 #include "CoopText.h"
 #include "CrashGuards.h"
@@ -2215,6 +2216,7 @@ std::string HitmanCoop::Diagnostics(const coop::SessionStatus& p_Status) {
     std::ostringstream s_Out;
     s_Out << "HITMAN Co-op " << c_ModVersion << " (protocol " << coop::kProtocolVersion << "), game " << m_GameVersion << ", build for game " << c_GameTarget << ".x\n";
     s_Out << "Game patches: " << CrashGuards::Report() << "\n";
+    s_Out << "Scene clear hook: " << (SceneClearHook::Installed() ? "on" : "off (no stand-in)") << "\n";
     s_Out << "Pause control: " << (GamePause::Available() ? "found" : "not found") << "\n";
     s_Out << "Online: " << OnlineWatch::Describe() << "\n";
     {
