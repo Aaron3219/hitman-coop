@@ -60,7 +60,7 @@ void Session::ResetVictim(const char* p_Why) {
     if (m_VictimId && p_Why) {
         const auto& s = m_VictimInStats;
         Log(LogLevel::Info, "victim", "partner's pair %u with %016llx let go here (%s) after %.2f s: %u frames, %u played, %u not held, %u dropped, %zu bones",
-            m_VictimIn.Pair(), static_cast<unsigned long long>(m_VictimId), p_Why, m_TickNow - s.began, s.frames, s.shown, s.notHeld, s.dropped,
+            m_VictimPair, static_cast<unsigned long long>(m_VictimId), p_Why, m_TickNow - s.began, s.frames, s.shown, s.notHeld, s.dropped,
             s.bones);
     }
 
@@ -1547,10 +1547,18 @@ void Session::OnPeerVictim(const MsgVictimPose& p_Msg, double p_Now) {
             ++m_VictimInStats.dropped;
         return;
     }
+    if (s_Accept == VictimPairReceiver::Accept::LateEnd) {
+        // Its frames are long gone; its outcome was told only here.
+        const auto s_Queued = QueuePeerPairOutcome(p_Msg, p_Now);
+        Log(LogLevel::Info, "victim", "partner's pair %u with %016llx: its end came after the next pair began (%s)", p_Msg.pair,
+            static_cast<unsigned long long>(p_Msg.id), s_Queued == PairOutcome::None ? "nothing to apply here" : "its outcome is applied");
+        return;
+    }
 
     if (s_Accept == VictimPairReceiver::Accept::Begin) {
         ResetVictim(m_VictimId ? "the partner's next pair began" : nullptr);
         m_VictimId = p_Msg.id;
+        m_VictimPair = p_Msg.pair;
         m_FirstVictimUpdateMs = p_Msg.body.timeMs;
         m_VictimInStats = {};
         m_VictimInStats.began = p_Now;
@@ -1571,22 +1579,27 @@ void Session::OnPeerVictim(const MsgVictimPose& p_Msg, double p_Now) {
     }
 
     m_VictimEndMs = p_Msg.body.timeMs;
-    m_VictimOutcome = p_Msg.outcome;
+    // With nothing to apply here (down here already), it is let go at the end like a standing one.
+    m_VictimOutcome = QueuePeerPairOutcome(p_Msg, p_Now);
     Log(LogLevel::Debug, "victim", "partner's pair %u with %016llx ended: %s", p_Msg.pair, static_cast<unsigned long long>(p_Msg.id),
         p_Msg.outcome == PairOutcome::Killed ? "killed" : p_Msg.outcome == PairOutcome::KnockedOut ? "knocked out" : "standing");
+}
 
+PairOutcome Session::QueuePeerPairOutcome(const MsgVictimPose& p_End, double p_Now) {
     // The outcome lands on the victim's playback timeline, where the pair let it go.
-    const MsgNpcDied s_Outcome { m_Epoch, p_Msg.id, p_Msg.body.timeMs, p_Msg.xf };
-    if (p_Msg.outcome == PairOutcome::KnockedOut) {
-        if (!m_KnownDown.contains(p_Msg.id))
-            QueueNpcOutcome(s_Outcome, false, p_Now);
+    const MsgNpcDied s_Outcome { m_Epoch, p_End.id, p_End.body.timeMs, p_End.xf };
+    if (p_End.outcome == PairOutcome::KnockedOut && !m_KnownDown.contains(p_End.id)) {
+        QueueNpcOutcome(s_Outcome, false, p_Now);
+        return PairOutcome::KnockedOut;
     }
-    else if (p_Msg.outcome == PairOutcome::Killed) {
-        if (m_Role == SessionRole::Client || HostAcceptsKill(p_Msg.id, true))
+    if (p_End.outcome == PairOutcome::Killed) {
+        if (m_Role == SessionRole::Client || HostAcceptsKill(p_End.id, true)) {
             QueueNpcOutcome(s_Outcome, true, p_Now);
-        else
-            Log(LogLevel::Debug, "npc", "client's pair killed %016llx, which isn't alive here", static_cast<unsigned long long>(p_Msg.id));
+            return PairOutcome::Killed;
+        }
+        Log(LogLevel::Debug, "npc", "client's pair killed %016llx, which isn't alive here", static_cast<unsigned long long>(p_End.id));
     }
+    return PairOutcome::None;
 }
 
 // A kill the client's game made: the host's game kills it too, if it is alive here. A paired

@@ -793,6 +793,7 @@ private:
     ZActor* m_LocalVictim = nullptr;
     uint64_t m_LocalVictimId = 0;
     bool m_LocalVictimFinal = false; // its poses come from the outer (final) animator, else the inner
+    bool m_LocalVictimPosed = false; // a pose was captured this pair: the animator is kept
     uint64_t m_SubdueTargetId = 0;
     double m_SubdueTargetUntil = 0.0;
     std::optional<coop::Transform> m_RemoteVictimFrame;

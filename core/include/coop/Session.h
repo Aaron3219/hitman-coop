@@ -585,12 +585,13 @@ private:
     VictimPairReceiver m_VictimIn;
     TimedBuffer<VictimMotion> m_VictimMotion;
     uint64_t m_VictimId = 0;
+    uint16_t m_VictimPair = 0; // the pair m_VictimId is played for (m_VictimIn may be past it)
     double m_VictimLastReceive = -100.0;
     bool m_VictimShown = false; // this game held it for the stream at some point (release it)
     VictimMotion m_VictimScratch;
     uint32_t m_FirstVictimUpdateMs = 0;
     std::optional<uint32_t> m_VictimEndMs;
-    PairOutcome m_VictimOutcome = PairOutcome::None;
+    PairOutcome m_VictimOutcome = PairOutcome::None; // one queued here, applied at the end's time
     struct PeerPairStats {
         uint32_t frames = 0, shown = 0, notHeld = 0, dropped = 0;
         size_t bones = 0;
@@ -608,6 +609,8 @@ private:
     } m_PairOutStats;
 
     void OnPeerVictim(const MsgVictimPose& p_Msg, double p_Now);
+    // Queues the outcome a pair's end tells, if this game takes it: the outcome queued.
+    PairOutcome QueuePeerPairOutcome(const MsgVictimPose& p_End, double p_Now);
     void ResetVictim(const char* p_Why = nullptr);
     void ResetVictimStream();
     void UpdateLocalPair(double p_Now, uint32_t p_TimeMs);

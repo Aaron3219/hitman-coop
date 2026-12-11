@@ -416,8 +416,10 @@ TEST(Session_TheHostRefusesAPairedKillOfAnNpcDeadThere) {
     d.clientWorld.victim.flags = 0;
     d.Step(0.3, false);
     d.clientWorld.victim = {};
-    d.Step(1.5, false);
+    d.Step(0.8, false);
     CHECK(d.clientWorld.heldPair == 0);
+    CHECK_MSG(d.hostWorld.remoteVictimReleases == 1, "with no outcome to apply here, let go at the end, not held on");
+    d.Step(1.0, false);
     CHECK_MSG(d.hostWorld.deathOutcomes[c_Npc] == 0, "the client's kill isn't applied to an NPC dead here");
 }
 
@@ -507,7 +509,7 @@ TEST(Session_VictimEndsOnTimeAndLatePosesCannotRestartIt) {
     d.Step(0.06); // old pose datagrams arrive after the end
     d.net->config.minLatency = d.net->config.maxLatency = 0.025;
     d.clientWorld.victim = {};
-    d.Step(0.23);
+    d.Step(0.45); // unreadable: the pair ends after readGrace, then plays out on the 0.1 s delay
     CHECK(d.hostWorld.remoteVictim.id == 0);
     d.Step(0.35);
     CHECK(d.hostWorld.remoteVictim.id == 0 && d.hostWorld.remoteVictimReleases == 1);

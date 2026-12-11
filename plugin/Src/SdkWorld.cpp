@@ -301,6 +301,7 @@ void SdkWorld::LetGoOfScene() {
     m_LocalVictim = nullptr;
     m_LocalVictimId = 0;
     m_LocalVictimFinal = false;
+    m_LocalVictimPosed = false;
     m_SubdueTargetId = 0;
     m_SubdueTargetUntil = 0.0;
     m_RemoteVictim = nullptr;
@@ -1732,12 +1733,9 @@ void SdkWorld::HoldLocalPair(uint64_t p_Id) {
             ReleaseRemoteVictim();
         ClearNpcMotion(m_LocalVictimId);
         CrashGuards::SetPuppet(m_LocalVictim, false);
-        // One animator for the whole pair, so every pose has one bone count: the outer one has the
-        // paired animation and is what the partner's game draws.
-        m_LocalVictimFinal = PoseHook::BodyAnimator(m_LocalVictim) != nullptr;
-        BlackBox::Note("victim", "local pair began for %016llx (poses from the %s animator)", static_cast<unsigned long long>(m_LocalVictimId),
-            m_LocalVictimFinal ? "outer" : "inner");
+        BlackBox::Note("victim", "local pair began for %016llx", static_cast<unsigned long long>(m_LocalVictimId));
     }
+    m_LocalVictimPosed = false;
     PoseHook::SetVictimSource(AnimatorOf(m_LocalVictim), PoseHook::BodyAnimator(m_LocalVictim));
 }
 
@@ -1747,8 +1745,18 @@ bool SdkWorld::SampleLocalPair(coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_
         return false;
 
     p_Flags = (Dead(m_LocalVictim) ? 0 : coop::NpcFlag_Alive) | (Pacified(m_LocalVictim) ? coop::NpcFlag_Pacified : 0);
-    if (PoseHook::VictimPoseInFrame(p_Xf, m_VictimBones, m_LocalVictimFinal) && m_VictimBones.size() <= coop::kMaxPoseBones)
+
+    // One animator for the whole pair, so every pose has one bone count: the outer one, which has
+    // the paired animation and is what the partner's game draws, else the inner. Chosen again
+    // until the first pose is captured (the outer can be found a moment late), then kept.
+    if (!m_LocalVictimPosed)
+        m_LocalVictimFinal = PoseHook::BodyAnimator(m_LocalVictim) != nullptr;
+    if (PoseHook::VictimPoseInFrame(p_Xf, m_VictimBones, m_LocalVictimFinal) && m_VictimBones.size() <= coop::kMaxPoseBones) {
         BonesToPose(m_VictimBones, p_Pose);
+        if (!std::exchange(m_LocalVictimPosed, true))
+            BlackBox::Note("victim", "local pair %016llx: poses from the %s animator, %zu bones", static_cast<unsigned long long>(m_LocalVictimId),
+                m_LocalVictimFinal ? "outer" : "inner", m_VictimBones.size());
+    }
     return true;
 }
 

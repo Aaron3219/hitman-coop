@@ -65,6 +65,7 @@ public:
             m_Id = p_Move.candidate;
             ++m_Pair;
             m_SeenAt = p_Now;
+            m_ReadAt = p_Now;
             m_Takedown = p_Move.takedown;
             m_DeadSince.reset();
             return { Event::Kind::Begin, m_Id, m_Pair };
@@ -76,34 +77,33 @@ public:
             m_Takedown |= p_Move.takedown;
         }
 
+        // The NPC itself can't be read for a moment (its transform, the NPC table refreshing).
         if (!p_Flags)
-            return End(p_Now, PairOutcome::None, "the victim can't be read");
+            return p_Now - m_ReadAt <= m_Timings.readGrace ? Event {} : End(p_Now, PairOutcome::None, "the victim can't be read");
+        m_ReadAt = p_Now;
 
         const bool s_Alive = (*p_Flags & NpcFlag_Alive) != 0;
-        const bool s_Pacified = (*p_Flags & NpcFlag_Pacified) != 0;
         if (s_Alive)
             m_DeadSince.reset();
         else if (!m_DeadSince)
             m_DeadSince = p_Now;
+        const PairOutcome s_Settled = Settled(p_Now, *p_Flags);
 
         // Picked up: the body's own sync has it from here.
         if (p_Move.heldBody == m_Id)
-            return End(p_Now, s_Alive ? (s_Pacified ? PairOutcome::KnockedOut : PairOutcome::None) : PairOutcome::Killed,
-                "its body was picked up");
+            return End(p_Now, s_Settled, "its body was picked up");
 
-        if (s_Seen)
+        // Held by the move, or a gap in reading the move (whatever state the victim is in: one
+        // down already is still being animated): the pair goes on.
+        const double s_Unseen = p_Now - m_SeenAt;
+        if (s_Seen || s_Unseen <= m_Timings.readGrace)
             return {};
 
-        const double s_Unseen = p_Now - m_SeenAt;
-        if (s_Alive && s_Pacified)
-            return End(p_Now, PairOutcome::KnockedOut, "knocked out");
-        if (!s_Alive && p_Now - *m_DeadSince >= m_Timings.deathConfirm)
-            return End(p_Now, PairOutcome::Killed, "killed");
+        if (s_Settled != PairOutcome::None)
+            return End(p_Now, s_Settled, s_Settled == PairOutcome::Killed ? "killed" : "knocked out");
 
         if (s_Alive) {
-            // On its feet: a gap in reading it, another NPC for a moment, or let go standing.
-            if (s_Unseen <= m_Timings.readGrace)
-                return {};
+            // On its feet: the move went on to another NPC, or let it go standing.
             if (p_Move.candidate && p_Move.candidate != m_Id)
                 return End(p_Now, PairOutcome::None, "the move went on to another NPC");
             if (!m_Takedown && s_Unseen > std::max(m_Timings.readGrace, m_Timings.upWait))
@@ -111,9 +111,10 @@ public:
         }
 
         // Reads as dead but not for long enough to count (a knock-out before its Pacify event),
-        // or still up after a takedown: wait for the game to settle it, a while at most.
+        // or still up after a takedown: wait for the game to settle it, a while at most. Then no
+        // outcome is guessed: the NPC scans tell it once it settles.
         if (s_Unseen > m_Timings.tailMax)
-            return End(p_Now, s_Alive ? PairOutcome::None : PairOutcome::Killed, "the tail ran out");
+            return End(p_Now, PairOutcome::None, "the tail ran out");
         return {};
     }
 
@@ -124,6 +125,16 @@ public:
     }
 
 private:
+    // Knocked out: alive and pacified. Killed: has read dead for deathConfirm (a knock-out reads
+    // as dead until the game's Pacify event). Anything else isn't settled.
+    PairOutcome Settled(double p_Now, uint8_t p_Flags) const {
+        if ((p_Flags & NpcFlag_Alive) && (p_Flags & NpcFlag_Pacified))
+            return PairOutcome::KnockedOut;
+        if (!(p_Flags & NpcFlag_Alive) && m_DeadSince && p_Now - *m_DeadSince >= m_Timings.deathConfirm)
+            return PairOutcome::Killed;
+        return PairOutcome::None;
+    }
+
     Event End(double p_Now, PairOutcome p_Outcome, const char* p_Reason) {
         const Event s_End { Event::Kind::End, m_Id, m_Pair, p_Outcome, p_Reason, p_Now - m_SeenAt };
         Reset();
@@ -133,13 +144,15 @@ private:
     PairTimings m_Timings;
     uint64_t m_Id = 0;
     uint16_t m_Pair = 0;
-    double m_SeenAt = 0.0;
+    double m_SeenAt = 0.0; // the move last held it
+    double m_ReadAt = 0.0; // the NPC itself was last read
     bool m_Takedown = false;
     std::optional<double> m_DeadSince;
 };
 
 // The watching side: which of the partner's victim messages to play, in what order. Frames of a
-// pair that ended, or of an older pair, are stale and dropped; an end applies to its own pair only.
+// pair that ended, or of an older pair, are stale and dropped. An older pair's end is not: it is
+// reliable, and a resend can arrive after the next pair's first (unreliable) frames.
 class VictimPairReceiver {
 public:
     enum class Accept : uint8_t {
@@ -147,6 +160,7 @@ public:
         Begin, // the first message of a new pair: a frame, or its end when every frame was lost
         Frame, // the next frame of the pair being played
         End,   // the end of the pair being played
+        LateEnd, // the end of an older pair, overtaken by the next pair's frames: only its outcome counts
     };
 
     uint64_t Id() const { return m_Id; }
@@ -156,7 +170,7 @@ public:
     Accept Receive(const MsgVictimPose& p_Msg) {
         const auto s_Order = static_cast<int16_t>(static_cast<uint16_t>(p_Msg.pair - m_Pair));
         if (m_Known && s_Order < 0)
-            return Accept::Drop;
+            return p_Msg.ended ? Accept::LateEnd : Accept::Drop;
 
         if (!m_Known || s_Order > 0) {
             m_Known = true;
