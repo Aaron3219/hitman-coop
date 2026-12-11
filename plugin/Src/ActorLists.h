@@ -8,8 +8,7 @@
 
 class ZActorManager;
 
-// Where the game's actor manager holds an actor. Unreadable lists normally give an unknown verdict.
-// The scene-delete callback can ignore a destroyed heap array's unreadable backing storage.
+// Where a live actor manager holds an actor. Unreadable lists give an unknown verdict.
 namespace ActorLists {
     bool CopyGuarded(void* p_To, const void* p_From, std::size_t p_Size);
 
@@ -41,12 +40,6 @@ namespace ActorLists {
                 Append(m_Unread, p_List);
         }
 
-        // A heap array of the actor manager. The game's clear destroys the manager in the step the
-        // stand-in is deleted after, and TArray's destructor frees the storage but keeps the
-        // pointers: one that can't be read then is no list the game walks (the next scene builds
-        // it anew). Found holding the actor, it still counts.
-        void AddFreedStorage(std::string_view p_List) { Append(m_Freed, p_List); }
-
         Check Result() const {
             if (!m_Holding.empty())
                 return { Held::Yes, m_Holding };
@@ -54,7 +47,7 @@ namespace ActorLists {
             if (!m_Unread.empty())
                 return { Held::Unknown, "(couldn't read: " + m_Unread + ")" };
 
-            return { Held::No, m_Freed.empty() ? std::string() : "(storage not readable: " + m_Freed + ")" };
+            return { Held::No, {} };
         }
 
     private:
@@ -62,7 +55,6 @@ namespace ActorLists {
 
         std::string m_Holding;
         std::string m_Unread;
-        std::string m_Freed;
     };
 
     // A TArray<TEntityRef<ZActor>> as the game reads it: inline when bit 62 of its third word is
@@ -106,12 +98,10 @@ namespace ActorLists {
 
     struct ArrayCheck {
         Held held;
-        bool unreadableHeap = false;
     };
 
     template <class Read>
     ArrayCheck CheckEntries(const Entries& p_Entries, const void* p_Actor, const Read& p_Read) {
-        bool s_ReadAny = false;
         bool s_ReadFailed = false;
         for (uint64_t i = 0; i < p_Entries.count; ++i) {
             uint64_t s_Actor = 0;
@@ -119,13 +109,12 @@ namespace ActorLists {
                 s_ReadFailed = true;
                 continue;
             }
-            s_ReadAny = true;
             if (s_Actor == reinterpret_cast<uint64_t>(p_Actor))
                 return { Held::Yes };
         }
 
         if (s_ReadFailed)
-            return { Held::Unknown, !s_ReadAny && !p_Entries.inlined };
+            return { Held::Unknown };
         return { Held::No };
     }
 
@@ -140,8 +129,7 @@ namespace ActorLists {
     // ReadArray with the guarded read; an unreadable array has no entries (for the trace's counts).
     Entries ArrayAt(uint64_t p_Array);
 
-    // Whether the actor manager's lists hold p_Actor. Pointers are only compared. Unknown without
-    // an actor manager, with the legacy SDK's layout, or when a list can't be read.
-    Check Holding(const void* p_Actor, bool p_AfterSceneDelete);
-    Check Holding(const ZActorManager& p_Manager, const void* p_Actor, bool p_AfterSceneDelete = false);
+    // Whether a live actor manager's lists hold p_Actor. Pointers are only compared. Unknown with
+    // the legacy SDK's layout or when a list can't be read.
+    Check Holding(const ZActorManager& p_Manager, const void* p_Actor);
 }

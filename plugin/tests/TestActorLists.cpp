@@ -73,7 +73,6 @@ TEST(ActorLists_ReadsAnInlineArray) {
     s_Memory.words[c_Array + 16] |= 2;
     const auto s_BadInline = ActorLists::InArray(c_Array, Actor(0xB0), s_Memory);
     CHECK(s_BadInline.held == Held::Unknown);
-    CHECK(!s_BadInline.unreadableHeap);
 }
 
 // Whatever can't be read may hold the actor: that is "can't tell", never "not there", since "not
@@ -82,7 +81,6 @@ TEST(ActorLists_AnArrayItCannotReadIsUnknown) {
     // The array itself.
     const auto s_MissingHeader = ActorLists::InArray(c_Array, Actor(0xB0), FakeMemory {});
     CHECK(s_MissingHeader.held == Held::Unknown);
-    CHECK(!s_MissingHeader.unreadableHeap);
     CHECK(!ActorLists::ReadArray(c_Array, FakeMemory {}).has_value());
 
     // One of its entries.
@@ -90,27 +88,23 @@ TEST(ActorLists_AnArrayItCannotReadIsUnknown) {
     s_Gap.words.erase(c_Entries + 8);
     const auto s_Partial = ActorLists::InArray(c_Array, Actor(0xA0), s_Gap);
     CHECK(s_Partial.held == Held::Unknown);
-    CHECK(!s_Partial.unreadableHeap);
     CHECK(ActorLists::InArray(c_Array, Actor(0xB0), s_Gap).held == Held::Yes);
 
     s_Gap.words.erase(c_Entries + 24);
     const auto s_NoStorage = ActorLists::InArray(c_Array, Actor(0xB0), s_Gap);
     CHECK(s_NoStorage.held == Held::Unknown);
-    CHECK(s_NoStorage.unreadableHeap);
 
     // An end before its beginning.
     FakeMemory s_Torn = ArrayOf({ 0xA0 });
     s_Torn.words[c_Array + 8] = c_Entries - 16;
     const auto s_BadBounds = ActorLists::InArray(c_Array, Actor(0xA0), s_Torn);
     CHECK(s_BadBounds.held == Held::Unknown);
-    CHECK(!s_BadBounds.unreadableHeap);
 
     // More entries than are ever checked.
     FakeMemory s_Long = ArrayOf({ 0xA0 });
     s_Long.words[c_Array + 8] = c_Entries + (ActorLists::c_MaxEntries + 1) * 16;
     const auto s_Excess = ActorLists::InArray(c_Array, Actor(0xB0), s_Long);
     CHECK(s_Excess.held == Held::Unknown);
-    CHECK(!s_Excess.unreadableHeap);
 }
 
 // Found in one list, the actor is held whatever the others say; not found anywhere it can read, it
@@ -131,26 +125,4 @@ TEST(ActorLists_CombinesTheListsVerdicts) {
     s_None.Add("enabled", Held::No);
     CHECK(s_None.Result().held == Held::No);
     CHECK(s_None.Result().detail.empty());
-}
-
-// The game's clear destroys the actor manager in the step the stand-in is deleted after: its heap
-// arrays are left pointing at freed storage (TArray's destructor frees it and keeps the pointers),
-// and the next scene builds them anew. Such an array found holding the actor still keeps it; one
-// whose storage can't be read is noted, but it is no list the game will walk.
-TEST(ActorLists_AFreedHeapArrayIsNotedButHoldsNothing) {
-    ActorLists::Verdicts s_Lists;
-    s_Lists.Add("enabled", Held::No);
-    s_Lists.AddFreedStorage("looking at");
-    CHECK(s_Lists.Result().held == Held::No);
-    CHECK(s_Lists.Result().detail == "(storage not readable: looking at)");
-
-    s_Lists.Add("spawned", Held::Yes);
-    CHECK(s_Lists.Result().held == Held::Yes);
-    CHECK(s_Lists.Result().detail == "spawned");
-
-    // A list the manager holds in itself is never taken for freed.
-    ActorLists::Verdicts s_Own;
-    s_Own.Add("enabled", Held::Unknown);
-    s_Own.AddFreedStorage("looking at");
-    CHECK(s_Own.Result().held == Held::Unknown);
 }

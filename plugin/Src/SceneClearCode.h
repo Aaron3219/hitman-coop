@@ -8,8 +8,7 @@
 #include <span>
 
 // A call site in ZEntitySceneContext::ClearScene (3.300.0: +0xb205a, Epic +0xb197a), where the
-// clear deletes the scene's entities: the actor manager (its destructor takes every actor off its
-// lists) and the bricks with the NPCs. The site is
+// clear deletes the scene's entities in one batch, the bricks with the NPCs among them. The site is
 //     movzx edx,sil; mov rcx,rbx; call <step>; test sil,sil
 // (the scene context in rbx, a flag in sil). SceneClearHook changes only the call's rel32, to a
 // near jump into an ordinary function that makes the same call, then calls back into the mod:
