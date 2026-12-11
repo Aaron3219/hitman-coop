@@ -297,11 +297,12 @@ void SdkWorld::LetGoOfScene() {
     PoseHook::ClearTargetPose();
     PoseHook::SetVictimSource(nullptr, nullptr);
     PoseHook::ClearExtraPoses();
+    m_PairMove = {};
     m_LocalVictim = nullptr;
     m_LocalVictimId = 0;
+    m_LocalVictimFinal = false;
     m_SubdueTargetId = 0;
     m_SubdueTargetUntil = 0.0;
-    m_LocalCombatTargetAt = -100.0;
     m_RemoteVictim = nullptr;
     m_RemoteVictimId = 0;
     m_RemoteVictimFrame.reset();
@@ -1506,7 +1507,7 @@ void SdkWorld::UpdatePoses() {
 
 void SdkWorld::RefreshNpcControl() {
     if (m_InScene) {
-        PickLocalVictim();
+        ReadLocalPairMove();
         RefreshSubdueTarget(SDK()->GetLocalPlayer().m_pInterfaceRef);
         UpdateStoryActors();
     }
@@ -1679,43 +1680,51 @@ void SdkWorld::RefreshSubdueTarget(const ZHitman5* p_Player) {
     }
 }
 
-void SdkWorld::PickLocalVictim() {
+namespace {
+constexpr uint64_t MoveBit(EBaseMovementType p_Type) { return uint64_t { 1 } << static_cast<unsigned>(p_Type); }
+
+// Paired moves that end with the victim down. Close combat (a fist fight, which a front takedown
+// also is) and grabbing a human shield can end with it on its feet.
+constexpr uint64_t c_TakedownMoves = MoveBit(EBaseMovementType::eMovementSnapNeck) |
+    MoveBit(EBaseMovementType::eMovementSilentTakedown) | MoveBit(EBaseMovementType::eMovementTakeDown) |
+    MoveBit(EBaseMovementType::eMovementFiberWireKill) | MoveBit(EBaseMovementType::eMovementContextKill) |
+    MoveBit(EBaseMovementType::eMovementPullVictimFromWindow) | MoveBit(EBaseMovementType::eMovementPushVictimThroughWindowAndRail) |
+    MoveBit(EBaseMovementType::eMovementKickVictimOverLedge);
+}
+
+void SdkWorld::ReadLocalPairMove() {
+    m_PairMove = {};
     if (!m_InScene)
         return;
     const auto s_Player = SDK()->GetLocalPlayer();
     const uint64_t s_Movements = HeroMovements(s_Player.m_pInterfaceRef);
+
+    // A body (down already) our 47 drags, dumps or throws: the body's own sync, not a pair. Kicking
+    // the held victim itself over a ledge is still the pair's.
+    ZActor* s_Body = nullptr;
+    BodyStorage::Action s_Action;
+    if (BodyStorage::GetPlayerBody(s_Player.m_pInterfaceRef, s_Movements, s_Body, s_Action) && s_Body && ActorDown(s_Body) &&
+        !(s_Action == BodyStorage::Action::OverEdge && s_Body == m_LocalVictim))
+        m_PairMove.heldBody = NpcIdOf(s_Body);
+
     auto* s_Victim = BodyStorage::GetPairedVictim(s_Player.m_pInterfaceRef, s_Movements);
-    constexpr uint64_t c_KickOverEdge = uint64_t { 1 } << static_cast<unsigned>(EBaseMovementType::eMovementKickVictimOverLedge);
-    if (s_Victim && s_Victim != m_LocalVictim && (s_Movements & c_KickOverEdge)) {
-        ZActor* s_Body = nullptr;
-        BodyStorage::Action s_Action;
-        if (BodyStorage::GetPlayerBody(s_Player.m_pInterfaceRef, s_Movements, s_Body, s_Action) &&
-            s_Body == s_Victim && s_Action == BodyStorage::Action::OverEdge &&
-            std::ranges::any_of(m_NpcsById, [s_Victim](const auto& p_Entry) { return p_Entry.second == s_Victim; }) && ActorDown(s_Victim))
-            s_Victim = nullptr;
-    }
-    // Close combat can clear its selected opponent at impact while it still owns the animation.
-    constexpr uint64_t c_CloseCombat = uint64_t { 1 } << static_cast<unsigned>(EBaseMovementType::eMovementCloseCombat);
-    if (!(s_Movements & c_CloseCombat))
-        m_LocalCombatTargetAt = -100.0;
-    else if (s_Victim)
-        m_LocalCombatTargetAt = m_Now;
-    else if (m_Now - m_LocalCombatTargetAt < 0.15 && m_LocalVictim && FindNpc(m_LocalVictimId) == m_LocalVictim)
-        s_Victim = m_LocalVictim;
+    if (s_Victim && NpcIdOf(s_Victim) == m_PairMove.heldBody)
+        s_Victim = nullptr;
+    m_PairMove.candidate = NpcIdOf(s_Victim);
+    m_PairMove.takedown = (s_Movements & c_TakedownMoves) != 0;
 
-    if (s_Victim == m_LocalVictim) {
-        if (m_LocalVictim && FindNpc(m_LocalVictimId) == m_LocalVictim)
-            PoseHook::SetVictimSource(AnimatorOf(m_LocalVictim), PoseHook::BodyAnimator(m_LocalVictim));
+    // Keep sampling the held victim from its current animators (they can be replaced).
+    if (m_LocalVictim && FindNpc(m_LocalVictimId) == m_LocalVictim)
+        PoseHook::SetVictimSource(AnimatorOf(m_LocalVictim), PoseHook::BodyAnimator(m_LocalVictim));
+}
+
+void SdkWorld::HoldLocalPair(uint64_t p_Id) {
+    ZActor* s_Actor = p_Id ? FindNpc(p_Id) : nullptr;
+    if (s_Actor == m_LocalVictim && (s_Actor ? p_Id : 0) == m_LocalVictimId)
         return;
-    }
 
-    const uint64_t s_Previous = std::exchange(m_LocalVictimId, 0);
-    if (s_Victim) {
-        const auto s_It = std::ranges::find_if(m_NpcsById, [s_Victim](const auto& p_Entry) { return p_Entry.second == s_Victim; });
-        if (s_It != m_NpcsById.end())
-            m_LocalVictimId = s_It->first;
-    }
-    m_LocalVictim = m_LocalVictimId ? s_Victim : nullptr;
+    const uint64_t s_Previous = std::exchange(m_LocalVictimId, s_Actor ? p_Id : 0);
+    m_LocalVictim = s_Actor;
     if (s_Previous)
         BlackBox::Note("victim", "local pair ended for %016llx", static_cast<unsigned long long>(s_Previous));
     if (m_LocalVictim) {
@@ -1723,35 +1732,29 @@ void SdkWorld::PickLocalVictim() {
             ReleaseRemoteVictim();
         ClearNpcMotion(m_LocalVictimId);
         CrashGuards::SetPuppet(m_LocalVictim, false);
-        BlackBox::Note("victim", "local pair began for %016llx (hero movements %016llx)",
-            static_cast<unsigned long long>(m_LocalVictimId), static_cast<unsigned long long>(s_Movements));
+        // One animator for the whole pair, so every pose has one bone count: the outer one has the
+        // paired animation and is what the partner's game draws.
+        m_LocalVictimFinal = PoseHook::BodyAnimator(m_LocalVictim) != nullptr;
+        BlackBox::Note("victim", "local pair began for %016llx (poses from the %s animator)", static_cast<unsigned long long>(m_LocalVictimId),
+            m_LocalVictimFinal ? "outer" : "inner");
     }
     PoseHook::SetVictimSource(AnimatorOf(m_LocalVictim), PoseHook::BodyAnimator(m_LocalVictim));
 }
 
-bool SdkWorld::GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) {
-    if (m_VictimSendOff)
+bool SdkWorld::SampleLocalPair(coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) {
+    p_Pose = {};
+    if (!m_InScene || !m_LocalVictim || FindNpc(m_LocalVictimId) != m_LocalVictim || !ActorTransform(m_LocalVictim, p_Xf))
         return false;
 
-    if (!m_InScene || !m_LocalVictim)
-        return false;
-
-    if (FindNpc(m_LocalVictimId) != m_LocalVictim || !ActorTransform(m_LocalVictim, p_Xf))
-        return false;
-
-    p_Id = m_LocalVictimId;
-    p_Flags = (Dead(m_LocalVictim) ? 0 : coop::NpcFlag_Alive) |
-        (Pacified(m_LocalVictim) ? coop::NpcFlag_Pacified : 0);
-    if (PoseHook::SourcePoseInFrame(p_Xf, m_VictimBones, 1) && m_VictimBones.size() <= coop::kMaxPoseBones)
+    p_Flags = (Dead(m_LocalVictim) ? 0 : coop::NpcFlag_Alive) | (Pacified(m_LocalVictim) ? coop::NpcFlag_Pacified : 0);
+    if (PoseHook::VictimPoseInFrame(p_Xf, m_VictimBones, m_LocalVictimFinal) && m_VictimBones.size() <= coop::kMaxPoseBones)
         BonesToPose(m_VictimBones, p_Pose);
-    else
-        p_Pose = {};
     return true;
 }
 
-void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) {
+bool SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) {
     if (!m_InScene || m_Mirror)
-        return;
+        return false;
 
     ZActor* s_Actor = FindNpc(p_Id);
 
@@ -1783,7 +1786,7 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
     }
 
     if (!s_Actor || !s_Actor->m_bEnabled || s_Actor == m_LocalVictim)
-        return;
+        return false;
 
     // The reliable outcome owns the transition to local physics. A delayed or
     // duplicated animation frame can never knock out, kill or move the rigid body.
@@ -1791,7 +1794,7 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
     if (ActorDown(s_Actor)) {
         if (s_Actor == m_RemoteVictim)
             ReleaseRemoteVictim();
-        return;
+        return false;
     }
     if (s_Actor != m_RemoteVictim) {
         ReleaseRemoteVictim();
@@ -1829,7 +1832,7 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
     if (p_Pose.rotations.size() >= 2)
         PoseToBones(p_Pose, m_RemoteVictimBones);
     if (m_RemoteVictimBones.empty())
-        return;
+        return true;
 
     void* s_Animator = NpcAnimatorOf(s_Actor);
     void* s_Inner = AnimatorOf(s_Actor);
@@ -1856,7 +1859,7 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
 
         if (PoseHook::NativePoseOf(s_Animator, s_Native) == 0 || s_Native.empty()) {
             PoseHook::SetPoseFor(s_Animator, {});
-            return;
+            return true;
         }
 
         m_RemoteVictimRigDiffer = CountDisagreeing(m_RemoteVictimBones, s_Native);
@@ -1869,21 +1872,25 @@ void SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
         if (m_RemoteVictimRig < 0) {
             m_RigRejected.insert(s_Actor);
             ReleaseRemoteVictim();
-            return;
+            return false;
         }
     }
 
+    // All of the pose or none of it, on whichever of its animators has that skeleton (the outer
+    // one, normally): a pose for the other's bone count once moved only the root, and the NPC
+    // stood there in its own idle animation (see PoseHook::TakeExtraCounts, logged at release).
     if (m_RemoteVictimRig > 0 && m_VictimTestApply != 2) {
         const auto* s_Frame = m_VictimTestApply == 0 ? &p_Xf : nullptr;
-        if (PoseHook::SetPoseFor(s_Animator, m_RemoteVictimBones, s_Frame) && s_Frame)
+        if (PoseHook::SetPoseFor(s_Animator, m_RemoteVictimBones, s_Frame, true) && s_Frame)
             m_RemoteVictimFrame = p_Xf;
         if (s_Inner && !m_VictimTest)
-            PoseHook::SetPoseFor(s_Inner, m_RemoteVictimBones, s_Frame);
+            PoseHook::SetPoseFor(s_Inner, m_RemoteVictimBones, s_Frame, true);
     }
     else
         PoseHook::SetPoseFor(s_Animator, {});
 
     ++m_VictimPosesShown;
+    return true;
 }
 
 void SdkWorld::ReleaseRemoteVictim() {
@@ -1896,6 +1903,15 @@ void SdkWorld::ReleaseRemoteVictim() {
 
     if (m_Trace)
         m_Trace("victim: released " + std::string(s_Actor->m_sActorName.c_str()) + " flags " + std::to_string(m_RemoteVictimFlags));
+
+    // How its pose took on each animator: one for another skeleton applies nothing there.
+    const auto s_Outer = PoseHook::TakeExtraCounts(m_RemoteVictimAnimator);
+    const auto s_Inner = PoseHook::TakeExtraCounts(m_RemoteVictimInnerAnimator);
+    CoopLog::Fmt(coop::LogLevel::Info, "victim",
+        "%016llx let go (flags %u), %zu-bone pose: outer animator %u bones, %u updates posed, %u for another count, %u pin failures; "
+        "inner %u bones, %u posed, %u another count, %u pin failures",
+        static_cast<unsigned long long>(m_RemoteVictimId), m_RemoteVictimFlags, m_RemoteVictimBones.size(), s_Outer.nativeBones, s_Outer.applied,
+        s_Outer.otherBones, s_Outer.pinFailed, s_Inner.nativeBones, s_Inner.applied, s_Inner.otherBones, s_Inner.pinFailed);
 
     if (m_RemoteVictimStilled && FindNpc(m_RemoteVictimId) == s_Actor && !m_SessionPuppets.contains(m_RemoteVictimId))
         CrashGuards::SetPuppet(s_Actor, false);
@@ -3392,10 +3408,13 @@ ZActor* SdkWorld::FindNpc(uint64_t p_Id) const {
     return s_It == m_NpcsById.end() ? nullptr : s_It->second;
 }
 
-bool SdkWorld::CanDriveNpc(ZActor* p_Actor) const {
+bool SdkWorld::CanSampleNpc(ZActor* p_Actor) const {
     return p_Actor && p_Actor->m_bEnabled && p_Actor != m_LocalVictim && p_Actor != m_RemoteVictim &&
-        p_Actor != FindNpc(m_SubdueTargetId) &&
         !m_LocalTalkActors.contains(p_Actor) && !ActorDown(p_Actor) && !p_Actor->m_bIsBeingDragged && !p_Actor->m_bIsBeingDumped;
+}
+
+bool SdkWorld::CanDriveNpc(ZActor* p_Actor) const {
+    return CanSampleNpc(p_Actor) && p_Actor != FindNpc(m_SubdueTargetId);
 }
 
 void SdkWorld::ClearNpcMotion(uint64_t p_Id) {
@@ -3658,7 +3677,7 @@ void SdkWorld::WatchNpcPoses(const std::vector<uint64_t>& p_Ids) {
 bool SdkWorld::GetNpcPose(uint64_t p_Id, const coop::Transform& p_Frame, coop::Pose& p_Out) {
     ZActor* s_Actor = FindNpc(p_Id);
 
-    if (!CanDriveNpc(s_Actor) || !PoseHook::WatchedPose(NpcAnimatorOf(s_Actor), p_Frame, m_NpcPoseBones))
+    if (!CanSampleNpc(s_Actor) || !PoseHook::WatchedPose(NpcAnimatorOf(s_Actor), p_Frame, m_NpcPoseBones))
         return false;
 
     BonesToPose(m_NpcPoseBones, p_Out);

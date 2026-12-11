@@ -15,6 +15,7 @@
 #include "Log.h"
 #include "Protocol.h"
 #include "Socket.h"
+#include "VictimPair.h"
 
 namespace coop {
 
@@ -65,10 +66,19 @@ public:
     virtual void SetRemoteSkeleton(const std::vector<int16_t>& /*p_Parents*/) {}
     virtual void ShowRemotePose(const Pose& /*p_Pose*/) {}
 
-    // Paired motion with the victim's own world transform as the pose frame.
-    virtual uint64_t LocalPairedNpc() const { return 0; }
-    virtual bool GetLocalVictim(uint64_t& /*p_Id*/, Transform& /*p_Xf*/, Pose& /*p_Pose*/, uint8_t& /*p_Flags*/) { return false; }
-    virtual void ShowRemoteVictim(uint64_t /*p_Id*/, const Transform& /*p_Xf*/, const Pose& /*p_Pose*/, uint8_t /*p_Flags*/) {}
+    // Paired moves (takedowns, chokes, fights; see VictimPair.h). Our 47's move as read now:
+    virtual PairMove LocalPairMove() { return {}; }
+    // The NPC the session streams as our 47's victim (0: none), from the pair's beginning to its
+    // end (through read gaps and the tail after the move lets go): the world samples it, and runs
+    // it here whatever the partner's game says.
+    virtual void HoldLocalPair(uint64_t /*p_Id*/) {}
+    // The held NPC's world transform and NpcFlag_*, and its pose (root in that transform) when one
+    // was captured since the last call (empty otherwise). False when it can't be read.
+    virtual bool SampleLocalPair(Transform& /*p_Xf*/, Pose& /*p_Pose*/, uint8_t& /*p_Flags*/) { return false; }
+    // The partner's victim, played on our copy of it. True when this game holds it for the stream
+    // (its AI off, placed and posed from it); false when it can't (not active here, already down
+    // here, or our own 47's victim). Once held it stays held until ReleaseRemoteVictim.
+    virtual bool ShowRemoteVictim(uint64_t /*p_Id*/, const Transform& /*p_Xf*/, const Pose& /*p_Pose*/, uint8_t /*p_Flags*/) { return false; }
     virtual void ReleaseRemoteVictim() {}
 
     // Mission NPCs only; the partner's stand-in must not be listed.
@@ -177,6 +187,16 @@ struct SessionConfig {
     double deathConfirm = 0.25;
     double deathConfirmDown = 1.0;
     double killEvidenceWait = 3.0;
+    // Paired moves (see VictimPair.h; its deathConfirm is the one above).
+    PairTimings pair;
+    // The partner's victim is let go when its stream falls silent this long (the link, or a lost
+    // end), or this long after its end when the outcome couldn't be applied yet (the NPC not active
+    // here; the outcome is still applied once it is).
+    double victimSilence = 0.6;
+    double victimOutcomeHold = 1.5;
+    // Our 47's victim stays in contact (ours to run, its outcome ours to tell, see RecentPair) this
+    // long after its last frame.
+    double victimContactHold = 1.5;
     // An NPC at this alert level or above stays with the game that runs it (2: agitated, so
     // anything but calm): its search or fight is in that game's AI only, and handed over
     // mid-search it stood where it was with the other game's AI knowing nothing (was 4: alerted).
@@ -335,6 +355,7 @@ private:
     void QueueNpcOutcome(const MsgNpcDied& p_Outcome, bool p_Dead, double p_Now);
     void UpdateNpcOutcomes(double p_Now);
     void ReportNpcKnockout(const NpcState& p_Npc, uint32_t p_TimeMs);
+    bool HostAcceptsKill(uint64_t p_Id, bool p_Placed) const;
     void UpdateOutfit();
     void UpdateSkeleton(double p_Now);
     void UpdateNpcsHost(double p_Now);
@@ -560,23 +581,38 @@ private:
             return s_Result;
         }
     };
+    // The partner's victim, as played here (see VictimPair.h).
+    VictimPairReceiver m_VictimIn;
     TimedBuffer<VictimMotion> m_VictimMotion;
     uint64_t m_VictimId = 0;
     double m_VictimLastReceive = -100.0;
-    bool m_VictimShown = false;
+    bool m_VictimShown = false; // this game held it for the stream at some point (release it)
     VictimMotion m_VictimScratch;
-    MsgVictimPose m_VictimSend;
-    uint64_t m_SendingVictim = 0;
-    bool m_SentFirstVictimPose = false;
-    uint64_t m_LastVictimUpdateId = 0;
-    uint32_t m_LastVictimUpdateMs = 0;
     uint32_t m_FirstVictimUpdateMs = 0;
     std::optional<uint32_t> m_VictimEndMs;
-    bool m_VictimEndedDown = false;
+    PairOutcome m_VictimOutcome = PairOutcome::None;
+    struct PeerPairStats {
+        uint32_t frames = 0, shown = 0, notHeld = 0, dropped = 0;
+        size_t bones = 0;
+        double began = 0.0;
+    } m_VictimInStats;
 
-    void ResetVictim();
+    // Our 47's victim, as streamed from here.
+    VictimPairSender m_PairOut;
+    MsgVictimPose m_VictimSend;
+    Transform m_PairLastXf;
+    struct OwnPairStats {
+        uint32_t frames = 0, noPose = 0, otherBones = 0;
+        size_t bones = 0;
+        double began = 0.0;
+    } m_PairOutStats;
+
+    void OnPeerVictim(const MsgVictimPose& p_Msg, double p_Now);
+    void ResetVictim(const char* p_Why = nullptr);
     void ResetVictimStream();
-    void UpdateLocalVictim(double p_Now, uint32_t p_TimeMs);
+    void UpdateLocalPair(double p_Now, uint32_t p_TimeMs);
+    void BeginLocalPair(const VictimPairSender::Event& p_Begin, double p_Now);
+    void EndLocalPair(const VictimPairSender::Event& p_End, double p_Now, uint32_t p_TimeMs);
     bool m_RemoteAvatarShown = false;
     bool m_HasLocalOutfitSent = false;
     OutfitDesc m_LastSentOutfit;
@@ -688,7 +724,7 @@ private:
         return s_It != m_ClaimedUntil.end() && m_LastTick < s_It->second;
     }
     bool RecentPair(uint64_t p_Id) const { return p_Id && p_Id == m_ContactId && m_TickNow < m_ContactUntil; }
-    bool InContact(uint64_t p_Id) const { return p_Id && (p_Id == m_World.LocalPairedNpc() || RecentPair(p_Id) || Claimed(p_Id)); }
+    bool InContact(uint64_t p_Id) const { return p_Id && (p_Id == m_PairOut.Id() || RecentPair(p_Id) || Claimed(p_Id)); }
     double m_NextNpcPoseSend = 0.0;
     uint32_t m_PuppetFrame = 0;
     std::vector<uint64_t> m_PoseIds;

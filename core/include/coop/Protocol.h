@@ -26,7 +26,9 @@ namespace coop {
 // 32: body transitions and skeleton samples play on the avatar's timeline.
 // 35: animated roots in world space, and held body poses relative to the avatar's grip.
 // 38: paired victim poses use the victim's own frame and have an explicit end.
-constexpr uint32_t kProtocolVersion = 38;
+// 39: each pair is numbered, and its end carries the outcome (no separate knock-out or death
+//     message for a paired victim).
+constexpr uint32_t kProtocolVersion = 39;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -232,13 +234,20 @@ struct MsgPose {
     bool Read(ByteReader& r);
 };
 
-// An NPC in a paired animation. The pose root is relative to its own world placement.
+// How a paired move left its victim, as the game that ran the move settled it.
+enum class PairOutcome : uint8_t { None, KnockedOut, Killed };
+
+// An NPC in a paired animation (a takedown, a choke, a fight), streamed by the game whose 47 holds
+// it. The pose root is relative to its own world placement. Each pair has its own number; its end
+// is sent reliably once the outcome is settled, with where the NPC was let go.
 struct MsgVictimPose {
-    MsgPose body; // epoch, sender time and the NPC's pose when a capture is available
+    MsgPose body; // epoch, sender time and the NPC's pose (empty: placement only, hold the last pose)
     uint64_t id = 0;
+    uint16_t pair = 0; // the sender's pair number, increasing
     Transform xf;
     uint8_t flags = 0; // NpcFlag_* as the sender sees the NPC
-    bool ended = false; // reliable; playback releases the actor at this sender time
+    bool ended = false; // playback applies the outcome and lets the actor go at this sender time
+    PairOutcome outcome = PairOutcome::None; // only with ended
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
