@@ -18,6 +18,7 @@
 class ZTemplateEntityFactory;
 
 #include "Hotkeys.h"
+#include "MenuWindowState.h"
 #include "SdkWorld.h"
 #include "TestChannel.h"
 #include "Updater.h"
@@ -300,6 +301,7 @@ private:
     void DrawChatTab(const coop::SessionStatus& p_Status);
     void DrawMissionTab(const coop::SessionStatus& p_Status);
     void DrawSettingsTab();
+    bool DrawMenuAppearance();
     void DrawHotkeysTab();
     void DrawAboutTab(const coop::SessionStatus& p_Status);
     void DrawHistory();
@@ -412,7 +414,9 @@ private:
     bool m_ToastKillFeed = true, m_ToastChallenges = true, m_ToastAlerts = true, m_ToastChat = true;
     float m_ToastSeconds = 8.f;
     float m_OverlayScale = 1.f;
-    float m_WindowScale = 1.f;
+    float m_WindowScale = Kit::MenuScalePolicy::c_Default;
+    Kit::MenuWindowState m_MenuWindow;
+    Kit::MenuZoomEdit m_MenuZoomEdit;
     int m_RadarRange = 1;     // 25, 50 or 100 m
     float m_RadarSize = 1.f;
     int m_MaxMarks = 1;

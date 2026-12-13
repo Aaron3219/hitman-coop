@@ -5,6 +5,10 @@ Both players always need the same version.
 
 ## Unreleased
 
+- The F2 menu now has zoom presets and a percentage slider under Settings > Menu appearance.
+  At 4K you can shrink the whole window to 50%. The default and existing scale settings stay the same.
+  Changing zoom resizes the window proportionally, and you can reset its size separately.
+
 - Takedowns sync for both players. The partner's victim stood still through the takedown,
   then dropped and flung its ragdoll at the end. Several causes:
   - The pair ended the moment 47's move let go, before the game had registered the knock-out, so
