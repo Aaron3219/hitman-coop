@@ -74,22 +74,42 @@ public:
         ++remotePoses;
     }
 
-    uint64_t LocalPairedNpc() const override { return victim.id; }
+    // Our 47's move holds `victim` (id 0: none); once the move lets go, the held NPC is read from
+    // the NPC list (no pose).
+    coop::PairMove LocalPairMove() override { return { inScene ? victim.id : 0, victimTakedown, heldBody }; }
+    void HoldLocalPair(uint64_t p_Id) override {
+        heldPair = p_Id;
+        ++pairHolds;
+    }
 
-    bool GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override {
-        if (!inScene || !victim.id)
+    bool SampleLocalPair(coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override {
+        if (!inScene || !heldPair)
             return false;
 
-        p_Id = victim.id;
-        p_Xf = victim.xf;
-        p_Pose = victim.pose;
-        p_Flags = victim.flags;
+        if (victim.id == heldPair) {
+            p_Xf = victim.xf;
+            p_Pose = victim.pose;
+            p_Flags = victim.flags;
+            return true;
+        }
+
+        const auto s_It = npcs.find(heldPair);
+        if (s_It == npcs.end())
+            return false;
+        p_Xf = s_It->second.xf;
+        p_Pose = {};
+        p_Flags = s_It->second.flags;
         return true;
     }
 
-    void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override {
-        remoteVictim = { p_Id, p_Xf, p_Pose, p_Flags };
+    bool ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override {
+        if (!npcs.empty() && !npcs.contains(p_Id))
+            return false; // not loaded here
+        // A frame without a pose keeps the last one (as the game's copy does).
+        const bool s_Keep = p_Pose.rotations.empty() && remoteVictim.id == p_Id;
+        remoteVictim = { p_Id, p_Xf, s_Keep ? remoteVictim.pose : p_Pose, p_Flags };
         ++remoteVictimPoses;
+        return true;
     }
 
     void ReleaseRemoteVictim() override {
@@ -166,6 +186,7 @@ public:
     }
 
     bool ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<coop::Transform>& p_Placement) override {
+        ++(p_Dead ? deathOutcomes : knockoutOutcomes)[p_Id];
         const auto s_Actor = npcs.find(p_Id);
         if (s_Actor == npcs.end())
             return false;
@@ -176,6 +197,7 @@ public:
     }
 
     std::optional<coop::Transform> outcomePlacement;
+    std::map<uint64_t, int> deathOutcomes, knockoutOutcomes; // every outcome the session applied, even to one down already
 
     void CollectItemChanges(std::vector<coop::ItemChange>& p_Out) override {
         p_Out.insert(p_Out.end(), itemChanges.begin(), itemChanges.end());
@@ -323,7 +345,11 @@ public:
         coop::Pose pose;
         uint8_t flags = 0;
     };
-    Victim victim;       // the NPC our 47 is taking down (id 0: none)
+    Victim victim;       // the NPC our 47's move holds (id 0: none)
+    bool victimTakedown = false; // the move is a takedown (not a plain fight)
+    uint64_t heldBody = 0;       // the body our 47 drags or dumps
+    uint64_t heldPair = 0;       // the NPC the session streams as our victim
+    int pairHolds = 0;
     Victim remoteVictim; // the partner's, as last shown
     int remoteVictimPoses = 0;
     std::vector<coop::ItemChange> itemChanges; // ours, waiting to be collected

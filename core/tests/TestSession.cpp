@@ -320,39 +320,234 @@ TEST(Session_PoseFollowsTheAvatar) {
     CHECK(d.hostWorld.remoteVictimPoses == 0);
 }
 
-TEST(Session_VictimStreamsAndReleases) {
+// The client's 47 takes down an NPC: its pose reaches the host from the first captured pose on,
+// and the host's copy is let go only with the pair's outcome. The move lets go before the NPC's
+// knock-out registers (the game's Pacify event comes later): the end waits for it, so the host's
+// copy never stands up again before being knocked out from wherever it then stood.
+TEST(Session_VictimStreamsFromItsFirstPoseAndEndsWithItsOutcome) {
     Duo d(22);
-    d.HostLoads(c_Miami, 0);
-    d.ClientLoads(c_Miami, 0, 0.f);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
     d.Start();
     REQUIRE(d.StepUntilSynced(2.0));
 
-    // The client's 47 chokes an NPC: its pose and place reach the host while it lasts.
-    d.clientWorld.victim.id = 77;
-    d.clientWorld.victim.xf.pos = { 2.f, 1.f, 0.f };
-    d.clientWorld.victim.flags = NpcFlag_Alive;
-    d.Step(0.5);
-    REQUIRE(d.hostWorld.remoteVictim.id == 77);
-    CHECK(d.hostWorld.remoteVictim.pose.rotations.empty());
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, {}, NpcFlag_Alive };
+    d.clientWorld.victimTakedown = true;
+    d.Step(0.5, false);
+    CHECK(d.clientWorld.heldPair == c_Npc);
+    CHECK_MSG(d.hostWorld.remoteVictimPoses == 0, "nothing played before a pose was captured");
 
     d.clientWorld.pose.rotations.resize(2);
     d.clientWorld.victim.pose.rotations.assign(231, Quat {});
-
-    for (int i = 0; i < 120; ++i)
-        d.Step(1.0 / 60.0);
-
+    d.Step(2.0, false);
     CHECK(d.hostWorld.remoteVictimPoses > 30);
-    CHECK(d.hostWorld.remoteVictim.id == 77);
+    CHECK(d.hostWorld.remoteVictim.id == c_Npc && d.hostWorld.remoteVictim.pose.rotations.size() == 231);
     CHECK(Distance(d.hostWorld.remoteVictim.xf.pos, d.clientWorld.victim.xf.pos) < 0.001f);
 
-    // Knocked out, then let go: the host is told to release it once.
-    d.clientWorld.victim.flags = NpcFlag_Alive | NpcFlag_Pacified;
-    d.Step(0.5);
-    CHECK(d.hostWorld.remoteVictim.flags == (NpcFlag_Alive | NpcFlag_Pacified));
-    d.clientWorld.victim.id = 0;
-    d.Step(1.0);
-    CHECK(d.hostWorld.remoteVictim.id == 0);
+    // The move lets go; the NPC still reads as standing a while, then is knocked out.
+    d.clientWorld.npcs[c_Npc].xf.pos.x += 0.6f; // where the animation left it
+    const auto s_LetGo = d.clientWorld.npcs[c_Npc].xf;
+    d.clientWorld.victim = {};
+    d.Step(0.5, false);
+    CHECK(d.clientWorld.heldPair == c_Npc);
+    CHECK_MSG(d.hostWorld.remoteVictimReleases == 0 && d.hostWorld.remoteVictim.id == c_Npc, "held, not let go standing");
+    CHECK(!d.hostWorld.knockOuts.count(c_Npc));
+
+    d.clientWorld.npcs[c_Npc].flags |= NpcFlag_Pacified;
+    d.Step(1.0, false);
+    CHECK(d.clientWorld.heldPair == 0);
+    CHECK(d.hostWorld.knockOuts[c_Npc] == 1);
+    CHECK(d.hostWorld.remoteVictimReleases == 1 && d.hostWorld.remoteVictim.id == 0);
+    REQUIRE(d.hostWorld.outcomePlacement);
+    CHECK(Distance(d.hostWorld.outcomePlacement->pos, s_LetGo.pos) < 0.001f);
+
+    // Told once, with the end: no separate knock-out after it, and nothing echoes back.
+    d.Step(2.0, false);
+    CHECK(d.hostWorld.knockOuts[c_Npc] == 1 && d.clientWorld.knockOuts.empty());
+}
+
+// A takedown that kills: the kill rides on the end, and the host (who tells deaths) kills it once.
+TEST(Session_AClientsPairedKillIsAppliedByTheHostOnce) {
+    Duo d(23);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.pose.rotations.resize(2);
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+    d.clientWorld.victimTakedown = true;
+    d.Step(1.0, false);
+    REQUIRE(d.hostWorld.remoteVictim.id == c_Npc);
+
+    // A snap of the neck: it reads dead while the move still holds it, then the move lets go.
+    d.clientWorld.npcs[c_Npc].flags = 0;
+    d.clientWorld.victim.flags = 0;
+    d.Step(0.3, false);
+    d.clientWorld.victim = {};
+    d.Step(1.5, false);
+    CHECK(d.hostWorld.killCalls[c_Npc] == 1);
     CHECK(d.hostWorld.remoteVictimReleases == 1);
+    CHECK(d.hostWorld.knockOuts.empty());
+    d.Step(2.0, false);
+    CHECK(d.hostWorld.killCalls[c_Npc] == 1 && d.clientWorld.killCalls[c_Npc] == 0);
+}
+
+// The client's pair ends in a kill of an NPC the host's game already has dead: not killed again.
+TEST(Session_TheHostRefusesAPairedKillOfAnNpcDeadThere) {
+    Duo d(27);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.pose.rotations.resize(2);
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+    d.clientWorld.victimTakedown = true;
+    d.Step(1.0, false);
+    REQUIRE(d.hostWorld.remoteVictim.id == c_Npc);
+
+    d.hostWorld.npcs[c_Npc].flags = 0; // died here meanwhile (a shot, an accident)
+    d.Step(0.3, false);
+    d.clientWorld.npcs[c_Npc].flags = 0;
+    d.clientWorld.victim.flags = 0;
+    d.Step(0.3, false);
+    d.clientWorld.victim = {};
+    d.Step(0.8, false);
+    CHECK(d.clientWorld.heldPair == 0);
+    CHECK_MSG(d.hostWorld.remoteVictimReleases == 1, "with no outcome to apply here, let go at the end, not held on");
+    d.Step(1.0, false);
+    CHECK_MSG(d.hostWorld.deathOutcomes[c_Npc] == 0, "the client's kill isn't applied to an NPC dead here");
+}
+
+// The stream falls silent mid-takedown (a burst of loss, a hitch): the watcher lets its copy go,
+// and takes it up again with the pair's next frames.
+TEST(Session_AVictimStreamThatResumesIsPlayedAgain) {
+    Duo d(28);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.pose.rotations.resize(2);
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+    d.clientWorld.victimTakedown = true;
+    d.Step(1.0, false);
+    REQUIRE(d.hostWorld.remoteVictim.id == c_Npc);
+
+    d.net->config.cut = true;
+    d.Step(0.9, false);
+    d.net->config.cut = false;
+    CHECK(d.hostWorld.remoteVictim.id == 0 && d.hostWorld.remoteVictimReleases == 1);
+    d.Step(0.8, false);
+    CHECK(d.clientWorld.heldPair == c_Npc);
+    CHECK_MSG(d.hostWorld.remoteVictim.id == c_Npc, "the pair's next frames are played again");
+}
+
+// The pair ends with nothing settled (picked up while it read dead for a moment); the attacker's
+// scans then tell the death. When that is here before the end plays, the copy waits for it,
+// rather than standing up for a moment and then dropping from wherever it got to.
+TEST(Session_AnOutcomeHereBeforeTheEndPlaysIsWaitedFor) {
+    SessionConfig s_Config;
+    s_Config.adaptiveDelay = false;
+    s_Config.interpolationDelay = 0.45;
+    Duo d(29, s_Config, s_Config);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.pose.rotations.resize(2);
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+    d.clientWorld.victimTakedown = true;
+    d.Step(1.0, false);
+    REQUIRE(d.hostWorld.remoteVictim.id == c_Npc);
+
+    d.clientWorld.victim = {};
+    d.clientWorld.npcs[c_Npc].flags = 0;
+    d.clientWorld.heldBody = c_Npc;
+    bool s_ReleasedFirst = false;
+    d.onStep = [&](double) {
+        if (d.hostWorld.remoteVictimReleases && !d.hostWorld.killCalls[c_Npc])
+            s_ReleasedFirst = true;
+    };
+    d.Step(2.0, false);
+    d.onStep = nullptr;
+    CHECK(d.clientWorld.heldPair == 0);
+    CHECK(d.hostWorld.killCalls[c_Npc] == 1);
+    CHECK_MSG(!s_ReleasedFirst, "held until the death was applied, not let go standing first");
+}
+
+// A fist fight let go with the NPC on its feet: the partner's copy is let go soon after, standing.
+TEST(Session_AFightLetGoStandingReleasesTheNpcSoon) {
+    Duo d(24);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.hostWorld.pose.rotations.resize(2);
+    d.hostWorld.victim = { c_Npc, d.hostWorld.npcs[c_Npc].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+    d.Step(1.0, false);
+    REQUIRE(d.clientWorld.remoteVictim.id == c_Npc);
+
+    d.hostWorld.victim = {};
+    d.Step(0.9, false);
+    CHECK(d.clientWorld.remoteVictim.id == 0 && d.clientWorld.remoteVictimReleases == 1);
+    CHECK(d.clientWorld.knockOuts.empty() && d.clientWorld.killCalls.empty());
+}
+
+// Dragging the body away right after the takedown: the pair ends at once, the body's sync has it.
+TEST(Session_PickingUpTheVictimsBodyEndsThePair) {
+    Duo d(25);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.hostWorld.pose.rotations.resize(2);
+    d.hostWorld.victim = { c_Npc, d.hostWorld.npcs[c_Npc].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive | NpcFlag_Pacified };
+    d.hostWorld.npcs[c_Npc].flags |= NpcFlag_Pacified;
+    d.hostWorld.victimTakedown = true;
+    d.Step(1.0, false);
+    REQUIRE(d.hostWorld.heldPair == c_Npc);
+
+    d.hostWorld.heldBody = c_Npc;
+    d.Step(0.1, false);
+    CHECK(d.hostWorld.heldPair == 0);
+}
+
+// A pose with another bone count mid-pair (the other animator's) is never played: placement only.
+TEST(Session_OnePairPlaysOneBoneCount) {
+    Duo d(26);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.hostWorld.pose.rotations.resize(2);
+    d.hostWorld.victim = { c_Npc, d.hostWorld.npcs[c_Npc].xf, { std::vector<Quat>(231), {}, {} }, NpcFlag_Alive };
+    d.Step(0.6, false);
+    REQUIRE(d.clientWorld.remoteVictim.pose.rotations.size() == 231);
+
+    size_t s_Other = 0;
+    d.hostWorld.victim.pose.rotations.assign(180, Quat {});
+    d.onStep = [&](double) {
+        if (d.clientWorld.remoteVictim.id && d.clientWorld.remoteVictim.pose.rotations.size() != 231)
+            ++s_Other;
+    };
+    d.Step(0.6, false);
+    d.onStep = nullptr;
+    CHECK(s_Other == 0);
+    CHECK(d.clientWorld.remoteVictim.id == c_Npc);
 }
 
 TEST(Session_VictimEndsOnTimeAndLatePosesCannotRestartIt) {
@@ -374,7 +569,7 @@ TEST(Session_VictimEndsOnTimeAndLatePosesCannotRestartIt) {
     d.Step(0.06); // old pose datagrams arrive after the end
     d.net->config.minLatency = d.net->config.maxLatency = 0.025;
     d.clientWorld.victim = {};
-    d.Step(0.23);
+    d.Step(0.45); // unreadable: the pair ends after readGrace, then plays out on the 0.1 s delay
     CHECK(d.hostWorld.remoteVictim.id == 0);
     d.Step(0.35);
     CHECK(d.hostWorld.remoteVictim.id == 0 && d.hostWorld.remoteVictimReleases == 1);

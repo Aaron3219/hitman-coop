@@ -51,9 +51,10 @@ public:
     void ShowRemotePose(const coop::Pose& p_Pose) override;
     bool GetLocalSkeleton(std::vector<int16_t>& p_Out) override;
     void SetRemoteSkeleton(const std::vector<int16_t>& p_Parents) override;
-    uint64_t LocalPairedNpc() const override { return m_LocalVictimId; }
-    bool GetLocalVictim(uint64_t& p_Id, coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override;
-    void ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override;
+    coop::PairMove LocalPairMove() override { return m_PairMove; }
+    void HoldLocalPair(uint64_t p_Id) override;
+    bool SampleLocalPair(coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override;
+    bool ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override;
     void ReleaseRemoteVictim() override;
     void ListNpcs(std::vector<coop::NpcState>& p_Out) const override;
     bool IsStoryTalkTarget(uint64_t p_Id) const override { return m_StoryTalkTargets.contains(p_Id); }
@@ -636,7 +637,10 @@ public:
     void NoteNpcTable();
     void FlushNpcPins();
     void ClearNpcMotion(uint64_t p_Id);
+    // May the partner's stream drive it here (a puppet) / may its pose be read and sent to them.
+    // The two differ by the NPC under our 47's subdue prompt: run by our AI, still streamed.
     bool CanDriveNpc(ZActor* p_Actor) const;
+    bool CanSampleNpc(ZActor* p_Actor) const;
     struct StandInItem {
         uint64_t id = 0;
         std::string repositoryId;
@@ -781,14 +785,19 @@ private:
     std::vector<PoseHook::Bone> m_PoseScratch;
     std::vector<PoseHook::Bone> m_LocalBones;
     std::vector<PoseHook::Bone> m_RemoteBones;
-    // The NPC our 47 is choking, killing or dragging, streamed to the partner.
-    void PickLocalVictim();
+    // Our 47's paired move as read this frame (the session decides the pair, see VictimPair.h),
+    // and the NPC the session holds as our victim: sampled, and run by our game, until the pair's end.
+    void ReadLocalPairMove();
     void RefreshSubdueTarget(const ZHitman5* p_Player);
+    coop::PairMove m_PairMove;
+    int32_t m_LastHeroMovement = -1; // logged on change
+    uint64_t m_LastPairCandidate = 0;
     ZActor* m_LocalVictim = nullptr;
     uint64_t m_LocalVictimId = 0;
+    bool m_LocalVictimFinal = false; // its poses come from the outer (final) animator, else the inner
+    bool m_LocalVictimPosed = false; // a pose was captured this pair: the animator is kept
     uint64_t m_SubdueTargetId = 0;
     double m_SubdueTargetUntil = 0.0;
-    double m_LocalCombatTargetAt = -100.0;
     std::optional<coop::Transform> m_RemoteVictimFrame;
     std::vector<PoseHook::Bone> m_VictimBones;
     // The partner's victim, posed and placed as on their screen.
@@ -797,6 +806,7 @@ private:
     uint8_t m_RemoteVictimFlags = 0;
     void* m_RemoteVictimAnimator = nullptr;
     void* m_RemoteVictimInnerAnimator = nullptr;
+    PoseHook::ExtraCounts m_RemoteVictimOuterCounts, m_RemoteVictimInnerCounts; // of its animators until now (logged at release)
     std::vector<PoseHook::Bone> m_RemoteVictimBones;
     uint64_t m_VictimPosesShown = 0;
     int m_RemoteVictimRig = 0; // 0: not checked yet, 1: its skeleton fits the pose, -1: it doesn't

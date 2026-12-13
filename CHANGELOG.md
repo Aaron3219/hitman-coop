@@ -5,6 +5,37 @@ Both players always need the same version.
 
 ## Unreleased
 
+- Takedowns sync for both players. The partner's victim stood still through the takedown,
+  then dropped and flung its ragdoll at the end. Several causes:
+  - The pair ended the moment 47's move let go, before the game had registered the knock-out, so
+    the watching game let the NPC stand up and later knocked it out from wherever it stood.
+  - Each stream mixed poses from the NPC's two animators. A pose for the other animator's bone
+    count moved only the root, so the NPC stayed in its own idle animation.
+  - Frames went out with no pose.
+  - The pair ended and restarted whenever the victim couldn't be read for a frame.
+
+  Each pair is now numbered and kept through read gaps. It streams poses from one animator and
+  only once a pose exists, and lasts until the knock-out or death is settled. Its end carries
+  that outcome, which the watching game applies from the frame it played last. A fist fight that
+  ends with the NPC on its feet lets it go at once, and dragging the body ends the pair. The NPC
+  under 47's subdue prompt keeps streaming its pose until the takedown starts. Each pair writes
+  one `victim` line to both players' logs. Both players need network protocol 39.
+
+- Takedowns are recognised at all. 47's moves were read from the wrong word of his state: a game
+  flag word (aiming, surrendering, "fired last frame") was taken for the list of his movements, so
+  no takedown was ever seen. The host's takedowns showed anyway, through the host's own NPC sync;
+  a joining player's stood still on both screens. They are now read from 47's current movement, as
+  the game's own takedown checks do, and only the current move can name a victim (a finished
+  move's old victim no longer starts a stream). Carrying and dumping bodies used the same reading.
+
+- The partner's stand-in keeps facing the way the partner turns after a vault (Dartmoor's
+  restricted area most easily). It kept one fixed heading until a restart, often even after one:
+  the game moves characters through their motion component, which keeps its own rotation and put
+  it back whenever it settled the character onto the ground. The mod now gives that component the
+  same rotation for every character it places itself (the stand-in, the NPCs the partner's game
+  runs, the partner's takedown victim). Where the game build doesn't match, placement is as before
+  and the log's start lines say `character motion sync: off`.
+
 - Plays the partner's evaluated body pose on the avatar timeline during drags and dumps. The
   container is filled at the visible end of the move and the game's own HUD clears the actor's
   unconscious icon. Both players need network protocol 32.

@@ -1,0 +1,308 @@
+#include "TestFramework.h"
+#include "coop/VictimPair.h"
+
+using namespace coop;
+
+namespace {
+using Kind = VictimPairSender::Event::Kind;
+
+constexpr uint8_t c_Up = NpcFlag_Alive;
+constexpr uint8_t c_Out = NpcFlag_Alive | NpcFlag_Pacified;
+constexpr uint8_t c_Dead = 0;
+constexpr double c_Tick = 1.0 / 30.0;
+
+// Steps a sender at 30 Hz with the same move and flags until an event, or for p_Seconds.
+VictimPairSender::Event Run(VictimPairSender& p_Sender, double& p_Now, double p_Seconds, const PairMove& p_Move,
+    std::optional<uint8_t> p_Flags) {
+    const double s_End = p_Now + p_Seconds;
+    while (p_Now < s_End) {
+        p_Now += c_Tick;
+        const auto s_Event = p_Sender.Update(p_Now, p_Move, p_Flags);
+        if (s_Event.kind != Kind::None)
+            return s_Event;
+    }
+    return {};
+}
+}
+
+TEST(VictimPair_BeginsOnTheMovesVictim) {
+    VictimPairSender s;
+    CHECK(s.Update(0.0, {}, std::nullopt).kind == Kind::None);
+    const auto e = s.Update(0.1, { 7, true }, std::nullopt);
+    CHECK(e.kind == Kind::Begin && e.id == 7 && e.pair == 1);
+    CHECK(s.Id() == 7);
+}
+
+// The cause of the victim standing up again on the watcher's screen: the move let go of it before
+// its knock-out registered, and the end said "alive". The end must wait for the outcome.
+TEST(VictimPair_EndWaitsForTheKnockoutAfterTheMoveLetsGo) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    CHECK(Run(s, t, 1.0, { 7, true }, c_Up).kind == Kind::None); // the takedown plays
+
+    // The move lets go; the NPC still reads as standing for half a second, then is knocked out.
+    CHECK(Run(s, t, 0.5, {}, c_Up).kind == Kind::None);
+    CHECK(s.Id() == 7);
+    const auto e = Run(s, t, 0.2, {}, c_Out);
+    CHECK(e.kind == Kind::End && e.id == 7 && e.outcome == PairOutcome::KnockedOut);
+    CHECK(e.tail > 0.45 && e.tail < 0.6);
+    CHECK(s.Id() == 0);
+}
+
+// A knock-out reads as dead until the game's Pacify event: it must never end as a kill.
+TEST(VictimPair_AKnockoutThatReadsDeadForAMomentIsNotAKill) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    CHECK(Run(s, t, 0.15, {}, c_Dead).kind == Kind::None); // shorter than deathConfirm
+    const auto e = Run(s, t, 0.1, {}, c_Out);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::KnockedOut);
+}
+
+TEST(VictimPair_AKillEndsOnceItHolds) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    const double s_LetGo = t;
+    const auto e = Run(s, t, 1.0, {}, c_Dead);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::Killed);
+    CHECK(t - s_LetGo >= 0.25 && t - s_LetGo < 0.35);
+}
+
+// Down already while the move still holds it (a choke that goes on): not ended until let go,
+// then once the move is gone for longer than a read gap.
+TEST(VictimPair_StreamsWhileTheMoveHoldsAnNpcAlreadyDown) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    CHECK(Run(s, t, 1.0, { 7, true }, c_Out).kind == Kind::None);
+    const double s_LetGo = t;
+    const auto e = Run(s, t, 1.0, {}, c_Out);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::KnockedOut);
+    CHECK(t - s_LetGo > 0.19 && t - s_LetGo < 0.3);
+}
+
+// A frame or two without the victim (close combat clears its opponent at impact) is no end.
+TEST(VictimPair_AReadGapKeepsThePair) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 0.3, { 7, false }, c_Up);
+    CHECK(Run(s, t, 0.15, {}, c_Up).kind == Kind::None);
+    CHECK(Run(s, t, 0.5, { 7, false }, c_Up).kind == Kind::None);
+    CHECK(s.Id() == 7 && s.Pair() == 1);
+}
+
+// The selector shows another NPC for a moment mid-fight: the pair stays on its victim.
+TEST(VictimPair_NoSwitchToAnotherNpcForAMoment) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 0.3, { 7, false }, c_Up);
+    CHECK(Run(s, t, 0.1, { 9, false }, c_Up).kind == Kind::None);
+    CHECK(Run(s, t, 0.3, { 7, false }, c_Up).kind == Kind::None);
+    CHECK(s.Id() == 7);
+
+    // For good: the first pair ends standing, and the other begins after it.
+    const auto e = Run(s, t, 0.5, { 9, false }, c_Up);
+    CHECK(e.kind == Kind::End && e.id == 7 && e.outcome == PairOutcome::None);
+    const auto b = s.Update(t + c_Tick, { 9, false }, std::nullopt);
+    CHECK(b.kind == Kind::Begin && b.id == 9 && b.pair == 2);
+}
+
+// A fist fight let go with the NPC up ends soon, standing: no freeze, no knock-out.
+TEST(VictimPair_AFightLetGoStandingEndsSoon) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 0.5, { 7, false }, c_Up);
+    const double s_LetGo = t;
+    const auto e = Run(s, t, 2.0, {}, c_Up);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::None);
+    CHECK(t - s_LetGo < 0.45);
+}
+
+// After a takedown that somehow leaves it standing, the tail is bounded.
+TEST(VictimPair_TheTailIsBounded) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    const double s_LetGo = t;
+    const auto e = Run(s, t, 3.0, {}, c_Up);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::None);
+    CHECK(t - s_LetGo > 0.95 && t - s_LetGo < 1.1);
+}
+
+// Dragged or dumped: the body's own sync has it, the pair ends at once with how it lies.
+TEST(VictimPair_PickingUpTheBodyEndsThePair) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    PairMove s_Drag;
+    s_Drag.heldBody = 7;
+    const auto e = s.Update(t + c_Tick, s_Drag, c_Out);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::KnockedOut);
+}
+
+// The victim down already while the move still plays it (a snap of the neck, a choke going on):
+// a moment without reading it is no end, or the partner's copy would drop mid-animation.
+TEST(VictimPair_AReadGapKeepsThePairOfAVictimAlreadyDown) {
+    for (const uint8_t s_Flags : { c_Dead, c_Out }) {
+        VictimPairSender s;
+        double t = 0.0;
+        s.Update(t, { 7, true }, std::nullopt);
+        CHECK(Run(s, t, 0.6, { 7, true }, s_Flags).kind == Kind::None);
+        CHECK(Run(s, t, 0.1, {}, s_Flags).kind == Kind::None);
+        CHECK(Run(s, t, 0.5, { 7, true }, s_Flags).kind == Kind::None);
+        CHECK(s.Id() == 7 && s.Pair() == 1);
+    }
+}
+
+// Picked up while it reads dead before its Pacify event: that may be a knock-out, so no kill is told.
+TEST(VictimPair_ABodyPickedUpBeforeItsDeathHoldsIsNoKill) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    PairMove s_Drag;
+    s_Drag.heldBody = 7;
+    const auto e = s.Update(t + c_Tick, s_Drag, c_Dead);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::None);
+}
+
+// The tail runs out with the NPC flickering between readings: no kill is guessed.
+TEST(VictimPair_TheTailRunningOutGuessesNoKill) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    // Dead for six ticks (under deathConfirm), up for one, until 0.8 s; then dead to the end.
+    const double s_LetGo = t;
+    for (int i = 1; t - s_LetGo < 0.8; ++i)
+        CHECK(s.Update(t += c_Tick, {}, i % 7 ? c_Dead : c_Up).kind == Kind::None);
+    CHECK(s.Update(t += c_Tick, {}, c_Up).kind == Kind::None);
+    const auto e = Run(s, t, 1.0, {}, c_Dead); // dead, not yet for deathConfirm, when the tail runs out
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::None);
+    CHECK(t - s_LetGo < 1.1);
+}
+
+// A choke's victim can read dead (a knock-out before its Pacify event) while the move still
+// holds it: its death is counted from the move letting go only, so the knock-out still settles.
+TEST(VictimPair_DeadWhileHeldCountsFromTheLetGo) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.3, { 7, true }, c_Up);
+    CHECK(Run(s, t, 0.6, { 7, true }, c_Dead).kind == Kind::None);
+    CHECK(Run(s, t, 0.24, {}, c_Dead).kind == Kind::None);
+    const auto e = Run(s, t, 0.2, {}, c_Out);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::KnockedOut);
+}
+
+// A chain: 47 goes from one victim, down but not settled, straight to the next. The next one's
+// takedown must stream from its start, so the first pair ends once the move is on the other.
+TEST(VictimPair_TheMoveGoingOnToAnotherNpcEndsADownVictimsPair) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    const double s_Switch = t;
+    const auto e = Run(s, t, 1.0, { 9, true }, c_Dead);
+    CHECK(e.kind == Kind::End && e.id == 7 && e.outcome == PairOutcome::None);
+    CHECK(t - s_Switch < 0.3);
+    const auto b = s.Update(t + c_Tick, { 9, true }, std::nullopt);
+    CHECK(b.kind == Kind::Begin && b.id == 9);
+}
+
+// The victim can't be read for a tick (its transform, the NPC table refreshing): the pair holds.
+TEST(VictimPair_AMomentUnreadableKeepsThePair) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.3, { 7, true }, c_Up);
+    CHECK(Run(s, t, 0.1, { 7, true }, std::nullopt).kind == Kind::None);
+    CHECK(Run(s, t, 0.3, { 7, true }, c_Up).kind == Kind::None);
+    CHECK(s.Id() == 7 && s.Pair() == 1);
+}
+
+TEST(VictimPair_AVictimThatCantBeReadEndsStanding) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.3, { 7, true }, c_Up);
+    const double s_Lost = t;
+    const auto e = Run(s, t, 1.0, { 7, true }, std::nullopt);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::None);
+    CHECK(t - s_Lost > 0.19 && t - s_Lost < 0.3);
+}
+
+namespace {
+MsgVictimPose Frame(uint64_t p_Id, uint16_t p_Pair, uint32_t p_Ms, bool p_Ended = false) {
+    MsgVictimPose m;
+    m.id = p_Id;
+    m.pair = p_Pair;
+    m.body.timeMs = p_Ms;
+    m.ended = p_Ended;
+    return m;
+}
+}
+
+TEST(VictimPairReceiver_PlaysOnePairInOrder) {
+    using A = VictimPairReceiver::Accept;
+    VictimPairReceiver r;
+    CHECK(r.Receive(Frame(7, 1, 100)) == A::Begin);
+    CHECK(r.Receive(Frame(7, 1, 133)) == A::Frame);
+    CHECK(r.Receive(Frame(7, 1, 120)) == A::Drop); // overtaken
+    CHECK(r.Receive(Frame(7, 1, 133)) == A::Drop); // a duplicate
+    CHECK(r.Receive(Frame(7, 1, 166, true)) == A::End);
+    CHECK(r.Ended());
+    CHECK(r.Receive(Frame(7, 1, 200)) == A::Drop); // late frames can't restart an ended pair
+}
+
+// An end and the next pair's beginning in the same millisecond, and late frames of the old one.
+TEST(VictimPairReceiver_TheNextPairIsTheNextNumber) {
+    using A = VictimPairReceiver::Accept;
+    VictimPairReceiver r;
+    r.Receive(Frame(7, 1, 100));
+    CHECK(r.Receive(Frame(7, 1, 166, true)) == A::End);
+    CHECK(r.Receive(Frame(7, 2, 166)) == A::Begin); // the same NPC taken again
+    CHECK(r.Receive(Frame(7, 1, 150)) == A::Drop);
+    CHECK(r.Receive(Frame(7, 2, 200)) == A::Frame);
+    CHECK(r.Id() == 7 && r.Pair() == 2);
+}
+
+// Every frame of a pair lost, only its reliable end arrives: the outcome must still be applied.
+TEST(VictimPairReceiver_AnEndAloneStillCounts) {
+    using A = VictimPairReceiver::Accept;
+    VictimPairReceiver r;
+    r.Receive(Frame(7, 1, 100));
+    CHECK(r.Receive(Frame(9, 2, 300, true)) == A::Begin);
+    CHECK(r.Id() == 9 && r.Ended());
+    CHECK(r.Receive(Frame(9, 2, 250)) == A::Drop);
+}
+
+// A pair's reliable end, resent after a loss, arrives after the next pair's first unreliable
+// frames: its outcome still has to be applied, though its frames are stale.
+TEST(VictimPairReceiver_AnOlderPairsLateEndStillTellsItsOutcome) {
+    using A = VictimPairReceiver::Accept;
+    VictimPairReceiver r;
+    r.Receive(Frame(7, 1, 100));
+    CHECK(r.Receive(Frame(9, 2, 300)) == A::Begin);
+    CHECK(r.Receive(Frame(7, 1, 250)) == A::Drop);
+    CHECK(r.Receive(Frame(7, 1, 260, true)) == A::LateEnd);
+    CHECK(r.Id() == 9 && r.Pair() == 2 && !r.Ended());
+    CHECK(r.Receive(Frame(9, 2, 333)) == A::Frame);
+}
+
+TEST(VictimPairReceiver_PairNumbersWrap) {
+    using A = VictimPairReceiver::Accept;
+    VictimPairReceiver r;
+    r.Receive(Frame(7, 0xffff, 100));
+    CHECK(r.Receive(Frame(8, 0, 200)) == A::Begin);
+    CHECK(r.Receive(Frame(7, 0xffff, 300)) == A::Drop);
+}

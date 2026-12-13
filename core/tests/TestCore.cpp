@@ -386,20 +386,32 @@ TEST(Protocol_VictimPoseFitsAndRoundTrips) {
     m.body.timeMs = 77;
     m.body.pose.rotations.assign(231, Quat {});
     m.id = 0x1234567890abcdefull;
+    m.pair = 0xfffe;
     m.xf.pos = { 3.f, -2.f, 1.f };
     m.flags = NpcFlag_Pacified;
 
     const auto s_Bytes = Encode(m);
     CHECK_MSG(s_Bytes.size() <= kMaxMessageSize, "%zu bytes", s_Bytes.size());
     REQUIRE(Decode(s_Bytes, o));
-    CHECK(o.id == m.id && o.flags == NpcFlag_Pacified && o.body.pose.rotations.size() == 231);
+    CHECK(o.id == m.id && o.pair == 0xfffe && o.flags == NpcFlag_Pacified && o.body.pose.rotations.size() == 231);
     CHECK(Distance(o.xf.pos, m.xf.pos) < 1e-6f);
-    CHECK(!o.ended);
+    CHECK(!o.ended && o.outcome == PairOutcome::None);
+
+    // Only the end of a pair carries an outcome, and an end carries no pose.
+    m.outcome = PairOutcome::KnockedOut;
+    CHECK(!Decode(Encode(m), o));
     m.ended = true;
     CHECK(!Decode(Encode(m), o));
     m.body.pose = {};
     REQUIRE(Decode(Encode(m), o));
-    CHECK(o.ended && o.id == m.id && o.body.pose.rotations.empty());
+    CHECK(o.ended && o.id == m.id && o.pair == 0xfffe && o.outcome == PairOutcome::KnockedOut && o.body.pose.rotations.empty());
+    m.outcome = PairOutcome::Killed;
+    REQUIRE(Decode(Encode(m), o));
+    CHECK(o.outcome == PairOutcome::Killed);
+
+    auto s_Unknown = Encode(m);
+    s_Unknown.back() = 3; // past Killed
+    CHECK(!Decode(s_Unknown, o));
 }
 
 TEST(Protocol_RejectsTrailingBytes) {

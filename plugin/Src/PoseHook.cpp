@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <utility>
 #include <mutex>
 #include <shared_mutex>
 
@@ -68,6 +69,10 @@ std::atomic<uint32_t>& BodyBucket(void* p_Animator) {
 }
 
 constexpr size_t c_Channels = 2;
+// A captured pose older than this is stale: its animator has stopped updating (or was swapped).
+constexpr uint64_t c_SampleMaxAgeMs = 150;
+// A world matrix counts as the character's only within this many metres (squared) of it.
+constexpr float c_NearSquared = 6.f * 6.f;
 constexpr size_t c_Extras = 64;  // the partner's victim and their NPCs near us (puppets)
 constexpr size_t c_Watched = 40; // our NPCs near the partner, whose poses we send (Session's npcPoseMax and some)
 
@@ -80,6 +85,8 @@ std::vector<PoseHook::Bone> g_ExtraPoses[c_Extras];
 std::optional<PoseHook::Pin> g_ExtraPins[c_Extras];
 std::vector<PoseHook::Bone> g_ExtraNative[c_Extras]; // the target's own first bones, before ours
 uint32_t g_ExtraNativeCount[c_Extras] {};
+bool g_ExtraFullOnly[c_Extras] {};          // every bone or nothing (the partner's victim)
+PoseHook::ExtraCounts g_ExtraCounts[c_Extras]; // since the slot was set up or last read
 std::atomic<void*> g_Watched[c_Watched] {};
 PoseSample g_WatchedPoses[c_Watched];
 std::atomic<uint64_t> g_Calls { 0 };
@@ -187,7 +194,7 @@ bool WorldRows(const float* p_Raw, const float* p_Near, float p_Rows[4][3], bool
             return false;
 
         const float s_X = p_Rows[3][0] - p_Near[0], s_Y = p_Rows[3][1] - p_Near[1], s_Z = p_Rows[3][2] - p_Near[2];
-        return Rigid(p_Rows) && (!p_RequireNear || s_X * s_X + s_Y * s_Y + s_Z * s_Z < 36.f);
+        return Rigid(p_Rows) && (!p_RequireNear || s_X * s_X + s_Y * s_Y + s_Z * s_Z < c_NearSquared);
     };
 
     if (const int s_Known = p_Layout.load(std::memory_order_relaxed))
@@ -234,7 +241,7 @@ void CaptureAttachmentPose(std::array<PoseSample, 2>& p_Samples, const PoseHook:
 
 bool SampleWorldRoot(const PoseSample& p_Sample, const coop::Vec3& p_Near, coop::Transform& p_Out, bool p_CheckLocation = true) {
     using namespace DirectX;
-    if (p_Sample.bones.size() < 2 || !p_Sample.capturedAt || GetTickCount64() - p_Sample.capturedAt > 150)
+    if (p_Sample.bones.size() < 2 || !p_Sample.capturedAt || GetTickCount64() - p_Sample.capturedAt > c_SampleMaxAgeMs)
         return false;
 
     const float s_Pos[] { p_Near.x, p_Near.y, p_Near.z };
@@ -362,14 +369,27 @@ void ApplyExtraPose(void* p_Animator, int p_Slot, PoseHook::Bone* p_Bones, uint3
 
     const auto& s_Pose = g_ExtraPoses[p_Slot];
     const auto& s_Pin = g_ExtraPins[p_Slot];
-    if (s_Pose.empty() || (s_Pose.size() != p_Count && !s_Pin))
+    auto& s_Counts = g_ExtraCounts[p_Slot];
+    s_Counts.nativeBones = p_Count;
+    if (s_Pose.empty())
         return;
+    // A pose for another skeleton (the character's other animator): a pinned slot still gets its
+    // placement from the root; a full-only one is left to its own animation.
+    const bool s_Whole = s_Pose.size() == p_Count;
+    if (!s_Whole) {
+        ++s_Counts.otherBones;
+        if (!s_Pin || g_ExtraFullOnly[p_Slot])
+            return;
+    }
     auto s_Root = s_Pose.front();
     if (s_Pin) {
-        if (!ApplyPin(s_Root, *s_Pin, p_World, p_Layout))
+        if (!ApplyPin(s_Root, *s_Pin, p_World, p_Layout)) {
+            ++s_Counts.pinFailed;
             return;
+        }
         p_Pinned = false;
     }
+    s_Counts.applied += s_Whole ? 1 : 0;
     const uint32_t s_Copy = s_Pose.size() == p_Count ? p_Count : 1;
     for (uint32_t i = 0; i < s_Copy; ++i) {
         const auto& s_From = i == 0 ? s_Root : s_Pose[i];
@@ -404,8 +424,10 @@ bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_
     const float s_Angle = 2.f * std::acos(std::min(1.f, std::fabs(XMVectorGetW(s_FixRot))));
     const float s_Off = XMVectorGetX(XMVector3Length(s_Fix.r[3]));
 
-    if (!std::isfinite(s_Angle) || !std::isfinite(s_Off))
+    if (!std::isfinite(s_Angle) || !std::isfinite(s_Off)) {
+        g_PinUnusable.fetch_add(1, std::memory_order_relaxed);
         return false;
+    }
     const bool s_Aligned = s_Angle < 0.004f && s_Off < 0.004f;
     if (s_Aligned && !p_Exact && !p_Pin.worldRotation && !p_Pin.worldPosition) {
         g_PinAligned.fetch_add(1, std::memory_order_relaxed);
@@ -992,9 +1014,6 @@ bool PoseHook::SourcePoseInFrame(const coop::Transform& p_Frame, std::vector<Bon
             s_FinalRoot = s_Root;
     }
     std::lock_guard s_Lock(g_Mutex);
-    if (p_Channel == 1 && g_FinalVictimPose.capturedAt + 50 >= g_SourcePoses[1].capturedAt &&
-        PoseInFrame(g_FinalVictimPose, p_Frame, p_Out))
-        return true;
     if (!PoseInFrame(g_SourcePoses[p_Channel], p_Frame, p_Out))
         return false;
     if (s_FinalRoot)
@@ -1002,7 +1021,12 @@ bool PoseHook::SourcePoseInFrame(const coop::Transform& p_Frame, std::vector<Bon
     return true;
 }
 
-bool PoseHook::SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose, const coop::Transform* p_Frame) {
+bool PoseHook::VictimPoseInFrame(const coop::Transform& p_Frame, std::vector<Bone>& p_Out, bool p_Final) {
+    std::lock_guard s_Lock(g_Mutex);
+    return PoseInFrame(p_Final ? g_FinalVictimPose : g_SourcePoses[1], p_Frame, p_Out);
+}
+
+bool PoseHook::SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose, const coop::Transform* p_Frame, bool p_FullOnly) {
     if (!p_Animator)
         return false;
 
@@ -1016,6 +1040,7 @@ bool PoseHook::SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose, con
         if (g_Extras[i] == p_Animator) {
             g_ExtraPoses[i] = p_Pose;
             g_ExtraPins[i] = s_Pin;
+            g_ExtraFullOnly[i] = p_FullOnly;
             return true;
         }
 
@@ -1030,6 +1055,8 @@ bool PoseHook::SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose, con
     g_ExtraPins[s_Free] = s_Pin;
     g_ExtraNative[s_Free].clear();
     g_ExtraNativeCount[s_Free] = 0;
+    g_ExtraFullOnly[s_Free] = p_FullOnly;
+    g_ExtraCounts[s_Free] = {};
     g_Extras[s_Free] = p_Animator;
     return true;
 }
@@ -1155,7 +1182,7 @@ std::optional<coop::Quat> PoseHook::WorldRootRotation(void* p_Animator, const co
     const float s_Pos[] { p_Frame.pos.x, p_Frame.pos.y, p_Frame.pos.z };
     for (const auto& s_Root : s_Samples) {
         float s_Rows[4][3];
-        if (!s_Root.capturedAt || s_Now - s_Root.capturedAt > 150 ||
+        if (!s_Root.capturedAt || s_Now - s_Root.capturedAt > c_SampleMaxAgeMs ||
             !WorldRows(s_Root.world, s_Pos, s_Rows, true, s_Root.final ? g_BodyWorldLayout : g_PinLayout))
             continue;
 
@@ -1222,6 +1249,16 @@ uint64_t PoseHook::Calls() {
 
 uint64_t PoseHook::TargetCalls() {
     return g_TargetCalls;
+}
+
+PoseHook::ExtraCounts PoseHook::TakeExtraCounts(void* p_Animator) {
+    std::lock_guard s_Lock(g_Mutex);
+
+    for (size_t i = 0; i < c_Extras; ++i)
+        if (p_Animator && g_Extras[i] == p_Animator)
+            return std::exchange(g_ExtraCounts[i], { .nativeBones = g_ExtraCounts[i].nativeBones });
+
+    return {};
 }
 
 uint32_t PoseHook::NativePoseOf(void* p_Animator, std::vector<Bone>& p_Out) {

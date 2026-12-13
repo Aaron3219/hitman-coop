@@ -41,6 +41,10 @@ bool TakeSourcePose(std::vector<Bone>& p_Out, size_t p_Channel = 0);
 // Samples the pose and its animation transform together, then converts the root to p_Frame.
 bool SourcePoseInFrame(const coop::Transform& p_Frame, std::vector<Bone>& p_Out, size_t p_Channel = 0,
     std::optional<coop::Vec3>* p_Grip = nullptr);
+// Our 47's victim (see SetVictimSource), from one animator only, so a pair's poses all have one
+// bone count: the final (outer) one, which has the paired animation and is what gets drawn, or the
+// inner Morpheme one where the outer can't be hooked.
+bool VictimPoseInFrame(const coop::Transform& p_Frame, std::vector<Bone>& p_Out, bool p_Final);
 // The pose the target is given every frame until cleared. Bones beyond the target's count are
 // ignored; translations are only applied to bone 0 and 1 (root and pelvis) unless p_AllPositions,
 // so the stand-in keeps its own limb lengths.
@@ -53,10 +57,28 @@ void SetTargetMask(const std::vector<uint8_t>& p_Mask);
 // Target bone i copies source bone p_Map[i] (-1: keeps its own). Empty: the same index.
 void SetTargetMap(const std::vector<int32_t>& p_Map);
 
-// Extra targets (the partner's takedown victims): each animator is given its pose every frame
-// until cleared. False when all slots are in use.
-bool SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose, const coop::Transform* p_Frame = nullptr);
+// Extra targets (the partner's takedown victims, their NPCs near us): each animator is given its
+// pose every frame until cleared. False when all slots are in use. With a frame (a pin) and a pose
+// for another skeleton only the root is placed, unless p_FullOnly: then nothing is (a victim's
+// pose is all of it or none of it).
+bool SetPoseFor(void* p_Animator, const std::vector<Bone>& p_Pose, const coop::Transform* p_Frame = nullptr, bool p_FullOnly = false);
 void ClearPoseFor(void* p_Animator);
+// What became of an extra target's pose in its animator's updates, since it was set up or last read.
+struct ExtraCounts {
+    uint32_t applied = 0;     // updates given the whole pose
+    uint32_t otherBones = 0;  // the pose was for another bone count (only its root placed, or nothing when full-only)
+    uint32_t pinFailed = 0;   // its world matrix couldn't be used, nothing applied
+    uint32_t nativeBones = 0; // the animator's own bone count, last seen
+
+    ExtraCounts& operator+=(const ExtraCounts& p_Other) {
+        applied += p_Other.applied;
+        otherBones += p_Other.otherBones;
+        pinFailed += p_Other.pinFailed;
+        nativeBones = p_Other.nativeBones ? p_Other.nativeBones : nativeBones;
+        return *this;
+    }
+};
+ExtraCounts TakeExtraCounts(void* p_Animator);
 // Animators whose own pose is recorded (our NPCs near the partner, sent to them), and the latest.
 void SetWatched(const std::vector<void*>& p_Animators);
 bool WatchedPose(void* p_Animator, const coop::Transform& p_Frame, std::vector<Bone>& p_Out);

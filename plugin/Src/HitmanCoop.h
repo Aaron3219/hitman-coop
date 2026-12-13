@@ -225,6 +225,7 @@ private:
     SdkWorld m_World;
     std::unique_ptr<coop::Session> m_Session;
     std::string m_GameVersion;
+    std::string m_ActorMotionStatus; // ActorMotion::Install, for the start lines
     std::string m_LanAddress;
     std::string m_TailscaleAddress;
     bool m_FrameUpdateRegistered = false;

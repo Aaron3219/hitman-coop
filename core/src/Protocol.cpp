@@ -390,15 +390,22 @@ MsgAvatarState Lerp(const MsgAvatarState& p_From, const MsgAvatarState& p_To, fl
 void MsgVictimPose::Write(ByteWriter& w) const {
     body.Write(w);
     w.U64(id);
+    w.U16(pair);
     WriteTransform(w, xf);
     w.U8(flags);
     w.Bool(ended);
+    w.U8(static_cast<uint8_t>(outcome));
 }
 
 bool MsgVictimPose::Read(ByteReader& r) {
-    return body.Read(r) && body.pose.rotations.size() != 1 && r.U64(id) && id != 0 &&
-        ReadTransform(r, xf) && r.U8(flags) && !(flags & ~(NpcFlag_Alive | NpcFlag_Pacified)) &&
-        r.Bool(ended) && (!ended || body.pose.rotations.empty());
+    uint8_t s_Outcome = 0;
+    if (!body.Read(r) || body.pose.rotations.size() == 1 || !r.U64(id) || id == 0 || !r.U16(pair) ||
+        !ReadTransform(r, xf) || !r.U8(flags) || (flags & ~(NpcFlag_Alive | NpcFlag_Pacified)) ||
+        !r.Bool(ended) || (ended && !body.pose.rotations.empty()) || !r.U8(s_Outcome) ||
+        s_Outcome > static_cast<uint8_t>(PairOutcome::Killed) || (!ended && s_Outcome != 0))
+        return false;
+    outcome = static_cast<PairOutcome>(s_Outcome);
+    return true;
 }
 
 namespace {
