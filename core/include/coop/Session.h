@@ -72,6 +72,9 @@ public:
     // end (through read gaps and the tail after the move lets go): the world samples it, and runs
     // it here whatever the partner's game says.
     virtual void HoldLocalPair(uint64_t /*p_Id*/) {}
+    // The held pair only waits for 47 to finish its dazed NPC (VictimPairSender::WaitingForFinish),
+    // told on each change; false again with every HoldLocalPair.
+    virtual void LocalPairWaitsForFinish(bool /*p_Waits*/) {}
     // The held NPC's world transform and NpcFlag_*, and its pose (root in that transform) when one
     // was captured since the last call (empty otherwise). False when it can't be read.
     virtual bool SampleLocalPair(Transform& /*p_Xf*/, Pose& /*p_Pose*/, uint8_t& /*p_Flags*/) { return false; }
@@ -600,6 +603,7 @@ private:
 
     // Our 47's victim, as streamed from here.
     VictimPairSender m_PairOut;
+    bool m_PairOutWaits = false; // what the world was last told of m_PairOut.WaitingForFinish()
     MsgVictimPose m_VictimSend;
     Transform m_PairLastXf;
     struct OwnPairStats {

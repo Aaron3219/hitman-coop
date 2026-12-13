@@ -34,6 +34,9 @@ int32_t CurrentMovementType(const ZHitman5* p_Player);
 // The hero's offset of its current movement, found from the game's code (0: not found).
 uint32_t CurrentMovementSlot();
 ZActor* GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMovements);
+// Dazed by a fist fight, so 47 can still finish it with a coup de grace (see WoundedFlag.h). The
+// game's query tests only this; the caller also checks it is alive and not pacified.
+bool Wounded(const ZActor* p_Actor);
 ZActor* GetSubdueTarget(const ZHitman5* p_Player);
 void MarkHidden(ZActor* p_Body);
 void ClearActorIcon(ZActor* p_Body);

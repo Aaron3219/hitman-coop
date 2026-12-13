@@ -17,6 +17,7 @@
 #include "BoneProbe.h"
 #include "StandInItems.h"
 #include "BodyStorage.h"
+#include "LocalPairGates.h"
 #include "FactoryLifetime.h"
 #include "InteractionWatch.h"
 
@@ -1651,18 +1652,19 @@ uint64_t HeroMovements(const ZHitman5* p_Hero) {
 }
 
 void SdkWorld::RefreshSubdueTarget(const ZHitman5* p_Player) {
-    auto* s_Target = m_PresenceSynced && !m_LocalVictim ? BodyStorage::GetSubdueTarget(p_Player) : nullptr;
+    const bool s_Off = LocalPairGates::SubdueTargetingOff(m_LocalVictim != nullptr, m_PairMove.candidate != 0, m_LocalPairWaits);
+    auto* s_Target = m_PresenceSynced && !s_Off ? BodyStorage::GetSubdueTarget(p_Player) : nullptr;
     const uint64_t s_Id = NpcIdOf(s_Target);
     coop::Transform s_Local, s_At;
     // The target selector can remain populated just outside the action's range.
-    if (s_Id && FindNpc(s_Id) == s_Target && s_Target != m_RemoteVictim && s_Target->m_bEnabled && !ActorDown(s_Target) &&
+    if (s_Id && FindNpc(s_Id) == s_Target && s_Target != m_RemoteVictim && s_Target != m_LocalVictim && s_Target->m_bEnabled && !ActorDown(s_Target) &&
         GetLocalAvatar(s_Local) && ActorTransform(s_Target, s_At) && coop::Distance(s_Local.pos, s_At.pos) <= 2.5f) {
         m_SubdueTargetUntil = m_Now + 0.2;
         if (s_Id == m_SubdueTargetId)
             return;
     }
     else {
-        if (m_PresenceSynced && !m_LocalVictim && m_Now < m_SubdueTargetUntil && FindNpc(m_SubdueTargetId))
+        if (m_PresenceSynced && !s_Off && m_Now < m_SubdueTargetUntil && FindNpc(m_SubdueTargetId))
             return; // the selector can clear while the hero aligns into the paired movement
         s_Target = nullptr;
     }
@@ -1685,7 +1687,8 @@ constexpr uint64_t c_TakedownMoves = MoveBit(EBaseMovementType::eMovementSnapNec
     MoveBit(EBaseMovementType::eMovementSilentTakedown) | MoveBit(EBaseMovementType::eMovementTakeDown) |
     MoveBit(EBaseMovementType::eMovementFiberWireKill) | MoveBit(EBaseMovementType::eMovementContextKill) |
     MoveBit(EBaseMovementType::eMovementPullVictimFromWindow) | MoveBit(EBaseMovementType::eMovementPushVictimThroughWindowAndRail) |
-    MoveBit(EBaseMovementType::eMovementKickVictimOverLedge) | MoveBit(EBaseMovementType::eMovementRecoveryFinisher);
+    MoveBit(EBaseMovementType::eMovementKickVictimOverLedge) | MoveBit(EBaseMovementType::eMovementRecoveryFinisher) |
+    MoveBit(EBaseMovementType::eMovementCoupDeGrace);
 }
 
 void SdkWorld::ReadLocalPairMove() {
@@ -1703,21 +1706,28 @@ void SdkWorld::ReadLocalPairMove() {
         !(s_Action == BodyStorage::Action::OverEdge && s_Body == m_LocalVictim))
         m_PairMove.heldBody = NpcIdOf(s_Body);
 
+    const int32_t s_Type = BodyStorage::CurrentMovementType(s_Player.m_pInterfaceRef);
     auto* s_Victim = BodyStorage::GetPairedVictim(s_Player.m_pInterfaceRef, s_Movements);
     if (s_Victim && NpcIdOf(s_Victim) == m_PairMove.heldBody)
         s_Victim = nullptr;
+    if (s_Victim && LocalPairGates::SkipDownCandidate(s_Type, s_Victim == m_LocalVictim, ActorDown(s_Victim)))
+        s_Victim = nullptr;
     m_PairMove.candidate = NpcIdOf(s_Victim);
     m_PairMove.takedown = (s_Movements & c_TakedownMoves) != 0;
+    // Left dazed by a fist fight: 47 can still finish it, so its pair stays open for that.
+    if (m_LocalVictim && FindNpc(m_LocalVictimId) == m_LocalVictim && !ActorDown(m_LocalVictim) && BodyStorage::Wounded(m_LocalVictim))
+        m_PairMove.finishable = m_LocalVictimId;
 
     // Each change of 47's movement, with the victim it names: in the log, a takedown shows which
     // movements it went through and from when its victim was known.
-    const int32_t s_Type = BodyStorage::CurrentMovementType(s_Player.m_pInterfaceRef);
-    if (s_Type != m_LastHeroMovement || m_PairMove.candidate != m_LastPairCandidate) {
-        CoopLog::Fmt(coop::LogLevel::Debug, "victim", "47's movement %d -> %d: victim %016llx%s, subdue target %016llx, body %016llx", m_LastHeroMovement,
-            s_Type, static_cast<unsigned long long>(m_PairMove.candidate), m_PairMove.takedown ? " (a takedown)" : "",
-            static_cast<unsigned long long>(m_SubdueTargetId), static_cast<unsigned long long>(m_PairMove.heldBody));
+    if (s_Type != m_LastHeroMovement || m_PairMove.candidate != m_LastPairCandidate || m_PairMove.finishable != m_LastFinishable) {
+        CoopLog::Fmt(coop::LogLevel::Debug, "victim", "47's movement %d -> %d: victim %016llx%s, subdue target %016llx, body %016llx, can finish %016llx",
+            m_LastHeroMovement, s_Type, static_cast<unsigned long long>(m_PairMove.candidate), m_PairMove.takedown ? " (a takedown)" : "",
+            static_cast<unsigned long long>(m_SubdueTargetId), static_cast<unsigned long long>(m_PairMove.heldBody),
+            static_cast<unsigned long long>(m_PairMove.finishable));
         m_LastHeroMovement = s_Type;
         m_LastPairCandidate = m_PairMove.candidate;
+        m_LastFinishable = m_PairMove.finishable;
     }
 
     // Keep sampling the held victim from its current animators (they can be replaced).
@@ -1725,7 +1735,12 @@ void SdkWorld::ReadLocalPairMove() {
         PoseHook::SetVictimSource(AnimatorOf(m_LocalVictim), PoseHook::BodyAnimator(m_LocalVictim));
 }
 
+void SdkWorld::LocalPairWaitsForFinish(bool p_Waits) {
+    m_LocalPairWaits = p_Waits && m_LocalVictim;
+}
+
 void SdkWorld::HoldLocalPair(uint64_t p_Id) {
+    m_LocalPairWaits = false;
     ZActor* s_Actor = p_Id ? FindNpc(p_Id) : nullptr;
     if (s_Actor == m_LocalVictim && (s_Actor ? p_Id : 0) == m_LocalVictimId)
         return;

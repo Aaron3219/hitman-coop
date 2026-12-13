@@ -22,6 +22,7 @@ struct PairMove {
     uint64_t candidate = 0; // the NPC the move holds, when it could be read (0: none this tick)
     bool takedown = false;  // a move that ends with the NPC down; a plain fist fight isn't one
     uint64_t heldBody = 0;  // the body our 47 drags or dumps (0: none)
+    uint64_t finishable = 0; // an NPC our 47 could finish now (dazed by a fight), 0: none
 };
 
 struct PairTimings {
@@ -30,6 +31,9 @@ struct PairTimings {
     double readGrace = 0.2;
     // A fist fight let go with the NPC on its feet: how long to wait for the last blow's knock-out.
     double upWait = 0.35;
+    // A fist fight that left the NPC dazed, so 47 can still finish it (a coup de grace): how long
+    // its pair stays open for that finish (the game's prompt stays up a few seconds).
+    double finishWait = 3.0;
     // After a takedown, how long the victim is streamed at most while its game settles the
     // knock-out or death (a knock-out reads as dead until the game's Pacify event).
     double tailMax = 1.0;
@@ -53,6 +57,9 @@ public:
     // The NPC streamed as our 47's victim (0: none). Held through read gaps and the tail.
     uint64_t Id() const { return m_Id; }
     uint16_t Pair() const { return m_Pair; }
+    // The pair only waits for 47 to finish its dazed NPC (the move let go of it, a fight's victim
+    // he can still finish), through gaps in reading that, until the move holds it again or it ends.
+    bool WaitingForFinish() const { return m_Id && m_Waiting; }
     PairTimings& Timings() { return m_Timings; }
 
     // Once a tick: the move as read now, and the held NPC's NpcFlag_* (nullopt: not readable).
@@ -65,8 +72,10 @@ public:
             m_Id = p_Move.candidate;
             ++m_Pair;
             m_SeenAt = p_Now;
+            m_HeldAt = p_Now;
             m_ReadAt = p_Now;
             m_Takedown = p_Move.takedown;
+            m_Waiting = false;
             m_DeadSince.reset();
             return { Event::Kind::Begin, m_Id, m_Pair };
         }
@@ -74,6 +83,8 @@ public:
         const bool s_Seen = p_Move.candidate == m_Id;
         if (s_Seen) {
             m_SeenAt = p_Now;
+            m_HeldAt = p_Now;
+            m_Waiting = false;
             m_Takedown |= p_Move.takedown;
         }
 
@@ -95,10 +106,26 @@ public:
         if (p_Move.heldBody == m_Id)
             return End(p_Now, s_Settled, "its body was picked up");
 
-        // Held by the move, or a gap in reading the move (whatever state the victim is in: one
-        // down already is still being animated): the pair goes on.
-        const double s_Unseen = p_Now - m_SeenAt;
-        if (s_Seen || s_Unseen <= m_Timings.readGrace)
+        // Dazed by the fight, and 47 can still finish it: held for the finish (finishWait from the
+        // fight at most), which is then part of this pair, so the watcher's copy doesn't get up in
+        // between. The waits below count from when the move or this last held it.
+        const bool s_Finishing = !s_Seen && s_Alive && !(*p_Flags & NpcFlag_Pacified) && p_Move.finishable == m_Id &&
+            p_Now - m_SeenAt <= m_Timings.finishWait;
+        if (s_Finishing) {
+            m_HeldAt = p_Now;
+            m_Waiting = true;
+        }
+        if (s_Seen)
+            return {};
+
+        // A gap in reading the move or the finish (whatever state the victim is in: one down
+        // already is still being animated): the pair goes on, unless the move is on another NPC.
+        // That switch waits out the move's own read gap only: once the move let go of this one
+        // (a fight's finish wait too), a move on another NPC ends it at once, so that one's pair
+        // streams from its start.
+        const double s_Unseen = p_Now - m_HeldAt;
+        const bool s_Switch = p_Move.candidate && p_Move.candidate != m_Id && p_Now - m_SeenAt > m_Timings.readGrace;
+        if (!s_Switch && s_Unseen <= m_Timings.readGrace)
             return {};
 
         if (s_Settled != PairOutcome::None)
@@ -106,7 +133,7 @@ public:
 
         // The move went on to another NPC (a chain): that one's takedown streams from its start.
         // Nothing settled here yet, so the NPC scans tell this one's outcome.
-        if (p_Move.candidate && p_Move.candidate != m_Id)
+        if (s_Switch)
             return End(p_Now, PairOutcome::None, "the move went on to another NPC");
         if (s_Alive && !m_Takedown && s_Unseen > std::max(m_Timings.readGrace, m_Timings.upWait))
             return End(p_Now, PairOutcome::None, "let go on its feet");
@@ -122,6 +149,7 @@ public:
     // Forget the pair without an end (the scene went, the session left).
     void Reset() {
         m_Id = 0;
+        m_Waiting = false;
         m_DeadSince.reset();
     }
 
@@ -146,8 +174,10 @@ private:
     uint64_t m_Id = 0;
     uint16_t m_Pair = 0;
     double m_SeenAt = 0.0; // the move last held it
+    double m_HeldAt = 0.0; // the move, or the wait for a finish, last held it
     double m_ReadAt = 0.0; // the NPC itself was last read
     bool m_Takedown = false;
+    bool m_Waiting = false; // see WaitingForFinish
     std::optional<double> m_DeadSince;
 };
 

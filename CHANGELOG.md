@@ -36,6 +36,11 @@ Both players always need the same version.
   runs, the partner's takedown victim). Where the game build doesn't match, placement is as before
   and the log's start lines say `character motion sync: off`.
 
+- A fist fight that leaves the NPC dazed, finished with a coup de grace, is one takedown on both
+  screens. The fight's stream stays open (3 s at most) while the NPC can still be finished, and the
+  coup de grace streams too, so the partner's copy no longer gets up in between and then drops.
+  The knock-out finisher on a dazed NPC is recognised as well.
+
 - Plays the partner's evaluated body pose on the avatar timeline during drags and dumps. The
   container is filled at the visible end of the move and the game's own HUD clears the actor's
   unconscious icon. Both players need network protocol 32.

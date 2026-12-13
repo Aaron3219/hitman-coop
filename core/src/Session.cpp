@@ -77,6 +77,7 @@ void Session::ResetVictimStream() {
     if (m_PairOut.Id())
         m_World.HoldLocalPair(0);
     m_PairOut.Reset();
+    m_PairOutWaits = false;
 }
 
 void Session::Puppet::PushMotion(double p_Now, uint32_t p_TimeMs, NpcMotion p_Motion) {
@@ -1442,6 +1443,7 @@ void Session::UpdateAvatar(double p_Now) {
         if (m_PairOut.Id()) {
             m_World.HoldLocalPair(0);
             m_PairOut.Reset();
+            m_PairOutWaits = false;
         }
         return;
     }
@@ -1643,6 +1645,10 @@ void Session::UpdateLocalPair(double p_Now, uint32_t p_TimeMs) {
 
     m_ContactId = m_PairOut.Id();
     m_ContactUntil = p_Now + m_Config.victimContactHold;
+    if (m_PairOut.WaitingForFinish() != m_PairOutWaits) {
+        m_PairOutWaits = m_PairOut.WaitingForFinish();
+        m_World.LocalPairWaitsForFinish(m_PairOutWaits);
+    }
     if (!s_Flags)
         return;
 
@@ -1677,6 +1683,7 @@ void Session::UpdateLocalPair(double p_Now, uint32_t p_TimeMs) {
 
 void Session::BeginLocalPair(const VictimPairSender::Event& p_Begin, double p_Now) {
     m_World.HoldLocalPair(p_Begin.id);
+    m_PairOutWaits = false;
     m_PairOutStats = {};
     m_PairOutStats.began = p_Now;
     m_ContactId = p_Begin.id;
@@ -1688,6 +1695,7 @@ void Session::BeginLocalPair(const VictimPairSender::Event& p_Begin, double p_No
 
 void Session::EndLocalPair(const VictimPairSender::Event& p_End, double p_Now, uint32_t p_TimeMs) {
     m_World.HoldLocalPair(0);
+    m_PairOutWaits = false;
     m_ContactId = p_End.id;
     m_ContactUntil = p_Now + m_Config.victimContactHold;
 

@@ -76,11 +76,13 @@ public:
 
     // Our 47's move holds `victim` (id 0: none); once the move lets go, the held NPC is read from
     // the NPC list (no pose).
-    coop::PairMove LocalPairMove() override { return { inScene ? victim.id : 0, victimTakedown, heldBody }; }
+    coop::PairMove LocalPairMove() override { return { inScene ? victim.id : 0, victimTakedown, heldBody, inScene ? finishable : 0 }; }
     void HoldLocalPair(uint64_t p_Id) override {
         heldPair = p_Id;
+        heldPairWaits = false;
         ++pairHolds;
     }
+    void LocalPairWaitsForFinish(bool p_Waits) override { heldPairWaits = p_Waits; }
 
     bool SampleLocalPair(coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override {
         if (!inScene || !heldPair)
@@ -350,6 +352,8 @@ public:
     uint64_t heldBody = 0;       // the body our 47 drags or dumps
     uint64_t heldPair = 0;       // the NPC the session streams as our victim
     int pairHolds = 0;
+    uint64_t finishable = 0;     // the NPC our 47 could finish now (dazed by a fight)
+    bool heldPairWaits = false;  // the session's pair only waits for a finish
     Victim remoteVictim; // the partner's, as last shown
     int remoteVictimPoses = 0;
     std::vector<coop::ItemChange> itemChanges; // ours, waiting to be collected

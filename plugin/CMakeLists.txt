@@ -83,6 +83,8 @@ if (COOP_BUILD_TESTS)
             tests/TestSceneClearHook.cpp
             tests/TestHeroMovement.cpp
             tests/TestActorMotion.cpp
+            tests/TestWoundedFlag.cpp
+            tests/TestLocalPairGates.cpp
             Src/WorldScript.cpp
             Src/BlackBox.cpp
             Src/CrashGuards.cpp

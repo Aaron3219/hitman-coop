@@ -113,6 +113,138 @@ TEST(VictimPair_NoSwitchToAnotherNpcForAMoment) {
     CHECK(b.kind == Kind::Begin && b.id == 9 && b.pair == 2);
 }
 
+// A fist fight that leaves the NPC dazed on the ground, and 47 finishes it a moment later with a
+// coup de grace: one pair from the first blow to the knock-out, so the watcher's copy never gets
+// up in between and then drops from wherever it walked to.
+TEST(VictimPair_AFightLeftFinishableStaysOpenForTheFinish) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    CHECK(Run(s, t, 1.0, { 7, false }, c_Up).kind == Kind::None);
+
+    PairMove s_Dazed; // the fight is over, 47 could finish it now
+    s_Dazed.finishable = 7;
+    CHECK(Run(s, t, 1.3, s_Dazed, c_Up).kind == Kind::None);
+    CHECK(s.Id() == 7 && s.Pair() == 1);
+
+    CHECK(Run(s, t, 1.0, { 7, true }, c_Up).kind == Kind::None); // the coup de grace
+    const auto e = Run(s, t, 1.0, {}, c_Out);
+    CHECK(e.kind == Kind::End && e.id == 7 && e.pair == 1 && e.outcome == PairOutcome::KnockedOut);
+}
+
+// The sender says when it only waits for a finish: through a gap in the dazed flag (it keeps the
+// pair then too), not while the move holds the victim, and never for a plain fight's read gap.
+// The plugin's subdue targeting follows exactly this, so it can't flip while the pair goes on.
+TEST(VictimPair_SaysWhileItWaitsForAFinish) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 1.0, { 7, false }, c_Up);
+    CHECK(!s.WaitingForFinish());
+    Run(s, t, 0.1, {}, c_Up); // a read gap of the fight
+    CHECK(!s.WaitingForFinish());
+
+    PairMove s_Dazed;
+    s_Dazed.finishable = 7;
+    Run(s, t, 0.5, s_Dazed, c_Up);
+    CHECK(s.WaitingForFinish());
+    CHECK(Run(s, t, 0.3, {}, c_Up).kind == Kind::None); // the flag reads clear a while
+    CHECK(s.WaitingForFinish());
+    Run(s, t, 0.3, s_Dazed, c_Up);
+    CHECK(s.WaitingForFinish());
+
+    PairMove s_Finish = s_Dazed; // the coup de grace holds it, the NPC still reads dazed
+    s_Finish.candidate = 7;
+    s_Finish.takedown = true;
+    Run(s, t, 0.3, s_Finish, c_Up);
+    CHECK(!s.WaitingForFinish());
+    CHECK(Run(s, t, 1.0, {}, c_Out).kind == Kind::End);
+    CHECK(!s.WaitingForFinish());
+}
+
+// 47 walks away from the dazed NPC (or it can't be finished any more): let go standing then.
+TEST(VictimPair_AFinishableFightEndsWhenItCantBeFinishedAnyMore) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 1.0, { 7, false }, c_Up);
+    PairMove s_Dazed;
+    s_Dazed.finishable = 7;
+    CHECK(Run(s, t, 0.8, s_Dazed, c_Up).kind == Kind::None);
+    const double s_Gone = t;
+    const auto e = Run(s, t, 1.0, {}, c_Up);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::None);
+    CHECK(t - s_Gone > 0.19 && t - s_Gone < 0.45); // as after a fight: past a read gap and upWait
+}
+
+// Knocked out or killed some other way while the pair waits for the finish (a thrown brick, a
+// shot): the wait doesn't count as the tail, so the outcome still settles and is told.
+TEST(VictimPair_AnOutcomeWhileWaitingForTheFinishIsTold) {
+    for (const bool s_Kill : { false, true }) {
+        VictimPairSender s;
+        double t = 0.0;
+        s.Update(t, { 7, false }, std::nullopt);
+        Run(s, t, 1.0, { 7, false }, c_Up);
+        PairMove s_Dazed;
+        s_Dazed.finishable = 7;
+        CHECK(Run(s, t, 1.5, s_Dazed, c_Up).kind == Kind::None);
+
+        // Reads dead before its Pacify event (a knock-out) or for good (a kill).
+        const auto d = Run(s, t, s_Kill ? 1.0 : 0.15, {}, c_Dead);
+        const auto e = s_Kill ? d : Run(s, t, 0.2, {}, c_Out);
+        CHECK(e.kind == Kind::End && e.id == 7);
+        CHECK(e.outcome == (s_Kill ? PairOutcome::Killed : PairOutcome::KnockedOut));
+    }
+}
+
+// The dazed flag can read clear for a tick just as the coup de grace starts: a read gap, not
+// the end, or the finish would begin a second pair after the copy got up.
+TEST(VictimPair_AMomentNotFinishableKeepsTheWait) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 1.0, { 7, false }, c_Up);
+    PairMove s_Dazed;
+    s_Dazed.finishable = 7;
+    CHECK(Run(s, t, 1.3, s_Dazed, c_Up).kind == Kind::None);
+    CHECK(Run(s, t, 0.1, {}, c_Up).kind == Kind::None);
+    CHECK(Run(s, t, 0.8, { 7, true }, c_Up).kind == Kind::None);
+    const auto e = Run(s, t, 1.0, {}, c_Out);
+    CHECK(e.kind == Kind::End && e.pair == 1 && e.outcome == PairOutcome::KnockedOut);
+}
+
+// 47 leaves the dazed NPC for another one: that one's move begins without waiting for a finish.
+TEST(VictimPair_AnotherNpcEndsTheWaitForAFinish) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 1.0, { 7, false }, c_Up);
+    PairMove s_Dazed;
+    s_Dazed.finishable = 7;
+    Run(s, t, 0.5, s_Dazed, c_Up);
+    PairMove s_Other = s_Dazed;
+    s_Other.candidate = 9;
+    s_Other.takedown = true;
+    const double s_Switch = t;
+    const auto e = Run(s, t, 1.0, s_Other, c_Up);
+    CHECK(e.kind == Kind::End && e.id == 7 && e.outcome == PairOutcome::None);
+    CHECK(t - s_Switch < 0.1);
+}
+
+// Finishable for ever (a selector stuck on it): the wait is bounded.
+TEST(VictimPair_TheWaitForAFinishIsBounded) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 1.0, { 7, false }, c_Up);
+    const double s_LetGo = t;
+    PairMove s_Dazed;
+    s_Dazed.finishable = 7;
+    const auto e = Run(s, t, 10.0, s_Dazed, c_Up);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::None);
+    CHECK(t - s_LetGo > 2.9 && t - s_LetGo < 3.5);
+}
+
 // A fist fight let go with the NPC up ends soon, standing: no freeze, no knock-out.
 TEST(VictimPair_AFightLetGoStandingEndsSoon) {
     VictimPairSender s;
@@ -228,6 +360,30 @@ TEST(VictimPair_AMomentUnreadableKeepsThePair) {
     CHECK(Run(s, t, 0.1, { 7, true }, std::nullopt).kind == Kind::None);
     CHECK(Run(s, t, 0.3, { 7, true }, c_Up).kind == Kind::None);
     CHECK(s.Id() == 7 && s.Pair() == 1);
+}
+
+// The move holding a victim it can't read for a moment still holds it: the read gaps after that
+// count from then, or a takedown whose victim is already out ends mid-animation.
+TEST(VictimPair_TheMoveHoldsItWhileItCantBeRead) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Out);
+    CHECK(Run(s, t, 0.15, { 7, true }, std::nullopt).kind == Kind::None);
+    CHECK(Run(s, t, 0.1, {}, c_Out).kind == Kind::None); // a read gap of the move
+    CHECK(Run(s, t, 0.5, { 7, true }, c_Out).kind == Kind::None);
+    CHECK(s.Id() == 7 && s.Pair() == 1);
+
+    // A fight let go standing just after: upWait still counts from the move's last hold.
+    VictimPairSender f;
+    double u = 0.0;
+    f.Update(u, { 7, false }, std::nullopt);
+    Run(f, u, 0.5, { 7, false }, c_Up);
+    Run(f, u, 0.1, { 7, false }, std::nullopt);
+    const double s_LetGo = u;
+    const auto e = Run(f, u, 1.0, {}, c_Up);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::None);
+    CHECK(u - s_LetGo > 0.34);
 }
 
 TEST(VictimPair_AVictimThatCantBeReadEndsStanding) {

@@ -367,6 +367,37 @@ TEST(Session_VictimStreamsFromItsFirstPoseAndEndsWithItsOutcome) {
     CHECK(d.hostWorld.knockOuts[c_Npc] == 1 && d.clientWorld.knockOuts.empty());
 }
 
+// A fist fight leaves the NPC dazed: the world is told while the pair only waits for the finish
+// (so it can target the next NPC), and told again once the finish holds it.
+TEST(Session_TheWorldIsToldWhileAPairWaitsForAFinish) {
+    Duo d(23);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, {}, NpcFlag_Alive };
+    d.Step(0.5, false);
+    CHECK(d.clientWorld.heldPair == c_Npc && !d.clientWorld.heldPairWaits);
+
+    d.clientWorld.victim = {};
+    d.clientWorld.finishable = c_Npc;
+    d.Step(0.5, false);
+    CHECK(d.clientWorld.heldPair == c_Npc && d.clientWorld.heldPairWaits);
+
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, {}, NpcFlag_Alive };
+    d.clientWorld.victimTakedown = true;
+    d.Step(0.3, false);
+    CHECK(d.clientWorld.heldPair == c_Npc && !d.clientWorld.heldPairWaits);
+
+    d.clientWorld.victim = {};
+    d.clientWorld.finishable = 0;
+    d.clientWorld.npcs[c_Npc].flags |= NpcFlag_Pacified;
+    d.Step(1.0, false);
+    CHECK(d.clientWorld.heldPair == 0 && !d.clientWorld.heldPairWaits);
+}
+
 // A takedown that kills: the kill rides on the end, and the host (who tells deaths) kills it once.
 TEST(Session_AClientsPairedKillIsAppliedByTheHostOnce) {
     Duo d(23);
