@@ -31,7 +31,9 @@ namespace ActorMotionCode {
     // The component's owning actor.
     inline constexpr std::size_t c_OwnerOffset = 0xc8;
 
-    // How many bytes p_Pattern covers ("?? " counts as one).
+    // How many bytes p_Pattern covers ("??" counts as one). The pattern is read the way
+    // CrashGuards::FindAll reads it at startup (two characters a byte, spaces skipped), so the
+    // tests check the pattern the game lookup uses against the game's own code.
     std::size_t PatternLength(const char* p_Pattern);
 
     // Whether p_Code starts with p_Pattern.

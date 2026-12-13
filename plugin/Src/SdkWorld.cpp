@@ -3767,8 +3767,10 @@ bool SdkWorld::ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<c
     if (p_Placement && !s_FinalFrame) {
         ZEntityRef s_Ref;
         s_Actor->GetID(s_Ref);
+        // Still alive here: its motion component must agree, or the knock-down's first writes
+        // turn it back to the heading it had (ActorMotionCode.h).
         if (auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>())
-            s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(*p_Placement));
+            ActorMotion::Place(s_Spatial, s_Actor, ToMatrix(*p_Placement));
     }
 
     if (!PutDown(s_Actor, p_Id, p_Dead ? 0 : coop::NpcFlag_Alive))

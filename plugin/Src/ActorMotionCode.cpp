@@ -12,6 +12,9 @@ namespace {
                 continue;
             }
 
+            if (!c[1])
+                break; // a stray last character: not a byte
+
             if (c[0] == '?') {
                 p_Byte(-1);
             }
@@ -20,7 +23,7 @@ namespace {
                 p_Byte(static_cast<int>(std::strtoul(s_Hex, nullptr, 16)));
             }
 
-            c += c[1] ? 2 : 1;
+            c += 2; // as CrashGuards reads its patterns
         }
     }
 }

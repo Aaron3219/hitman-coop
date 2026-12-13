@@ -43,10 +43,6 @@ std::string ActorMotion::Install() {
     if (s_Found.size() != 1)
         return "off: its rotation setter was found " + std::to_string(s_Found.size()) + " times in this game build";
 
-    const std::size_t s_Length = ActorMotionCode::PatternLength(ActorMotionCode::c_SetRotationPattern);
-    if (!ActorMotionCode::MatchesAt({ reinterpret_cast<const uint8_t*>(s_Found[0]), s_Length }, ActorMotionCode::c_SetRotationPattern))
-        return "off: the rotation setter doesn't have the expected shape";
-
     g_At = s_Found[0];
     g_SetRotation = reinterpret_cast<SetRotationFn>(s_Found[0]);
     return "on (" + Offset(g_At) + ")";
