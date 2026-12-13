@@ -1,7 +1,54 @@
 #include <limits>
 
 #include "MenuLayout.h"
+#include "MenuWindowState.h"
 #include "TestFramework.h"
+
+TEST(MenuWindow_RestoresManualSizeAfterZoomAndViewportClamping) {
+    Kit::MenuWindowState window;
+    const Kit::MenuRect screen{ 100, 50, 3840, 2160 };
+    const Kit::MenuLayout full(3840, 2160, 1.f);
+    const Kit::MenuLayout balanced(3840, 2160, 0.7f);
+    CHECK(!window.Next(screen, full));
+    const Kit::MenuRect saved{ 300, 150, 2208, 1625 };
+    window.Observe(screen, full, saved);
+    CHECK(!window.Next(screen, full));
+
+    for (int i = 0; i < 10; ++i) {
+        const auto smaller = window.Next(screen, balanced).value();
+        CHECK(smaller.width == 1546 && smaller.height == 1138);
+        CHECK(smaller.x == 631);
+        window.Observe(screen, balanced, smaller);
+        const Kit::MenuRect laptop{ -1280, 0, 1280, 720 };
+        const Kit::MenuLayout limited(1280, 720, 1.f);
+        const auto fitted = window.Next(laptop, limited).value();
+        CHECK(fitted.x >= -1280 && fitted.x + fitted.width <= 0);
+        CHECK(fitted.y >= 0 && fitted.y + fitted.height <= 720);
+        window.Observe(laptop, limited, fitted);
+        const auto restored = window.Next(screen, full).value();
+        CHECK(restored == saved);
+        window.Observe(screen, full, restored);
+    }
+}
+
+TEST(MenuWindow_TracksManualChangesAndResetsOnce) {
+    Kit::MenuWindowState window;
+    const Kit::MenuRect screen{ 0, 0, 3840, 2160 };
+    const Kit::MenuLayout full(3840, 2160, 1.f);
+    const Kit::MenuLayout compact(3840, 2160, 0.5f);
+    window.Observe(screen, full, { 200, 200, 2000, 1360 });
+    window.Observe(screen, full, { 400, 300, 2400, 1400 });
+    const auto resized = window.Next(screen, compact).value();
+    CHECK(resized.width == 1200 && resized.height == 700);
+    CHECK(resized.x == 1000 && resized.y == 650);
+    window.Observe(screen, compact, resized);
+    window.ResetSize();
+    const auto reset = window.Next(screen, compact).value();
+    CHECK(reset.width == 1000 && reset.height == 680);
+    CHECK(reset.x == 1100 && reset.y == 660);
+    window.Observe(screen, compact, reset);
+    CHECK(!window.Next(screen, compact));
+}
 
 TEST(MenuZoom_OffersOnlyUsableSteps) {
     CHECK(Kit::MenuLayout(3840, 2160, 1.f).zoom.minPercent == 50);

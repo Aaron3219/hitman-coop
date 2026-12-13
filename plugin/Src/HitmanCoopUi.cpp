@@ -2299,9 +2299,15 @@ void HitmanCoop::DrawWindow(const coop::SessionStatus& p_Status, bool p_InMissio
 
     const Kit::ScopedMenuLayout s_LayoutScope(s_Layout);
 
-    // A good size the first time, never bigger than the screen, and always on it.
-    ImGui::SetNextWindowSize(ImVec2(s_Layout.initialWidth, s_Layout.initialHeight), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImVec2(s_View->Pos.x + s_View->Size.x * 0.5f, s_View->Pos.y + s_View->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    const Kit::MenuRect s_Viewport{ s_View->Pos.x, s_View->Pos.y, s_View->Size.x, s_View->Size.y };
+    if (const auto s_Next = m_MenuWindow.Next(s_Viewport, s_Layout)) {
+        ImGui::SetNextWindowSize(ImVec2(s_Next->width, s_Next->height));
+        ImGui::SetNextWindowPos(ImVec2(s_Next->x, s_Next->y));
+    }
+    else {
+        ImGui::SetNextWindowSize(ImVec2(s_Layout.initialWidth, s_Layout.initialHeight), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowPos(s_View->GetCenter(), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    }
     ImGui::SetNextWindowSizeConstraints(ImVec2(s_Layout.minWidth, s_Layout.minHeight),
         ImVec2(s_Layout.maxWidth, s_Layout.maxHeight));
     Kit::PushTheme();
@@ -2322,6 +2328,7 @@ void HitmanCoop::DrawWindow(const coop::SessionStatus& p_Status, bool p_InMissio
             ImGui::SetWindowPos(s_Clamped);
             s_Pos = ImGui::GetWindowPos();
         }
+        m_MenuWindow.Observe(s_Viewport, s_Layout, { s_Pos.x, s_Pos.y, s_Size.x, s_Size.y });
 
         ImDrawList* s_List = ImGui::GetWindowDrawList();
         const float s_TopH = Kit::S(66.f);

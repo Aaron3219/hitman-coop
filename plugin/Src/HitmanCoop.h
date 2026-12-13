@@ -18,7 +18,7 @@
 class ZTemplateEntityFactory;
 
 #include "Hotkeys.h"
-#include "MenuScalePolicy.h"
+#include "MenuWindowState.h"
 #include "SdkWorld.h"
 #include "TestChannel.h"
 #include "Updater.h"
@@ -414,6 +414,7 @@ private:
     float m_ToastSeconds = 8.f;
     float m_OverlayScale = 1.f;
     float m_WindowScale = Kit::MenuScalePolicy::c_Default;
+    Kit::MenuWindowState m_MenuWindow;
     int m_RadarRange = 1;     // 25, 50 or 100 m
     float m_RadarSize = 1.f;
     int m_MaxMarks = 1;
