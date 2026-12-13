@@ -28,6 +28,14 @@ Both players always need the same version.
   the game's own takedown checks do, and only the current move can name a victim (a finished
   move's old victim no longer starts a stream). Carrying and dumping bodies used the same reading.
 
+- The partner's stand-in keeps facing the way the partner turns after a vault (Dartmoor's
+  restricted area most easily). It kept one fixed heading until a restart, often even after one:
+  the game moves characters through their motion component, which keeps its own rotation and put
+  it back whenever it settled the character onto the ground. The mod now gives that component the
+  same rotation for every character it places itself (the stand-in, the NPCs the partner's game
+  runs, the partner's takedown victim). Where the game build doesn't match, placement is as before
+  and the log's start lines say `character motion sync: off`.
+
 - Plays the partner's evaluated body pose on the avatar timeline during drags and dumps. The
   container is filled at the visible end of the move and the game's own HUD clears the actor's
   unconscious icon. Both players need network protocol 32.
