@@ -1,33 +1,29 @@
 #pragma once
 
-#include <algorithm>
+#include "MenuScalePolicy.h"
 
 namespace Kit {
     struct MenuLayout {
-        static constexpr float c_ReferenceWidth = 1920.f, c_ReferenceHeight = 1080.f;
         static constexpr float c_DefaultWidth = 1000.f, c_DefaultHeight = 680.f;
         static constexpr float c_MinWidth = 720.f, c_MinHeight = 460.f;
         static constexpr float c_Clearance = 20.f;
         static constexpr float c_InitialMarginX = 40.f, c_InitialMarginY = 80.f;
-        static constexpr float c_MinScale = 0.5f;
         static constexpr float c_BaseFontPixels = 16.f;
 
+        float maxWidth;
+        float maxHeight;
+        MenuScalePolicy zoom;
         float scale;
         float fontPixels;
         float initialWidth;
         float initialHeight;
         float minWidth;
         float minHeight;
-        float maxWidth;
-        float maxHeight;
 
-        MenuLayout(float p_Width, float p_Height, float p_Preference) {
-            // Extra width on ultrawide displays should not enlarge the menu.
-            const float s_Display = std::max(1.f, std::min(p_Width / c_ReferenceWidth, p_Height / c_ReferenceHeight));
-            maxWidth = std::max(0.f, p_Width - c_Clearance);
-            maxHeight = std::max(0.f, p_Height - c_Clearance);
-            const float s_Fit = std::min(maxWidth / c_MinWidth, maxHeight / c_MinHeight);
-            scale = std::max(c_MinScale, std::min(s_Display * p_Preference, s_Fit));
+        MenuLayout(float p_Width, float p_Height, float p_Preference)
+            : maxWidth(std::max(0.f, p_Width - c_Clearance)), maxHeight(std::max(0.f, p_Height - c_Clearance)),
+              zoom(p_Width, p_Height, std::min(maxWidth / c_MinWidth, maxHeight / c_MinHeight)) {
+            scale = zoom.Effective(p_Preference);
             fontPixels = c_BaseFontPixels * scale;
             minWidth = std::min(c_MinWidth * scale, maxWidth);
             minHeight = std::min(c_MinHeight * scale, maxHeight);

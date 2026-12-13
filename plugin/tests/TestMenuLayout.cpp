@@ -1,5 +1,34 @@
+#include <limits>
+
 #include "MenuLayout.h"
 #include "TestFramework.h"
+
+TEST(MenuZoom_OffersOnlyUsableSteps) {
+    CHECK(Kit::MenuLayout(3840, 2160, 1.f).zoom.minPercent == 50);
+    CHECK(Kit::MenuLayout(3440, 1440, 1.f).zoom.minPercent == 60);
+    CHECK(Kit::MenuLayout(1920, 1080, 1.f).zoom.minPercent == 80);
+    const Kit::MenuLayout small(1024, 720, 1.f);
+    CHECK(small.zoom.maxPercent == 135);
+    CHECK(small.zoom.Snap(73) == 80);
+    CHECK(small.zoom.Snap(103) == 105);
+    CHECK(small.zoom.Snap(200) == 135);
+    CHECK(Kit::MenuScalePolicy::Validate(std::numeric_limits<float>::quiet_NaN()) == 1.f);
+}
+
+TEST(MenuZoom_CompactOn4KWithReadableMinimumOnSmallerDisplays) {
+    const Kit::MenuLayout compact(3840, 2160, 0.5f);
+    CHECK(compact.initialWidth == 1000 && compact.initialHeight == 680);
+    CHECK(compact.fontPixels == 16.f);
+    CHECK(Kit::MenuLayout(1920, 1080, 0.5f).scale == 0.8f);
+    CHECK(Kit::MenuLayout(2560, 1440, 0.5f).scale == 0.8f);
+    CHECK(Kit::MenuLayout(3840, 2160, 0.7f).initialWidth == 1400);
+}
+
+TEST(MenuZoom_RejectsInvalidPreferences) {
+    CHECK(Kit::MenuLayout(3840, 2160, -1.f).scale == 1.f);
+    CHECK(Kit::MenuLayout(1920, 1080, 10.f).scale == 2.f);
+    CHECK(Kit::MenuLayout(1920, 1080, 1.17f).scale == 1.17f);
+}
 
 TEST(MenuLayout_UsesReferenceScaleAt1080p) {
     CHECK(Kit::MenuLayout(1920, 1080, 1.f).scale == 1.f);
