@@ -2283,14 +2283,16 @@ std::string HitmanCoop::Diagnostics(const coop::SessionStatus& p_Status) {
 void HitmanCoop::DrawWindow(const coop::SessionStatus& p_Status, bool p_InMission, const std::optional<coop::RelayState>& p_Relay) {
     const ImGuiViewport* s_View = ImGui::GetMainViewport();
     const Kit::MenuLayout s_Layout(s_View->Size.x, s_View->Size.y, m_WindowScale);
+    if (s_Layout.maxWidth <= 0.f || s_Layout.maxHeight <= 0.f)
+        return;
+
     Kit::SetMenuLayout(s_Layout);
-    const float s_Scale = s_Layout.scale;
 
     // A good size the first time, never bigger than the screen, and always on it.
-    ImGui::SetNextWindowSize(ImVec2(std::min(1000.f * s_Scale, s_View->Size.x - 40.f), std::min(680.f * s_Scale, s_View->Size.y - 80.f)), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(s_Layout.initialWidth, s_Layout.initialHeight), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImVec2(s_View->Pos.x + s_View->Size.x * 0.5f, s_View->Pos.y + s_View->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSizeConstraints(ImVec2(s_Layout.minWidth, s_Layout.minHeight),
-        ImVec2(s_View->Size.x - 20.f, s_View->Size.y - 20.f));
+        ImVec2(s_Layout.maxWidth, s_Layout.maxHeight));
     Kit::PushTheme();
     Kit::PushFont(Kit::Weight::Regular, 1.f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.f, 0.f));

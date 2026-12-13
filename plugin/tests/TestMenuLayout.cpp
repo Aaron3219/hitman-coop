@@ -28,3 +28,25 @@ TEST(MenuLayout_ScalesMinimumWindowDimensions) {
     const Kit::MenuLayout uhd(3840, 2160, 1.f);
     CHECK(uhd.minWidth == 2 * hd.minWidth && uhd.minHeight == 2 * hd.minHeight);
 }
+
+TEST(MenuLayout_KeepsWindowWithinBounds) {
+    for (const auto width : { 0.f, 16.f, 320.f, 1024.f, 1920.f, 3840.f }) {
+        for (const auto height : { 0.f, 16.f, 240.f, 720.f, 1080.f, 2160.f }) {
+            for (const auto preference : { 0.8f, 1.f, 1.6f }) {
+                const Kit::MenuLayout layout(width, height, preference);
+                CHECK(0 <= layout.minWidth && layout.minWidth <= layout.initialWidth);
+                CHECK(0 <= layout.minHeight && layout.minHeight <= layout.initialHeight);
+                CHECK(layout.initialWidth <= layout.maxWidth && layout.maxWidth <= width);
+                CHECK(layout.initialHeight <= layout.maxHeight && layout.maxHeight <= height);
+            }
+        }
+    }
+}
+
+TEST(MenuLayout_PreservesFirstUseSizeAndMargins) {
+    const Kit::MenuLayout hd(1920, 1080, 1.f);
+    CHECK(hd.initialWidth == 1000 && hd.initialHeight == 680);
+    CHECK(hd.maxWidth == 1900 && hd.maxHeight == 1060);
+    const Kit::MenuLayout small(1024, 720, 1.f);
+    CHECK(small.initialWidth == 984 && small.initialHeight == 640);
+}
