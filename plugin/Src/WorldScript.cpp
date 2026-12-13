@@ -63,6 +63,21 @@ constexpr uint64_t c_PeerVoiceMs = 120000;
 // This game's own Start of a line the partner's cue started that long ago at most is the same
 // start (the two games' scenes reach a line within moments of each other); a later one is new.
 constexpr uint64_t c_RepeatStartMs = 3000;
+// Our voice cues the caller could not send, told once it can if their lines still play.
+struct HeldVoice {
+    WorldScript::Fired fired;
+    void* object;
+    bool narration;
+    uint64_t since;
+};
+std::vector<HeldVoice> g_Held;
+// Narration whose OnUnlocked was seen and whose AudioDone wasn't yet: still playing.
+std::unordered_map<void*, uint64_t> g_Narrating;
+// How long a held line counts as playing when its voice handle can't be read, and a narration
+// whose AudioDone never came.
+constexpr uint64_t c_HeldLineMs = 10000;
+constexpr uint64_t c_HeldNarrationMs = 60000;
+constexpr size_t c_HeldMax = 64;
 std::array<uint8_t, static_cast<size_t>(WorldScript::StoryTrack::Count)> g_StoryStages {};
 std::atomic<uint32_t> g_Repeating { 0 };
 constexpr uint64_t c_DuplicateMs = 250;
@@ -217,6 +232,8 @@ void WorldScript::SetWatched(std::vector<Watched> p_List) {
     g_PinSeen.clear();
     g_PeerVoices.clear();
     g_TakenOver.clear();
+    g_Held.clear();
+    g_Narrating.clear();
     g_StoryStages.fill(0);
 }
 
@@ -472,6 +489,14 @@ void WorldScript::OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32
 
     const auto& s_Entry = s_It->second;
 
+    if (s_Entry.source == Source::Narrator && !p_Input && (p_Pin == PinId("OnUnlocked") || p_Pin == PinId("AudioDone"))) {
+        std::lock_guard s_Lock(g_FiredMutex);
+        if (p_Pin == PinId("OnUnlocked"))
+            g_Narrating.insert_or_assign(p_Object, GetTickCount64());
+        else
+            g_Narrating.erase(p_Object);
+    }
+
     if (s_Entry.source == Source::MissionValue && !p_Input && (p_Pin == PinId("OnTrue") || p_Pin == PinId("OnFalse"))) {
         p_Bits = p_Pin == PinId("OnTrue") ? 1u : 0u;
         p_Kind = Value_Bool;
@@ -643,6 +668,75 @@ bool WorldScript::Take(std::vector<Fired>& p_Out) {
     return !p_Out.empty();
 }
 
+namespace {
+// Whether a held voice cue's line still plays here (g_FiredMutex held).
+bool HeldPlaying(const HeldVoice& p_Held, uint64_t p_Now, WorldScript::LineHandleReader p_Read) {
+    if (p_Held.narration) {
+        const auto s_Narration = g_Narrating.find(p_Held.object);
+        return s_Narration != g_Narrating.end() && p_Now - s_Narration->second < c_HeldNarrationMs;
+    }
+    // A line's voice handle goes back to -1 when it ends.
+    const int32_t s_Handle = p_Read ? p_Read(p_Held.object) : WorldScript::c_HandleUnknown;
+    return s_Handle >= 0 || (s_Handle == WorldScript::c_HandleUnknown && p_Now - p_Held.since < c_HeldLineMs);
+}
+}
+
+void WorldScript::Unsent(const Fired& p_Fired) {
+    std::shared_lock s_WatchLock(g_Mutex);
+    const auto s_Key = g_ByKey.find(p_Fired.key);
+    if (s_Key == g_ByKey.end())
+        return;
+    const auto& s_Entry = g_ByObject.at(s_Key->second);
+    if (!IsVoiceSource(s_Entry.source))
+        return;
+
+    std::lock_guard s_Lock(g_FiredMutex);
+    // The partner's own cue for the line was applied here meanwhile: the partner has it.
+    const auto s_Seen = g_PinSeen.find(QuietKey(p_Fired.key, p_Fired.pin));
+    if (s_Seen != g_PinSeen.end() && s_Seen->second.fromPeer)
+        return;
+    if (s_Seen != g_PinSeen.end())
+        s_Seen->second.applied = 0;
+
+    const uint64_t s_Now = GetTickCount64();
+    std::erase_if(g_Held, [&](const HeldVoice& p_Held) { return p_Held.fired.key == p_Fired.key && p_Held.fired.pin == p_Fired.pin; });
+    // A long time out of sync (playing alone, or before the partner joins) holds many lines that
+    // ended long ago: they make room, then the oldest.
+    if (g_Held.size() >= c_HeldMax) {
+        const auto s_Read = g_LineHandle.load(std::memory_order_relaxed);
+        std::erase_if(g_Held, [&](const HeldVoice& p_Held) { return !HeldPlaying(p_Held, s_Now, s_Read); });
+    }
+    if (g_Held.size() >= c_HeldMax)
+        g_Held.erase(std::min_element(g_Held.begin(), g_Held.end(), [](const HeldVoice& a, const HeldVoice& b) { return a.since < b.since; }));
+    g_Held.push_back({ p_Fired, s_Key->second, s_Entry.source == Source::Narrator, s_Now });
+}
+
+void WorldScript::TellHeld() {
+    std::lock_guard s_Lock(g_FiredMutex);
+    if (g_Held.empty())
+        return;
+
+    const uint64_t s_Now = GetTickCount64();
+    const auto s_Read = g_LineHandle.load(std::memory_order_relaxed);
+    for (const auto& s_Held : g_Held) {
+        if (!HeldPlaying(s_Held, s_Now, s_Read))
+            continue;
+
+        // Told since (seen starting again), or the partner's cue for it applied here meanwhile.
+        PinSeen& s_Seen = g_PinSeen[QuietKey(s_Held.fired.key, s_Held.fired.pin)];
+        if (s_Seen.applied && s_Seen.applied >= s_Held.since)
+            continue;
+
+        s_Seen.applied = s_Now;
+        s_Seen.kind = s_Held.fired.kind;
+        s_Seen.bits = s_Held.fired.bits;
+        s_Seen.fromPeer = 0;
+        if (g_Pending.size() < 256)
+            g_Pending.push_back(s_Held.fired);
+    }
+    g_Held.clear();
+}
+
 bool WorldScript::Restorable(const Fired& p_Fired) {
     std::shared_lock s_Lock(g_Mutex);
     const auto s_Key = g_ByKey.find(p_Fired.key);
@@ -688,6 +782,14 @@ WorldScript::Replay WorldScript::PrepareReplay(const Fired& p_Fired, std::string
         const auto s_Stage = g_StoryStages[static_cast<size_t>(s_Entry.storyTrack)];
         if (s_Entry.storyTrack != StoryTrack::None && s_Entry.storyStage <= s_Stage)
             return Replay::Skip;
+
+        // A narration still playing here (this game's own, or the partner's replayed earlier) is
+        // not started over it: lines have their voice handle for that (ApplyPeerScriptPin).
+        if (s_Entry.source == Source::Narrator) {
+            if (const auto s_Narration = g_Narrating.find(s_It->second);
+                s_Narration != g_Narrating.end() && s_Now - s_Narration->second < c_HeldNarrationMs)
+                return Replay::Skip;
+        }
 
         const auto s_Seen = g_PinSeen.find(QuietKey(p_Fired.key, p_Fired.pin));
         if (s_Entry.source != Source::MissionValue && s_Seen != g_PinSeen.end()) {

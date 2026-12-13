@@ -7625,7 +7625,8 @@ void SdkWorld::FindDoors() {
     m_VoiceHandleOffset = VoiceHandleOffset(s_Speaker);
     g_LineHandleOffset.store(m_VoiceHandleOffset, std::memory_order_relaxed);
     WorldScript::SetLineHandleReader([](void* p_Line) {
-        return ReadVoiceHandle(ZEntityRef(static_cast<ZEntityType**>(p_Line)), g_LineHandleOffset.load(std::memory_order_relaxed));
+        const uint32_t s_Offset = g_LineHandleOffset.load(std::memory_order_relaxed);
+        return s_Offset ? ReadVoiceHandle(ZEntityRef(static_cast<ZEntityType**>(p_Line)), s_Offset) : WorldScript::c_HandleUnknown;
     });
     const STypeID* s_ActionType = s_Type("ZHM5Action");
     const STypeID* s_Condition = s_Type("IBoolCondition");
@@ -10086,6 +10087,10 @@ void SdkWorld::UpdateScriptSync() {
 
     m_ScriptFired.clear();
 
+    // Our lines that couldn't be sent while the games weren't in sync, if they still play.
+    if (m_PresenceSynced)
+        WorldScript::TellHeld();
+
     if (!WorldScript::Take(m_ScriptFired) || !WorldScript::Shared())
         return;
 
@@ -10116,8 +10121,9 @@ void SdkWorld::UpdateScriptSync() {
             const auto s_What = s_Voice.narration ? "narration" : "line";
             const auto s_Key = static_cast<unsigned long long>(s_Fired.key);
             if (!m_PresenceSynced || m_OutgoingVoices.size() >= 64) {
-                CoopLog::Fmt(coop::LogLevel::Debug, "voice", "our %s %016llx not sent: %s", s_What, s_Key,
-                    m_PresenceSynced ? "too many lines at once" : "not in sync with the partner");
+                CoopLog::Fmt(coop::LogLevel::Debug, "voice", "our %s %016llx not sent yet: %s (sent once possible, if it still plays)", s_What,
+                    s_Key, m_PresenceSynced ? "too many lines at once" : "not in sync with the partner");
+                WorldScript::Unsent(s_Fired);
                 continue;
             }
             ZActor* s_Actor = s_Voice.narration ? nullptr : ResolvedSpeaker(s_Voice.entity);

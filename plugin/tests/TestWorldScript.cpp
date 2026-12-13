@@ -822,28 +822,152 @@ TEST(Script_TheRepeatGuardAndAnUnknownHandlesReplayEnd) {
     Clear();
 }
 
-// ---------------------------------------------------------------------------------------------
-// Reproduction: a voice line can still go missing for the player who did not trigger it. This
-// test states what the games need and fails today. It models only the glue in SdkWorld.cpp
-// (named at each step); the logic under test is the real WorldScript.
-// ---------------------------------------------------------------------------------------------
-
-// Sender side, around a join/reconnect: OnPin marks the line applied before UpdateScriptSync drops
-// the cue while !m_PresenceSynced (SdkWorld.cpp:9686). When sync begins, handle polling fires a
-// synthetic OnStart for the line that is still holding its handle (SdkWorld.cpp:9630-9636); within
-// 1.5 s of the first OnStart that is a "duplicate pin" and nothing is sent. Voice is never
-// restorable, so the snapshot does not bring it back either.
-TEST(VoiceRepro_ALineTheSenderCouldNotTellIsToldWhenSeenAgain) {
-    int s_Line;
-    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+// Sender side, around a join or reconnect: OnPin records a line as told when it queues it, then
+// UpdateScriptSync drops the cue while the games are not in sync. The caller hands such a cue back
+// (Unsent): it no longer counts as told, and once the games are in sync again it is told if the
+// line still plays (its voice handle is still set; a line's handle goes back to -1 when it ends),
+// once, even though the handle polling sees the same start again.
+TEST(Script_ALineTheSenderCouldNotTellIsToldWhenSeenAgain) {
+    int s_Line, s_Ended, s_Echo;
+    SetWatched({
+        { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Ended, .key = 2, .shared = true, .source = Source::Conversation },
+        { .object = &s_Echo, .key = 3, .shared = true, .source = Source::Conversation }
+    });
+    SetLineHandleReader(&ReadRepeatHandle);
+    g_RepeatHandle = 2;
     OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
     std::vector<Fired> s_Dropped;
     REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1 && IsVoice(s_Dropped[0]));
     CHECK(!Restorable(s_Dropped[0]));
+    Unsent(s_Dropped[0]);
 
-    // ... UpdateScriptSync dropped it (not synced). Sync begins; polling sees the handle.
-    OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    // In sync again, the line still plays: told once, not again when the polling sees its start.
+    TellHeld();
     std::vector<Fired> s_Sent;
-    CHECK_MSG(Take(s_Sent), "the line that was dropped while unsynced is suppressed as a duplicate and never reaches the partner");
+    CHECK_MSG(Take(s_Sent) && s_Sent.size() == 1 && s_Sent[0].key == 1 && s_Sent[0].pin == PinId("OnStart"),
+        "a line dropped while the games were not in sync never reaches the partner");
+    OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    TellHeld();
+    std::vector<Fired> s_Twice;
+    CHECK(!Take(s_Twice));
+
+    // A line that ended before the games were in sync again is not told late, but its next start is.
+    OnPin(&s_Ended, PinId("OnStart"), Value_None, 0, nullptr, false);
+    s_Dropped.clear();
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1);
+    Unsent(s_Dropped[0]);
+    g_RepeatHandle = -1;
+    TellHeld();
+    std::vector<Fired> s_Late;
+    CHECK(!Take(s_Late));
+    OnPin(&s_Ended, PinId("OnStart"), Value_None, 0, nullptr, false);
+    CHECK(Take(s_Late) && s_Late.size() == 1);
+
+    // The partner's own cue for the line, applied here meanwhile, still makes our start an echo.
+    g_RepeatHandle = 4;
+    OnPin(&s_Echo, PinId("OnStart"), Value_None, 0, nullptr, false);
+    s_Dropped.clear();
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1);
+    CommitReplay({ 3, PinId("OnStart") });
+    Unsent(s_Dropped[0]);
+    OnPin(&s_Echo, PinId("OnStart"), Value_None, 0, nullptr, false);
+    TellHeld();
+    std::vector<Fired> s_Echoed;
+    CHECK(!Take(s_Echoed));
+    SetLineHandleReader(nullptr);
+    Clear();
+}
+
+// Narration has no voice handle: one dropped while the games were not in sync is told once they
+// are, unless its AudioDone was seen meanwhile.
+TEST(Script_ANarrationTheSenderCouldNotTellIsToldWhilePlaying) {
+    int s_Playing, s_Done;
+    SetWatched({
+        { .object = &s_Playing, .key = 1, .shared = true, .source = Source::Narrator },
+        { .object = &s_Done, .key = 2, .shared = true, .source = Source::Narrator }
+    });
+    OnPin(&s_Playing, PinId("OnUnlocked"), Value_None, 0, nullptr, false);
+    OnPin(&s_Done, PinId("OnUnlocked"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Dropped;
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 2);
+    for (const auto& s_Fired : s_Dropped)
+        Unsent(s_Fired);
+    OnPin(&s_Done, PinId("AudioDone"), Value_None, 0, nullptr, false);
+
+    TellHeld();
+    std::vector<Fired> s_Sent;
+    CHECK(Take(s_Sent) && s_Sent.size() == 1 && s_Sent[0].key == 1 && s_Sent[0].pin == PinId("OnUnlocked"));
+    Clear();
+}
+
+// A narration this game plays already (its own, held while out of sync, or the partner's) is not
+// started again by the partner's cue for it; once its AudioDone was seen it can be.
+TEST(Script_ANarrationPlayingHereIsNotReplayedOverItself) {
+    int s_Narration;
+    SetWatched({ { .object = &s_Narration, .key = 1, .shared = true, .source = Source::Narrator } });
+    OnPin(&s_Narration, PinId("OnUnlocked"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Dropped;
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1);
+    Unsent(s_Dropped[0]);
+
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    CHECK(PrepareReplay({ 1, PinId("OnUnlocked") }, s_Name, s_Target) == Replay::Skip);
+    OnPin(&s_Narration, PinId("AudioDone"), Value_None, 0, nullptr, false);
+    CHECK(PrepareReplay({ 1, PinId("OnUnlocked") }, s_Name, s_Target) == Replay::Input);
+    Clear();
+}
+
+namespace {
+int32_t ReadUnknownHandle(void*) { return c_HandleUnknown; }
+void* g_StillPlaying = nullptr;
+int32_t ReadEndedHandle(void* p_Line) { return p_Line == g_StillPlaying ? 7 : -1; }
+}
+
+// On a game build where the voice handle can't be read, a held line counts as playing for a while.
+TEST(Script_AHeldLineWithAnUnknownHandleIsToldSoon) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    SetLineHandleReader(&ReadUnknownHandle);
+    OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Dropped;
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1);
+    Unsent(s_Dropped[0]);
+    TellHeld();
+    std::vector<Fired> s_Sent;
+    CHECK(Take(s_Sent) && s_Sent.size() == 1);
+    SetLineHandleReader(nullptr);
+    Clear();
+}
+
+// A long time out of sync fills the held list with lines that ended long ago: they make room, so a
+// line still playing from early on and a narration started last are both told.
+TEST(Script_EndedHeldLinesMakeRoomForNewOnes) {
+    constexpr int c_Lines = 70;
+    int s_Lines[c_Lines];
+    int s_Narration;
+    g_StillPlaying = &s_Lines[0];
+    std::vector<Watched> s_Watched;
+    for (int i = 0; i < c_Lines; ++i)
+        s_Watched.push_back({ .object = &s_Lines[i], .key = static_cast<uint64_t>(i + 1), .shared = true, .source = Source::Conversation });
+    s_Watched.push_back({ .object = &s_Narration, .key = 1000, .shared = true, .source = Source::Narrator });
+    SetWatched(s_Watched);
+    SetLineHandleReader(&ReadEndedHandle);
+
+    for (int i = 0; i < c_Lines; ++i)
+        OnPin(&s_Lines[i], PinId("OnStart"), Value_None, 0, nullptr, false);
+    OnPin(&s_Narration, PinId("OnUnlocked"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Dropped;
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == c_Lines + 1);
+    for (const auto& s_Fired : s_Dropped)
+        Unsent(s_Fired);
+
+    TellHeld();
+    std::vector<Fired> s_Sent;
+    CHECK_MSG(Take(s_Sent) && s_Sent.size() == 2 && s_Sent[0].key == 1 && s_Sent[1].key == 1000,
+        "a line still playing, or a narration started after many lines while out of sync, was not held");
+    g_StillPlaying = nullptr;
+    SetLineHandleReader(nullptr);
     Clear();
 }

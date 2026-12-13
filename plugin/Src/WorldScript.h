@@ -150,7 +150,10 @@ void StartPeerVoice(void* p_Object, bool p_Narration);
 // changes was started again by this game's own scene, and its outputs are this game's.
 void TagPeerVoice(void* p_Object, int32_t p_Handle);
 // How a dialogue line's current voice handle is read (set once the handle's place is known).
+// It returns the handle, -1 when the line isn't playing, or c_HandleUnknown when the handle's
+// place in the entity is not known on this game build.
 using LineHandleReader = int32_t (*)(void* p_Line);
+inline constexpr int32_t c_HandleUnknown = -2;
 void SetLineHandleReader(LineHandleReader p_Reader);
 void StopPeerVoice(void* p_Object);
 bool PeerVoiceActive(void* p_Object);
@@ -196,6 +199,13 @@ std::string EncodeVoice(const VoiceCue& p_Cue);
 bool DecodeVoice(const std::string& p_Text, VoiceCue& p_Out);
 // What our player set off since the last call (the game's main thread).
 bool Take(std::vector<Fired>& p_Out);
+// A voice cue Take handed out that the caller could not send (the games not in sync, or too many
+// lines at once): it no longer counts as told, and TellHeld tells it once the caller can send again
+// if the line is still playing.
+void Unsent(const Fired& p_Fired);
+// Queues the held voice cues whose lines still play (a line's voice handle is set; a narration's
+// AudioDone not seen), for the next Take; the others are dropped.
+void TellHeld();
 bool IsVoice(const Fired& p_Fired);
 bool Restorable(const Fired& p_Fired);
 

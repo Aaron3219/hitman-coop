@@ -251,7 +251,9 @@ skipped (and why), dropped after 1.5 s (and what it waited for), or what the rep
 this game's scene`: the line is this game's again; or `not started twice` when the replay still
 plays it). A replayed line's start and end reach the receiving game's scene as the partner's
 (narration endings set mission flags, one-liners reset their state), and what they set off there is
-not sent back. Distances are the speaking NPC's from our 47.
+not sent back. A line started while the two games aren't in sync (joining, reconnecting) is
+logged `not sent yet` and sent once they are, if it still plays (a line's voice handle goes back to
+-1 when it ends; narration until its AudioDone). Distances are the speaking NPC's from our 47.
 A line's key is its place in the scene; inside IOI's generated conversation templates (root named
 `Conversation`, ids new in every content build) members count by name (`plugin/Src/SceneKeys.h`),
 so two games on different content builds (Steam and Epic, or two patch levels) still agree.
