@@ -32,8 +32,9 @@ struct PairTimings {
     // A fist fight let go with the NPC on its feet: how long to wait for the last blow's knock-out.
     double upWait = 0.35;
     // A fist fight that left the NPC dazed, so 47 can still finish it (a coup de grace): how long
-    // its pair stays open for that finish (the game's prompt stays up a few seconds).
-    double finishWait = 3.0;
+    // its pair stays open for that finish at most. It ends as soon as the NPC can't be finished any
+    // more; this only bounds a dazed flag that never clears (the game keeps it more than 3 s).
+    double finishWait = 10.0;
     // After a takedown, how long the victim is streamed at most while its game settles the
     // knock-out or death (a knock-out reads as dead until the game's Pacify event).
     double tailMax = 1.0;
@@ -50,6 +51,7 @@ public:
         PairOutcome outcome = PairOutcome::None;
         const char* reason = "";
         double tail = 0.0; // End: seconds from the move letting go to the end
+        double waited = 0.0; // End: seconds the NPC could be finished while the pair waited for that
     };
 
     explicit VictimPairSender(PairTimings p_Timings = {}) : m_Timings(p_Timings) {}
@@ -86,6 +88,17 @@ private:
         m_Id = 0;
         m_Waiting = false;
         m_DeadSince.reset();
+        m_WaitFrom.reset();
+        m_Waited = 0.0;
+    }
+
+    // A stretch of ticks on which the NPC could be finished ends (the move holds it again, or the
+    // pair ends): it counts towards Event::waited.
+    void CloseWait() {
+        if (m_WaitFrom) {
+            m_Waited += m_WaitLast - *m_WaitFrom;
+            m_WaitFrom.reset();
+        }
     }
 
     Event Step(double p_Now, const PairMove& p_Move, std::optional<uint8_t> p_Flags) {
@@ -118,6 +131,7 @@ private:
             m_SeenAt = p_Now;
             m_HeldAt = p_Now;
             m_Waiting = false;
+            CloseWait();
             m_Takedown |= p_Move.takedown;
         }
 
@@ -147,6 +161,9 @@ private:
         if (s_Finishing) {
             m_HeldAt = p_Now;
             m_Waiting = true;
+            if (!m_WaitFrom)
+                m_WaitFrom = p_Now;
+            m_WaitLast = p_Now;
         }
         if (s_Seen)
             return {};
@@ -196,7 +213,8 @@ private:
     }
 
     Event End(double p_Now, PairOutcome p_Outcome, const char* p_Reason) {
-        const Event s_End { Event::Kind::End, m_Id, m_Pair, p_Outcome, p_Reason, p_Now - m_SeenAt };
+        CloseWait();
+        const Event s_End { Event::Kind::End, m_Id, m_Pair, p_Outcome, p_Reason, p_Now - m_SeenAt, m_Waited };
         ForgetPair();
         m_EndedAt = p_Now;
         m_SwitchedTo = 0;
@@ -211,6 +229,9 @@ private:
     double m_ReadAt = 0.0; // the NPC itself was last read
     bool m_Takedown = false;
     bool m_Waiting = false; // see WaitingForFinish
+    std::optional<double> m_WaitFrom; // the first tick of the current stretch it could be finished
+    double m_WaitLast = 0.0;          // and the last
+    double m_Waited = 0.0;            // stretches closed so far this pair
     std::optional<double> m_EndedAt; // when the last pair ended
     uint64_t m_SwitchedTo = 0;       // the NPC the move went on to, when that ended it
     uint64_t m_LastNamed = 0;        // the move's last candidate read (not 0), and when

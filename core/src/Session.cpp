@@ -1731,10 +1731,13 @@ void Session::EndLocalPair(const VictimPairSender::Event& p_End, double p_Now, u
         }
     }
 
-    Log(LogLevel::Info, "victim", "our pair %u with %016llx ended %s (%s), %.2f s after the move let go, %.2f s in all: %u frames (%u without a pose, %u with another bone count), %zu bones%s",
+    char s_Waited[64] = "";
+    if (p_End.waited > 0.0)
+        std::snprintf(s_Waited, sizeof(s_Waited), "; it could be finished for %.2f s", p_End.waited);
+    Log(LogLevel::Info, "victim", "our pair %u with %016llx ended %s (%s), %.2f s after the move let go, %.2f s in all: %u frames (%u without a pose, %u with another bone count), %zu bones%s%s",
         p_End.pair, static_cast<unsigned long long>(p_End.id),
         p_End.outcome == PairOutcome::Killed ? "killed" : p_End.outcome == PairOutcome::KnockedOut ? "knocked out" : "standing", p_End.reason,
-        p_End.tail, p_Now - s_Stats.began, s_Stats.frames, s_Stats.noPose, s_Stats.otherBones, s_Stats.bones,
+        p_End.tail, p_Now - s_Stats.began, s_Stats.frames, s_Stats.noPose, s_Stats.otherBones, s_Stats.bones, s_Waited,
         s_Stats.frames ? "" : "; not told, the partner saw none of it");
 }
 

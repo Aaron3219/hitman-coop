@@ -37,9 +37,10 @@ Both players always need the same version.
   and the log's start lines say `character motion sync: off`.
 
 - A fist fight that leaves the NPC dazed, finished with a coup de grace, is one takedown on both
-  screens. The fight's stream stays open (3 s at most) while the NPC can still be finished, and the
+  screens. The fight's stream stays open (10 s at most) while the NPC can still be finished, and the
   coup de grace streams too, so the partner's copy no longer gets up in between and then drops.
-  The knock-out finisher on a dazed NPC is recognised as well.
+  The knock-out finisher on a dazed NPC is recognised as well. The end of each pair's `victim` line
+  says how long the NPC could be finished.
 
 - The next takedown's victim stays still for 47's move. Going straight from one takedown into the
   next (or from a fist fight into another NPC), the new victim was moved by the partner's NPC sync

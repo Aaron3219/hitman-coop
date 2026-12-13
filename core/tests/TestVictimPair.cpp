@@ -241,9 +241,46 @@ TEST(VictimPair_TheWaitForAFinishIsBounded) {
     const double s_LetGo = t;
     PairMove s_Dazed;
     s_Dazed.finishable = 7;
-    const auto e = Run(s, t, 10.0, s_Dazed, c_Up);
+    const auto e = Run(s, t, 15.0, s_Dazed, c_Up);
     CHECK(e.kind == Kind::End && e.outcome == PairOutcome::None);
-    CHECK(t - s_LetGo > 2.9 && t - s_LetGo < 3.5);
+    // The game keeps a fist fight's NPC dazed for more than 3 s (a test session: still dazed when
+    // a 3 s wait ran out): the bound only guards against a flag that never clears.
+    CHECK(t - s_LetGo > 9.9 && t - s_LetGo < 10.5);
+}
+
+// The end says how long the NPC could be finished while the pair waited for that: in the log,
+// how long the game keeps a fight's NPC dazed.
+TEST(VictimPair_TheEndSaysHowLongItWaitedForAFinish) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 1.0, { 7, false }, c_Up);
+    PairMove s_Dazed;
+    s_Dazed.finishable = 7;
+    Run(s, t, 0.8, s_Dazed, c_Up);
+    const auto e = Run(s, t, 1.0, {}, c_Up);
+    CHECK(e.kind == Kind::End && e.waited > 0.7 && e.waited < 0.85);
+
+    // Finished: the wait up to the coup de grace.
+    VictimPairSender f;
+    double u = 0.0;
+    f.Update(u, { 7, false }, std::nullopt);
+    Run(f, u, 1.0, { 7, false }, c_Up);
+    Run(f, u, 0.5, s_Dazed, c_Up);
+    PairMove s_Finish = s_Dazed;
+    s_Finish.candidate = 7;
+    s_Finish.takedown = true;
+    Run(f, u, 0.5, s_Finish, c_Up);
+    const auto g = Run(f, u, 1.0, {}, c_Out);
+    CHECK(g.kind == Kind::End && g.outcome == PairOutcome::KnockedOut && g.waited > 0.4 && g.waited < 0.55);
+
+    // No wait: none told.
+    VictimPairSender k;
+    double v = 0.0;
+    k.Update(v, { 7, true }, std::nullopt);
+    Run(k, v, 0.5, { 7, true }, c_Up);
+    const auto h = Run(k, v, 1.0, {}, c_Out);
+    CHECK(h.kind == Kind::End && h.waited == 0.0);
 }
 
 // A fist fight let go with the NPC up ends soon, standing: no freeze, no knock-out.
