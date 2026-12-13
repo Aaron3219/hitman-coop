@@ -2,8 +2,6 @@
 #include "UiKit.h"
 #include "MenuLayout.h"
 
-#include <IModSDK.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -52,20 +50,16 @@ float S(float p_Pixels) {
     return s_Layout ? p_Pixels * s_Layout->scale : p_Pixels;
 }
 
-ImFont* Font(Weight p_Weight) {
-    switch (p_Weight) {
-        case Weight::Light: return SDK()->GetImGuiLightFont();
-        case Weight::Medium: return SDK()->GetImGuiMediumFont();
-        case Weight::Bold: return SDK()->GetImGuiBoldFont();
-        case Weight::Black: return SDK()->GetImGuiBlackFont();
-        default: return SDK()->GetImGuiRegularFont();
-    }
-}
-
 void PushFont(Weight p_Weight, float p_Size) {
     // PushFont applies ImGui's global factors, while draw-list text takes pixels directly.
     const auto& s_Style = ImGui::GetStyle();
-    ImGui::PushFont(Font(p_Weight), FontPixels() * p_Size / (s_Style.FontScaleMain * s_Style.FontScaleDpi));
+    ImFont* s_Font = Font(p_Weight);
+    float s_Factor = s_Style.FontScaleMain * s_Style.FontScaleDpi;
+#ifndef IMGUI_DISABLE_OBSOLETE_FUNCTIONS
+    // Both bundled SDKs also apply the legacy factors, including on the first frame.
+    s_Factor *= ImGui::GetIO().FontGlobalScale * (s_Font ? s_Font : ImGui::GetFont())->Scale;
+#endif
+    ImGui::PushFont(s_Font, FontPixels() * p_Size / s_Factor);
 }
 
 void PopFont() { ImGui::PopFont(); }

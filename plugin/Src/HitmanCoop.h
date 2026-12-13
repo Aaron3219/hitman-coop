@@ -415,6 +415,8 @@ private:
     float m_ToastSeconds = 8.f;
     float m_OverlayScale = 1.f;
     float m_WindowScale = Kit::MenuScalePolicy::c_Default;
+    float m_LastMenuFontTarget = 0.f;
+    float m_LastMenuFontSize = 0.f;
     Kit::MenuWindowState m_MenuWindow;
     Kit::MenuZoomEdit m_MenuZoomEdit;
     int m_RadarRange = 1;     // 25, 50 or 100 m

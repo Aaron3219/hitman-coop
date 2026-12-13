@@ -2481,6 +2481,14 @@ void HitmanCoop::DrawWindow(const coop::SessionStatus& p_Status, bool p_InMissio
         ImGui::BeginChild("##HitmanCoopPage", ImVec2(0.f, 0.f), ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::PopStyleVar();
 
+        const float s_FontSize = ImGui::GetFontSize();
+        if (s_Layout.fontPixels != m_LastMenuFontTarget || s_FontSize != m_LastMenuFontSize) {
+            CoopLog::Fmt(coop::LogLevel::Info, "menu", "viewport %.0fx%.0f, menu %.2fx, text %.2fx, requested %.2f px, ImGui %.2f px, sample width %.0f px",
+                s_View->Size.x, s_View->Size.y, s_Layout.scale, 1.f, s_Layout.fontPixels, s_FontSize, ImGui::CalcTextSize("Menu").x);
+            m_LastMenuFontTarget = s_Layout.fontPixels;
+            m_LastMenuFontSize = s_FontSize;
+        }
+
         static constexpr const char* c_Titles[] = { "Play together", "Chat", "Mission", "Settings", "Controls", "About" };
         const char* s_Subtitle = nullptr;
         std::string s_SubtitleText;
