@@ -47,10 +47,15 @@ namespace {
         Kit::MenuWindowState window;
         const Kit::MenuRect view{ 0, 0, io.DisplaySize.x, io.DisplaySize.y };
         float normalHeight = 0.f;
-        for (float zoom : { 1.f, 1.25f, 0.8f, 1.f }) {
+        struct Step { float zoom, text; };
+        const Step steps[] = {
+            { 1.f, 1.f }, { 1.25f, 1.f }, { 0.8f, 1.f }, { 1.f, 1.f }, { 1.f, 1.25f }, { 1.f, 1.5f }, { 1.f, 0.8125f },
+            { 0.7f, 1.25f }, { 0.49f, 0.8125f }, { 1.26f, 1.5f }, { 1.f, 1.f }
+        };
+        for (const auto& step : steps) {
             ImGui::NewFrame();
             const float previous = ImGui::GetFontSize();
-            const Kit::MenuLayout layout(view.width, view.height, zoom);
+            const Kit::MenuLayout layout(view.width, view.height, step.zoom, step.text);
             {
                 const Kit::ScopedMenuLayout scope(layout);
                 Kit::PushTheme();
@@ -103,4 +108,115 @@ TEST(MenuFonts_ScaleOnFirstLaunchAndAfterRestart) {
 
 TEST(MenuFonts_AccountForLegacyGlobalAndPerFontScales) {
     DrawSession({}, true);
+}
+
+TEST(MenuSliders_KeyboardActivationPreservesCustomScale) {
+    ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.DisplaySize = { 1920, 1080 };
+    io.Fonts->AddFontDefault();
+    io.Fonts->Build();
+    const auto range = Kit::MenuScalePolicy::c_Menu;
+    Kit::MenuScaleEdit edit;
+    float saved = 1.f; // 143% on the new scale, between steps.
+    bool active = false;
+    const auto frame = [&](bool focus = false) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowSize({ 600, 300 });
+        ImGui::Begin("Settings");
+        if (focus)
+            ImGui::SetKeyboardFocusHere();
+        const bool changed = Kit::ScaleSlider("Scale", range, edit, saved);
+        CHECK(!changed);
+        active = ImGui::IsItemActive();
+        ImGui::End();
+        ImGui::Render();
+    };
+    frame(true);
+    frame();
+    // Enter keyboard navigation, then toggle editing twice without moving the slider.
+    io.AddKeyEvent(ImGuiKey_DownArrow, true);
+    frame();
+    io.AddKeyEvent(ImGuiKey_DownArrow, false);
+    frame();
+    for (int i = 0; i < 2; ++i) {
+        io.AddKeyEvent(ImGuiKey_Space, true);
+        frame();
+        io.AddKeyEvent(ImGuiKey_Space, false);
+        frame();
+        CHECK(active == (i == 0));
+        CHECK(edit.Value(range, saved) == 1.f);
+    }
+    CHECK(saved == 1.f);
+    ImGui::DestroyContext();
+}
+
+TEST(MenuSliders_CommitOnReleaseAndCancelWithEscape) {
+    ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = { 1920, 1080 };
+    io.Fonts->AddFontDefault();
+    io.Fonts->Build();
+    for (const auto range : { Kit::MenuScalePolicy::c_Menu, Kit::MenuScalePolicy::c_Text }) {
+        Kit::MenuScaleEdit edit;
+        float saved = 1.f;
+        ImVec2 origin;
+        int saves = 0;
+        const auto frame = [&]() {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize({ 600, 300 });
+            ImGui::Begin("Settings");
+            origin = ImGui::GetCursorScreenPos();
+            if (Kit::ScaleSlider("Scale", range, edit, saved))
+                ++saves;
+            ImGui::End();
+            ImGui::Render();
+        };
+        frame();
+        frame();
+        CHECK(saved == 1.f && saves == 0);
+        io.AddMousePosEvent(origin.x + 3.f, origin.y + 6.f);
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        CHECK(edit.Percent(range, saved) == range.minPercent);
+        CHECK(saved == 1.f && saves == 0);
+        io.AddMouseButtonEvent(0, false);
+        frame();
+        CHECK(saved == range.Value(range.minPercent) && saves == 1);
+        io.AddMousePosEvent(origin.x + 237.f, origin.y + 6.f);
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        CHECK(edit.Percent(range, saved) == range.maxPercent);
+        io.AddKeyEvent(ImGuiKey_Escape, true);
+        frame();
+        io.AddKeyEvent(ImGuiKey_Escape, false);
+        io.AddMouseButtonEvent(0, false);
+        frame();
+        frame();
+        CHECK(saved == range.Value(range.minPercent) && saves == 1);
+        const auto clickStep = [&](int percent) {
+            const float fraction = static_cast<float>(percent - range.minPercent) / (range.maxPercent - range.minPercent);
+            io.AddMousePosEvent(origin.x + 8.f + 224.f * fraction, origin.y + 6.f);
+            frame();
+            io.AddMouseButtonEvent(0, true);
+            frame();
+            io.AddMouseButtonEvent(0, false);
+            frame();
+        };
+        // A deliberate click on the 100% step still confirms an exact default.
+        saved = range.Value(100) * 0.999f;
+        clickStep(100);
+        CHECK(saved == range.Value(100) && saves == 2);
+        // The thumb already sits on the nearest step for an off-step preference.
+        const int nearest = range.maxPercent == 180 ? 145 : 95;
+        saved = range.Value(nearest - 2);
+        clickStep(nearest);
+        CHECK(saved == range.Value(nearest) && saves == 3);
+    }
+    ImGui::DestroyContext();
 }

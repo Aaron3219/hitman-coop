@@ -12,7 +12,7 @@ namespace Kit {
 
         float maxWidth;
         float maxHeight;
-        MenuScalePolicy zoom;
+        static constexpr auto zoom = MenuScalePolicy::c_Menu;
         float scale;
         float fontPixels;
         float initialWidth;
@@ -20,11 +20,11 @@ namespace Kit {
         float minWidth;
         float minHeight;
 
-        MenuLayout(float p_Width, float p_Height, float p_Preference)
-            : maxWidth(std::max(0.f, p_Width - c_Clearance)), maxHeight(std::max(0.f, p_Height - c_Clearance)),
-              zoom(p_Width, p_Height, std::min(maxWidth / c_MinWidth, maxHeight / c_MinHeight)) {
-            scale = zoom.Effective(p_Preference);
-            fontPixels = c_BaseFontPixels * scale;
+        MenuLayout(float p_Width, float p_Height, float p_Preference = zoom.Value(100), float p_TextScale = MenuScalePolicy::c_Text.Value(100))
+            : maxWidth(std::max(0.f, p_Width - c_Clearance)), maxHeight(std::max(0.f, p_Height - c_Clearance)) {
+            const float s_Fit = std::min(maxWidth / c_MinWidth, maxHeight / c_MinHeight);
+            scale = std::min(s_Fit, MenuScalePolicy::Display(p_Width, p_Height) * zoom.Validate(p_Preference));
+            fontPixels = c_BaseFontPixels * scale * MenuScalePolicy::c_Text.Validate(p_TextScale);
             minWidth = std::min(c_MinWidth * scale, maxWidth);
             minHeight = std::min(c_MinHeight * scale, maxHeight);
             initialWidth = std::clamp(std::min(c_DefaultWidth * scale, p_Width - c_InitialMarginX), minWidth, maxWidth);

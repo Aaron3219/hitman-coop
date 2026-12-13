@@ -193,6 +193,39 @@ void Heading(const char* p_Text) {
     ImGui::Dummy(ImVec2(s_Width, S(4.f)));
 }
 
+// Use step indices for both keyboard and pointer input. Applying changes during
+// a drag would move the control under the pointer.
+bool ScaleSlider(const char* p_Label, const ScaleRange& p_Range, MenuScaleEdit& p_Edit, float& p_Saved) {
+    constexpr int s_Step = ScaleRange::c_Step;
+    const int s_Percent = p_Edit.Percent(p_Range, p_Saved);
+    int s_Index = p_Range.Snap(s_Percent) / s_Step;
+    const std::string s_Label = std::to_string(s_Percent) + "%%";
+    ImGui::SetNextItemWidth(S(240.f));
+    const bool s_Edited = ImGui::SliderInt(p_Label, &s_Index, p_Range.minPercent / s_Step, p_Range.maxPercent / s_Step,
+        s_Label.c_str(), ImGuiSliderFlags_NoInput);
+    // A click can confirm an exact step hidden by rounding. Keyboard focus alone
+    // must not snap an existing preference to the nearest step.
+    const bool s_ConfirmedStep = ImGui::IsItemActivated() && ImGui::IsItemClicked();
+    if (s_Edited || s_ConfirmedStep)
+        p_Edit.Preview(s_Index * s_Step);
+    if (ImGui::GetIO().AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape))
+        p_Edit.Cancel();
+    else if (ImGui::IsItemDeactivated())
+        return p_Edit.Commit(p_Range, p_Saved);
+    else if (!ImGui::IsItemActive())
+        p_Edit.Cancel();
+    return false;
+}
+
+void StatusText(const ImVec4& p_Colour, const char* p_Format, ...) {
+    va_list s_Args;
+    va_start(s_Args, p_Format);
+    ImGui::PushStyleColor(ImGuiCol_Text, p_Colour);
+    ImGui::TextWrappedV(p_Format, s_Args);
+    ImGui::PopStyleColor();
+    va_end(s_Args);
+}
+
 void Caption(const char* p_Format, ...) {
     char s_Buffer[1024];
     va_list s_Args;

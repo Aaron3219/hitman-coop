@@ -5,70 +5,78 @@
 #include <optional>
 
 namespace Kit {
-    struct MenuScalePolicy {
-        static constexpr int c_MinPercent = 50;
-        static constexpr int c_MaxPercent = 200;
+    // INI values are multipliers of the original design. Only the UI uses percentages
+    // relative to the new defaults. Never snap an existing value until the user edits it.
+    struct ScaleRange {
         static constexpr int c_Step = 5;
-        static constexpr float c_Default = 1.f;
-        struct Preset {
-            const char* label;
-            int percent;
-        };
-        static constexpr Preset c_Presets[] = {
-            { "Compact", 50 }, { "Balanced", 70 }, { "Default", 100 }, { "Large", 125 }
-        };
-        static constexpr float c_ReadableScale = 0.8f; // 12.8 px body at the 16 px design size.
-
-        float display;
-        float fit;
+        int referencePercent;
         int minPercent;
         int maxPercent;
 
-        // Keep the stored preference independent of the current monitor and slider steps.
-        static float Validate(float p_Zoom) {
-            return std::isfinite(p_Zoom) ? std::clamp(p_Zoom, c_MinPercent / 100.f, c_MaxPercent / 100.f) : c_Default;
+        constexpr float Value(int p_Percent) const {
+            return referencePercent * p_Percent / 10000.f;
         }
 
-        MenuScalePolicy(float p_Width, float p_Height, float p_Fit) {
-            // Extra width on ultrawide displays should not enlarge the menu.
-            display = std::max(1.f, std::min(p_Width / 1920.f, p_Height / 1080.f));
-            fit = std::max(0.5f, p_Fit);
-            minPercent = std::max(c_MinPercent, c_Step * static_cast<int>(std::ceil(100.f * c_ReadableScale / display / c_Step)));
-            maxPercent = std::clamp(c_Step * static_cast<int>(std::floor(100.f * fit / display / c_Step)), minPercent, c_MaxPercent);
+        float Validate(float p_Value) const {
+            return std::isfinite(p_Value) ? std::clamp(p_Value, Value(minPercent), Value(maxPercent)) : Value(100);
         }
 
-        float Effective(float p_Zoom) const {
-            return std::min(fit, std::max(c_ReadableScale, display * Validate(p_Zoom)));
+        int Percent(float p_Value) const {
+            return static_cast<int>(std::round(Validate(p_Value) * 10000.f / referencePercent));
         }
 
         int Snap(int p_Percent) const {
             const int s_Clamped = std::clamp(p_Percent, minPercent, maxPercent);
             return (s_Clamped + c_Step / 2) / c_Step * c_Step;
         }
-    };
 
-    // Keep an unfinished drag out of SaveSettings, including unrelated saves.
-    class MenuZoomEdit {
-    public:
-        void Preview(int p_Percent) { m_Draft = p_Percent; }
-        void Cancel() { m_Draft.reset(); }
-        bool Pending() const { return m_Draft.has_value(); }
-
-        int Percent(const MenuScalePolicy& p_Zoom, float p_Saved) const {
-            if (m_Draft)
-                return p_Zoom.Snap(*m_Draft);
-            return std::clamp(static_cast<int>(std::round(p_Saved * 100.f)), p_Zoom.minPercent, p_Zoom.maxPercent);
-        }
-
-        bool Commit(const MenuScalePolicy& p_Zoom, float& p_Saved) {
-            if (!m_Draft)
-                return false;
-            const float s_Value = Percent(p_Zoom, p_Saved) / 100.f;
-            Cancel();
+        bool Select(int p_Percent, float& p_Saved) const {
+            const float s_Value = Value(Snap(p_Percent));
             if (s_Value == p_Saved)
                 return false;
             p_Saved = s_Value;
             return true;
+        }
+    };
+
+    struct MenuScalePolicy {
+        static constexpr ScaleRange c_Menu{ 70, 70, 180 };
+        static constexpr ScaleRange c_Text{ 125, 65, 120 };
+        static constexpr float c_ReadablePixels = 12.f;
+
+        struct Preset {
+            const char* label;
+            int percent;
+        };
+        static constexpr Preset c_Presets[] = {
+            { "Compact", 75 }, { "Default", 100 }, { "Large", 125 }, { "Extra large", 150 }
+        };
+
+        static float Display(float p_Width, float p_Height) {
+            return std::max(0.f, std::min(p_Width / 1920.f, p_Height / 1080.f));
+        }
+    };
+
+    // Keep an unfinished drag out of SaveSettings, including unrelated saves.
+    class MenuScaleEdit {
+    public:
+        void Preview(int p_Percent) { m_Draft = p_Percent; }
+        void Cancel() { m_Draft.reset(); }
+
+        int Percent(const ScaleRange& p_Range, float p_Saved) const {
+            return m_Draft ? p_Range.Snap(*m_Draft) : p_Range.Percent(p_Saved);
+        }
+
+        float Value(const ScaleRange& p_Range, float p_Saved) const {
+            return m_Draft ? p_Range.Value(p_Range.Snap(*m_Draft)) : p_Saved;
+        }
+
+        bool Commit(const ScaleRange& p_Range, float& p_Saved) {
+            if (!m_Draft)
+                return false;
+            const bool s_Changed = p_Range.Select(*m_Draft, p_Saved);
+            Cancel();
+            return s_Changed;
         }
 
     private:
