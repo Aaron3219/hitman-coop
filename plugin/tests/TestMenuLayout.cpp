@@ -1,8 +1,35 @@
+#include <iterator>
 #include <limits>
 
 #include "MenuLayout.h"
 #include "MenuWindowState.h"
 #include "TestFramework.h"
+
+TEST(MenuZoom_PresetsMatch4KWindowAndBodySizes) {
+    const float widths[] = { 1000, 1400, 2000, 2500 };
+    const float fonts[] = { 16.f, 22.4f, 32.f, 40.f };
+    static_assert(std::size(widths) == std::size(Kit::MenuScalePolicy::c_Presets));
+    static_assert(std::size(fonts) == std::size(widths));
+    size_t i = 0;
+    for (const auto& preset : Kit::MenuScalePolicy::c_Presets) {
+        const Kit::MenuLayout layout(3840, 2160, preset.percent / 100.f);
+        CHECK(layout.zoom.Snap(preset.percent) == preset.percent);
+        CHECK(layout.initialWidth == widths[i]);
+        CHECK(layout.fontPixels == fonts[i]);
+        ++i;
+    }
+}
+
+TEST(MenuZoom_MovingBetweenDisplaysKeepsRequestedZoom) {
+    float saved = 0.7f;
+    Kit::MenuZoomEdit edit;
+    for (const auto width : { 3840.f, 1920.f, 3840.f }) {
+        const Kit::MenuLayout layout(width, width * 9.f / 16.f, saved);
+        CHECK(layout.scale == (width == 3840.f ? 1.4f : 0.8f));
+        CHECK(!edit.Commit(layout.zoom, saved));
+    }
+    CHECK(saved == 0.7f);
+}
 
 TEST(MenuZoom_OnlyCommitsCompletedEdits) {
     Kit::MenuZoomEdit edit;
@@ -133,7 +160,7 @@ TEST(MenuLayout_ScalesMinimumWindowDimensions) {
 TEST(MenuLayout_KeepsWindowWithinBounds) {
     for (const auto width : { 0.f, 16.f, 320.f, 1024.f, 1920.f, 3840.f }) {
         for (const auto height : { 0.f, 16.f, 240.f, 720.f, 1080.f, 2160.f }) {
-            for (const auto preference : { 0.8f, 1.f, 1.6f }) {
+            for (const auto preference : { 0.5f, 0.7f, 0.8f, 1.f, 1.25f, 1.6f, 2.f }) {
                 const Kit::MenuLayout layout(width, height, preference);
                 CHECK(0 <= layout.minWidth && layout.minWidth <= layout.initialWidth);
                 CHECK(0 <= layout.minHeight && layout.minHeight <= layout.initialHeight);
