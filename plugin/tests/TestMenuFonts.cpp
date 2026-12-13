@@ -82,6 +82,50 @@ namespace {
                 CHECK(std::abs(ImGui::GetFontSize() - layout.fontPixels * 1.25f) <= 0.51f);
                 ImGui::TextUnformatted("Menu");
                 Kit::PopFont();
+                if (step.text >= 1.25f) {
+                    // Minimum window width minus navigation, page padding and scrollbar.
+                    const float width = layout.minWidth - Kit::S(214.f + 52.f) - ImGui::GetStyle().ScrollbarSize;
+                    // A wrapped version warning can leave less than a header above the footer.
+                    const float footer = 2.f * ImGui::GetFrameHeightWithSpacing();
+                    ImGui::BeginChild("controls", { width, footer + 23.f });
+                    const bool table = ImGui::BeginTable("keys", 1, ImGuiTableFlags_ScrollY, { 0.f, Kit::ControlsTableHeight() });
+                    CHECK(table);
+                    if (table) {
+                        ImGui::TableSetupScrollFreeze(0, 1);
+                        ImGui::TableSetupColumn("Action");
+                        ImGui::TableHeadersRow();
+                        ImGui::TableNextColumn();
+                        ImGui::TextUnformatted("Menu");
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        ImGui::SmallButton("Change");
+                        ImGui::SmallButton("Clear");
+                        ImGui::SmallButton("Default");
+                        CHECK(ImGui::GetItemRectMax().y <= ImGui::GetWindowPos().y + ImGui::GetWindowHeight());
+                        ImGui::EndTable();
+                    }
+                    ImGui::EndChild();
+                    ImGui::BeginChild("about", { width, 110.f });
+                    const float aboutWidth = ImGui::GetContentRegionAvail().x;
+                    Kit::StatusText(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "Protocol %u, game %s, build for game %s.x",
+                        10u, "3.300.1.0", "3.300");
+                    CHECK(ImGui::GetItemRectSize().x <= aboutWidth);
+                    CHECK(ImGui::GetItemRectSize().y > ImGui::GetTextLineHeight());
+                    ImGui::EndChild();
+                    ImGui::BeginChild("narrow", { width, 150.f });
+                    const float available = ImGui::GetContentRegionAvail().x;
+                    Kit::StatusText(Kit::c_Gold, "Team Silent Assassin lost: %s", "caught on camera (destroy the footage)");
+                    CHECK(ImGui::GetItemRectSize().x <= available);
+                    CHECK(ImGui::GetItemRectSize().y > ImGui::GetTextLineHeight());
+                    // A long page can leave no space after reserving the controls below a log.
+                    ImGui::Dummy({ 0.f, ImGui::GetContentRegionAvail().y });
+                    for (float reserved : { 0.f, ImGui::GetFrameHeightWithSpacing() * 4.2f }) {
+                        ImGui::BeginChild(reserved > 0.f ? "chat" : "history", { 0.f, Kit::LogHeight(reserved) }, ImGuiChildFlags_Borders);
+                        CHECK(ImGui::GetContentRegionAvail().y >= 3.f * ImGui::GetTextLineHeight());
+                        ImGui::EndChild();
+                    }
+                    ImGui::EndChild();
+                }
                 ImGui::EndChild();
                 ImGui::End();
                 Kit::PopFont();
@@ -108,6 +152,39 @@ TEST(MenuFonts_ScaleOnFirstLaunchAndAfterRestart) {
 
 TEST(MenuFonts_AccountForLegacyGlobalAndPerFontScales) {
     DrawSession({}, true);
+}
+
+TEST(MenuSettings_LabelsFitAtMaximumTextSize) {
+    ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = { 1920, 1080 };
+    io.Fonts->AddFontDefault();
+    io.Fonts->Build();
+    ImGui::NewFrame();
+    {
+        const Kit::MenuLayout layout(1920, 1080, 1.f, Kit::MenuScalePolicy::c_Text.Value(120));
+        const Kit::ScopedMenuLayout scope(layout);
+        Kit::PushTheme();
+        Kit::PushFont(Kit::Weight::Regular);
+        const float width = layout.minWidth - Kit::S(214.f + 52.f) - ImGui::GetStyle().ScrollbarSize;
+        ImGui::SetNextWindowSize({ width, 600.f });
+        ImGui::Begin("Settings");
+        const float available = ImGui::GetContentRegionAvail().x;
+        int value = 1;
+        bool enabled = true;
+        ImGui::Combo(Kit::FieldLabel("NPC sync detail", Kit::S(300.f)).c_str(), &value, "Low\0Normal\0High\0");
+        CHECK(ImGui::GetItemRectSize().x <= available);
+        ImGui::SliderInt(Kit::FieldLabel("Marks I can have at once", Kit::S(200.f)).c_str(), &value, 1, 3);
+        CHECK(ImGui::GetItemRectSize().x <= available);
+        Kit::WrappedCheckbox("Show my partner's name over their head", &enabled);
+        CHECK(ImGui::GetItemRectSize().x <= available);
+        ImGui::End();
+        Kit::PopFont();
+        Kit::PopTheme();
+    }
+    ImGui::Render();
+    ImGui::DestroyContext();
 }
 
 TEST(MenuSliders_KeyboardActivationPreservesCustomScale) {

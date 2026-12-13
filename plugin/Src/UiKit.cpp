@@ -217,6 +217,19 @@ bool ScaleSlider(const char* p_Label, const ScaleRange& p_Range, MenuScaleEdit& 
     return false;
 }
 
+float ControlsTableHeight() {
+    // Frozen header, group label and a compact binding with three stacked small buttons.
+    const float s_Row = ImGui::GetTextLineHeight() + 2.f * ImGui::GetStyle().CellPadding.y;
+    const float s_Minimum = 3.f * s_Row + 2.f * ImGui::GetTextLineHeightWithSpacing();
+    const float s_Footer = 2.f * ImGui::GetFrameHeightWithSpacing();
+    return std::max(s_Minimum, ImGui::GetContentRegionAvail().y - s_Footer);
+}
+
+float LogHeight(float p_ReservedBelow) {
+    const float s_Minimum = 3.f * ImGui::GetTextLineHeightWithSpacing() + 2.f * ImGui::GetStyle().WindowPadding.y;
+    return std::max(s_Minimum, ImGui::GetContentRegionAvail().y - p_ReservedBelow);
+}
+
 void StatusText(const ImVec4& p_Colour, const char* p_Format, ...) {
     va_list s_Args;
     va_start(s_Args, p_Format);
@@ -275,6 +288,16 @@ static std::string WrappedLabel(const char* p_Label, float p_Width) {
             ++s_Start;
     }
     return s_Label + "###" + p_Label;
+}
+
+std::string FieldLabel(const char* p_Label, float p_Width) {
+    const float s_Available = ImGui::GetContentRegionAvail().x;
+    const bool s_Stack = p_Width + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(p_Label).x > s_Available;
+    if (s_Stack)
+        ImGui::TextWrapped("%s", p_Label);
+    ImGui::SetNextItemWidth(std::min(p_Width, s_Available));
+    // Keep the widget ID stable when the user resizes the window.
+    return std::string(s_Stack ? "" : p_Label) + "###" + p_Label;
 }
 
 bool WrappedSmallButton(const char* p_Label) {
