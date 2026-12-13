@@ -44,6 +44,7 @@ std::unordered_map<uint64_t, PinSeen> g_PinSeen; // (key, pin) -> when last, and
 struct PeerVoice {
     uint64_t until;
     bool narration;
+    bool started = false;
 };
 std::unordered_map<void*, PeerVoice> g_PeerVoices;
 std::array<uint8_t, static_cast<size_t>(WorldScript::StoryTrack::Count)> g_StoryStages {};
@@ -272,6 +273,14 @@ void WorldScript::StartPeerVoice(void* p_Object, bool p_Narration) {
     g_PeerVoices.insert_or_assign(p_Object, PeerVoice { GetTickCount64() + 1500, p_Narration });
 }
 
+WorldScript::PeerVoicePhase WorldScript::PeerVoiceState(void* p_Object) {
+    std::lock_guard s_Lock(g_FiredMutex);
+    const auto s_Voice = g_PeerVoices.find(p_Object);
+    if (s_Voice == g_PeerVoices.end() || GetTickCount64() >= s_Voice->second.until)
+        return PeerVoicePhase::None;
+    return s_Voice->second.started ? PeerVoicePhase::Started : PeerVoicePhase::Waiting;
+}
+
 void WorldScript::StopPeerVoice(void* p_Object) {
     if (!MightWatch(p_Object))
         return;
@@ -308,8 +317,10 @@ bool WorldScript::BlocksPeerVoiceOutput(void* p_Object, uint32_t p_Pin) {
     const bool s_End = s_Voice->second.narration ? s_NarrationEnd : s_LineEnd;
     if (s_End)
         g_PeerVoices.erase(s_Voice);
-    else if (s_Start)
+    else if (s_Start) {
         s_Voice->second.until = s_Now + 120000;
+        s_Voice->second.started = true;
+    }
     return s_Start || s_End;
 }
 

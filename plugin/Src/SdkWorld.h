@@ -631,7 +631,9 @@ public:
     struct PendingVoice {
         WorldScript::VoiceCue cue;
         double until;
+        const char* waiting = "not tried yet"; // why the last try did not apply it (the voice log)
     };
+    const char* m_VoiceWait = nullptr; // set by ApplyPeerScriptPin when a voice cue has to wait
     std::deque<PendingVoice> m_PendingVoices;
     std::vector<WorldScript::VoiceCue> m_OutgoingVoices;
     TResourcePtr<ZTemplateEntityFactory> m_ItemRepository;

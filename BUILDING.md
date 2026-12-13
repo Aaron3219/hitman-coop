@@ -240,6 +240,28 @@ commands (see `RunBot` in `core/nettest/NetTest.cpp`): `kill`, `ko`, `at x y z`,
 `orbit`, `npcwalk`, `npcstill`, `npcdrop`, `npcback`, `npcs`, `quit`... It prints the session's
 own log lines (`log: ...`). `HitmanCoop-NetTest.exe host [--seconds N]` is a fake host.
 
+### Voice lines, alone
+
+Each voice cue is logged under the category `voice` at log level debug: on the side that played
+the line, whether it was sent, with which speaker and how that speaker's binding resolved (`role,
+not cast`, `role, actor only in m_rActorProvider`, ...); on the other side, whether it was received,
+skipped (and why), dropped after 1.5 s (and what it waited for), or what the replayed `Start` did:
+the line's voice handle before and after, and whether its `OnStart` was seen (`playing`), not yet
+(`queued, or refused`) or came with its end at once (`culled or skipped`). Both halves can be run by
+one player:
+
+1. The side that starts the line: host a mission with the bot joined (it gets in sync on its
+   own), start the line, then read `voice | our line <key> sent, speaker <id> (...)` in the log;
+   the bot prints the same cue as `Host world event Coop_Voice:...`. Note the key and speaker.
+2. The side that only hears it: restart the mission (keys and NPC ids stay the same), go near the
+   speaker without starting the scene, and send the test channel `script voice <key> [speaker]`
+   (both in hex, as the log prints them): the cue goes through the same queue as the partner's.
+   `script lines [n]` lists the nearest lines with their keys, handles and speakers. No bot needed.
+
+The bot's `worldevent <name> [text]` sends any mission event as the partner's game does
+(`worldevent Coop_Voice <key> <pin> 0 0 <speaker>`, all decimal; the pin is 2236299602 for a
+line's `OnStart`, 2244332869 for narration's `OnUnlocked`), only while in sync.
+
 ## Notes on the developer packages
 
 - The SDK headers include `<directx/d3d12.h>` from DirectX-Headers, which the packages don't

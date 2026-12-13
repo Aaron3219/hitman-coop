@@ -148,6 +148,10 @@ void StartPeerVoice(void* p_Object, bool p_Narration);
 void StopPeerVoice(void* p_Object);
 bool PeerVoiceActive(void* p_Object);
 bool BlocksPeerVoiceOutput(void* p_Object, uint32_t p_Pin);
+// Where a partner's line replayed here stands (for the logs): its start not seen yet, started,
+// or nothing (never replayed, ended, or the window passed).
+enum class PeerVoicePhase { None, Waiting, Started };
+PeerVoicePhase PeerVoiceState(void* p_Object);
 
 struct Fired {
     uint64_t key = 0;

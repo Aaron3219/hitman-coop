@@ -3,6 +3,9 @@
 #include "TestFramework.h"
 #include "WorldScript.h"
 
+#include <chrono>
+#include <thread>
+
 using namespace WorldScript;
 
 TEST(Script_CameraTargetsReplayTheCompletionInput) {
@@ -257,6 +260,32 @@ TEST(Script_PeerPlaybackDoesNotAdvanceTheLocalDialogueGraph) {
     Clear();
 }
 
+TEST(Script_APeerLineSaysWhetherItsStartAndEndWereSeen) {
+    int s_Line, s_Narrator, s_Other;
+    SetWatched({
+        { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Narrator, .key = 2, .shared = true, .source = Source::Narrator }
+    });
+    CHECK(PeerVoiceState(&s_Line) == PeerVoicePhase::None);
+    CHECK(PeerVoiceState(&s_Other) == PeerVoicePhase::None);
+
+    StartPeerVoice(&s_Line, false);
+    CHECK(PeerVoiceState(&s_Line) == PeerVoicePhase::Waiting);
+    CHECK(!BlocksPeerVoiceOutput(&s_Line, PinId("OnUnlocked")));
+    CHECK(PeerVoiceState(&s_Line) == PeerVoicePhase::Waiting);
+    CHECK(BlocksPeerVoiceOutput(&s_Line, PinId("OnStart")));
+    CHECK(PeerVoiceState(&s_Line) == PeerVoicePhase::Started);
+    CHECK(BlocksPeerVoiceOutput(&s_Line, PinId("OnAborted")));
+    CHECK(PeerVoiceState(&s_Line) == PeerVoicePhase::None);
+
+    StartPeerVoice(&s_Narrator, true);
+    CHECK(BlocksPeerVoiceOutput(&s_Narrator, PinId("OnUnlocked")));
+    CHECK(PeerVoiceState(&s_Narrator) == PeerVoicePhase::Started);
+    StopPeerVoice(&s_Narrator);
+    CHECK(PeerVoiceState(&s_Narrator) == PeerVoicePhase::None);
+    Clear();
+}
+
 TEST(Script_VoiceCueCarriesTheActorResolvedByTheSendingGame) {
     const VoiceCue s_Cue { { 27, PinId("OnStart") }, 0xA3B4D83CFE87D100 };
     VoiceCue s_Decoded;
@@ -431,5 +460,108 @@ TEST(Script_StoryDoesNotReturnToTheStaffAfterTheEscort) {
     CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Input);
     CommitReplay(s_Flag);
     CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Skip);
+    Clear();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reproduction: voice lines not started by a button press are missing for the player who did not
+// trigger them, and the mission desyncs until a resync. These tests state the behaviour the
+// non-triggering game needs and fail today. They model only the glue that lives in SdkWorld.cpp /
+// HitmanCoop.cpp (named at each step); the logic under test is the real WorldScript/MissionGraph.
+// ---------------------------------------------------------------------------------------------
+
+// The non-triggerer gets a drama/AI/proximity line only as one Coop_Voice cue. ApplyPeerScriptPin
+// arms StartPeerVoice before the replayed Start (SdkWorld.cpp:9882-9883), and the output detour
+// returns before the native dispatch for every pin BlocksPeerVoiceOutput claims
+// (HitmanCoop.cpp:2614-2615). The sender shares a line's completion only where the outcome graph
+// reaches a bool/state write (SdkWorld.cpp:7962-8013). So anything the mission hangs off the line's
+// OnStart/OnCompleted that is not such a write (the next line or scene, an AI act, an item, a
+// timer) never runs in the receiver's game, whether or not the audio played.
+TEST(VoiceRepro_ProgressHungOffAPartnersLineRunsInTheReceiversGame) {
+    using namespace MissionGraph;
+    int s_Line, s_NextScene, s_GuardAct;
+
+    // Sender: what FindDoors can share for this line's completion. A Start input of another scene
+    // or AI act is not an effect node (SdkWorld.cpp:8011), so no write is collected.
+    const Pin s_LineDone { &s_Line, PinId("OnCompleted"), Side::Output };
+    OutcomeGraph s_Shared;
+    s_Shared.CompleteAt(s_LineDone);
+    s_Shared.Connect(s_LineDone, { &s_NextScene, PinId("Start"), Side::Input });
+    s_Shared.Connect(s_LineDone, { &s_GuardAct, PinId("Start"), Side::Input });
+    const bool s_CarriedAsValue = !s_Shared.Values().empty();
+
+    // Receiver: the cue for that line is replayed and committed (SdkWorld.cpp:9874-9905).
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    const Fired s_Cue { 1, PinId("OnStart") };
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    REQUIRE(PrepareReplay(s_Cue, s_Name, s_Target) == Replay::Input && s_Target == PinId("Start"));
+    StartPeerVoice(&s_Line, false);
+    CommitReplay(s_Cue);
+
+    // The line plays out (or is culled, which fires both pins inside Start). Each output reaches
+    // the receiver's own pin connections only if the detour lets it through.
+    const bool s_StartDispatched = !BlocksPeerVoiceOutput(&s_Line, PinId("OnStart"));
+    const bool s_DoneDispatched = !BlocksPeerVoiceOutput(&s_Line, PinId("OnCompleted"));
+
+    CHECK_MSG(s_DoneDispatched || s_CarriedAsValue,
+        "the line's OnCompleted is swallowed in the receiver's game and its consequences are not shared: "
+        "the receiver's mission cannot advance past this line");
+    CHECK_MSG(s_StartDispatched, "the line's OnStart is swallowed in the receiver's game; nothing shares its OnStart-driven effects");
+
+    // Contrast (passes): the same line started by the receiver's own script, as after a replayed
+    // button-press action, is not swallowed. This is the reported exception.
+    CHECK(!BlocksPeerVoiceOutput(&s_Line, PinId("OnStart")));
+    CHECK(!BlocksPeerVoiceOutput(&s_Line, PinId("OnCompleted")));
+    Clear();
+}
+
+// ZActor::Speak only queues a line (HITMAN3.exe+0x155f91..0x156031); OnStart fires when playback
+// begins. If that takes longer than StartPeerVoice's 1.5 s window (WorldScript.cpp:272), the
+// receiver's OnStart is no longer swallowed, reaches OnPin as a local start and is queued for the
+// partner: the triggerer's own line is sent back to it as the receiver's, and the receiver's graph
+// now does run the line's outputs. Whether a replayed line advances the receiver's script depends
+// on how long the speaker's queue was busy.
+TEST(VoiceRepro_APartnersLineThatStartsLateStaysThePartners) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    const Fired s_Cue { 1, PinId("OnStart") };
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    REQUIRE(PrepareReplay(s_Cue, s_Name, s_Target) == Replay::Input);
+    StartPeerVoice(&s_Line, false);
+    CommitReplay(s_Cue);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+
+    // HitmanCoop.cpp:2614-2616: not blocked -> NoteScriptPin -> OnPin, outside any ReplayScope.
+    const bool s_StartBlocked = BlocksPeerVoiceOutput(&s_Line, PinId("OnStart"));
+    if (!s_StartBlocked)
+        OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Echo;
+    CHECK_MSG(!Take(s_Echo), "the partner's line, started late, was queued to be sent back to the partner as ours");
+    CHECK_MSG(s_StartBlocked, "a late OnStart of a peer-replayed line reaches the receiver's script");
+    CHECK_MSG(BlocksPeerVoiceOutput(&s_Line, PinId("OnCompleted")),
+        "a late peer-replayed line's OnCompleted reaches the receiver's script, unlike a prompt one");
+    Clear();
+}
+
+// Sender side, around a join/reconnect: OnPin marks the line applied before UpdateScriptSync drops
+// the cue while !m_PresenceSynced (SdkWorld.cpp:9686). When sync begins, handle polling fires a
+// synthetic OnStart for the line that is still holding its handle (SdkWorld.cpp:9630-9636); within
+// 1.5 s of the first OnStart that is a "duplicate pin" and nothing is sent. Voice is never
+// restorable, so the snapshot does not bring it back either.
+TEST(VoiceRepro_ALineTheSenderCouldNotTellIsToldWhenSeenAgain) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Dropped;
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1 && IsVoice(s_Dropped[0]));
+    CHECK(!Restorable(s_Dropped[0]));
+
+    // ... UpdateScriptSync dropped it (not synced). Sync begins; polling sees the handle.
+    OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Sent;
+    CHECK_MSG(Take(s_Sent), "the line that was dropped while unsynced is suppressed as a duplicate and never reaches the partner");
     Clear();
 }

@@ -7412,6 +7412,44 @@ ZActor* ResolvedSpeaker(const ZEntityRef& p_Line) {
     return ReadScriptEntity(s_Binding->m_entityRef, "m_rActor").QueryInterface<ZActor>();
 }
 
+// For the voice log: what a line's speaker binding holds in this game, so a cue sent without a
+// speaker (or one played through the receiver's own binding) says why.
+const char* SpeakerBindingKind(const ZEntityRef& p_Line) {
+    const auto* s_Binding = LineBinding(p_Line);
+    if (!s_Binding)
+        return "no m_rCharacter binding";
+    const ZEntityRef& s_Bound = s_Binding->m_entityRef;
+    if (!s_Bound)
+        return "binding empty";
+    if (s_Bound.QueryInterface<ZActor>())
+        return "bound to an actor";
+    if (s_Bound.QueryInterface<ZHitman5>())
+        return "bound to 47";
+    if (ReadScriptEntity(s_Bound, "m_rActor").QueryInterface<ZActor>())
+        return "role, cast in m_rActor";
+    const auto s_Provider = ReadScriptEntity(s_Bound, "m_rActorProvider");
+    if (s_Provider && (s_Provider.QueryInterface<ZActor>() || ReadScriptEntity(s_Provider, "m_rActor").QueryInterface<ZActor>()))
+        return "role, actor only in m_rActorProvider";
+    return "role, not cast";
+}
+
+// For the voice log: how far a watched line is from p_From, or -1 when it has no place.
+float WatchedDistance(uint64_t p_Key, const coop::Vec3& p_From) {
+    for (const auto& s_Watched : WorldScript::List())
+        if (s_Watched.key == p_Key && s_Watched.hasPos)
+            return coop::Distance({ s_Watched.pos[0], s_Watched.pos[1], s_Watched.pos[2] }, p_From);
+    return -1.f;
+}
+
+const char* DescribePeerVoice(WorldScript::PeerVoicePhase p_Phase) {
+    switch (p_Phase) {
+        case WorldScript::PeerVoicePhase::Started: return "OnStart seen (playing)";
+        case WorldScript::PeerVoicePhase::Waiting: return "no OnStart yet (queued, or refused)";
+        case WorldScript::PeerVoicePhase::None: return "start and end seen at once (culled or skipped)";
+    }
+    return "?";
+}
+
 // Native Start records the handle returned by the speaking controller and tests it for -1.
 // The handle lets us observe accepted speech even on a compiled pin path.
 uint32_t VoiceHandleOffset(const STypeID* p_Type) {
@@ -8892,7 +8930,13 @@ void SdkWorld::OnPeerMissionEvent(const std::string& p_Name, const std::string& 
 void SdkWorld::OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) {
     if (p_Name == "Coop_Voice") {
         WorldScript::VoiceCue s_Cue;
-        if (m_InScene && WorldScript::Shared() && m_PendingVoices.size() < 64 && WorldScript::DecodeVoice(p_Data, s_Cue))
+        const bool s_Decoded = WorldScript::DecodeVoice(p_Data, s_Cue);
+        const char* s_Dropped = !s_Decoded ? "unreadable" : !m_InScene ? "not in a mission" : !WorldScript::Shared() ? "script sharing off" :
+            m_PendingVoices.size() >= 64 ? "too many waiting" : nullptr;
+        CoopLog::Fmt(coop::LogLevel::Debug, "voice", "partner's line %016llx (speaker %016llx) received%s%s",
+            static_cast<unsigned long long>(s_Cue.pin.key), static_cast<unsigned long long>(s_Cue.speaker), s_Dropped ? ", dropped: " : "",
+            s_Dropped ? s_Dropped : "");
+        if (!s_Dropped)
             m_PendingVoices.push_back({ s_Cue, m_Now + 1.5 });
         return;
     }
@@ -9966,8 +10010,11 @@ void SdkWorld::UpdateScriptSync() {
             if (s_Voice.narration)
                 continue;
             const int32_t s_Handle = ReadVoiceHandle(s_Voice.entity, m_VoiceHandleOffset);
-            if (s_Handle >= 0 && s_Handle != s_Voice.handle && !WorldScript::PeerVoiceActive(s_Voice.entity.m_pObj))
+            if (s_Handle >= 0 && s_Handle != s_Voice.handle && !WorldScript::PeerVoiceActive(s_Voice.entity.m_pObj)) {
+                CoopLog::Fmt(coop::LogLevel::Debug, "voice", "our line %016llx started (handle %d -> %d)", static_cast<unsigned long long>(s_Key),
+                    s_Voice.handle, s_Handle);
                 WorldScript::OnPin(s_Voice.entity.m_pObj, WorldScript::PinId("OnStart"), WorldScript::Value_None, 0, nullptr, false);
+            }
             s_Voice.handle = s_Handle;
         }
     }
@@ -10017,11 +10064,21 @@ void SdkWorld::UpdateScriptSync() {
             RecordQuestPickup(MissionGraph::c_IngramPhoto, m_IngramPhotoSpawnerKey);
 
         if (WorldScript::IsVoice(s_Fired)) {
-            if (!m_PresenceSynced || m_OutgoingVoices.size() >= 64)
-                continue;
             const auto& s_Voice = m_VoiceEmitters.at(s_Fired.key);
-            const uint64_t s_Speaker = s_Voice.narration ? 0 : NpcIdOf(ResolvedSpeaker(s_Voice.entity));
+            const auto s_What = s_Voice.narration ? "narration" : "line";
+            const auto s_Key = static_cast<unsigned long long>(s_Fired.key);
+            if (!m_PresenceSynced || m_OutgoingVoices.size() >= 64) {
+                CoopLog::Fmt(coop::LogLevel::Debug, "voice", "our %s %016llx not sent: %s", s_What, s_Key,
+                    m_PresenceSynced ? "too many lines at once" : "not in sync with the partner");
+                continue;
+            }
+            ZActor* s_Actor = s_Voice.narration ? nullptr : ResolvedSpeaker(s_Voice.entity);
+            const uint64_t s_Speaker = s_Voice.narration ? 0 : NpcIdOf(s_Actor);
             m_OutgoingVoices.push_back({ s_Fired, s_Speaker });
+            CoopLog::Fmt(coop::LogLevel::Debug, "voice", "our %s %016llx sent, speaker %016llx (%s%s), handle %d, %.1f m from our 47", s_What, s_Key,
+                static_cast<unsigned long long>(s_Speaker), s_Voice.narration ? "none for narration" : SpeakerBindingKind(s_Voice.entity),
+                s_Actor && !s_Speaker ? (s_Actor == m_PartnerActor ? ", the partner's stand-in" : ", actor not in the NPC list") : "",
+                s_Voice.narration ? -1 : ReadVoiceHandle(s_Voice.entity, m_VoiceHandleOffset), s_Have ? WatchedDistance(s_Fired.key, s_Local.pos) : -1.f);
         }
         else {
             RememberScriptPin(s_Fired);
@@ -10168,56 +10225,85 @@ bool SignalMissionPin(const ZEntityRef& p_Ref, uint32_t p_Pin, const ZObjectRef&
 }
 
 bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring, std::optional<uint64_t> p_VoiceSpeaker) {
+    // The voice log: one line for each partner's line, saying what became of it.
+    const auto s_VoiceLog = [&](const char* p_Format, auto... p_Args) {
+        if (!p_VoiceSpeaker)
+            return;
+        char s_Text[600];
+        std::snprintf(s_Text, sizeof(s_Text), p_Format, p_Args...);
+        CoopLog::Fmt(coop::LogLevel::Debug, "voice", "partner's line %016llx (speaker %016llx): %s", static_cast<unsigned long long>(p_Pin.key),
+            static_cast<unsigned long long>(*p_VoiceSpeaker), s_Text);
+    };
+    m_VoiceWait = nullptr;
+
     if (!WorldScript::Shared())
         return true;
 
-    if (!m_DoorsFound)
+    if (!m_DoorsFound) {
+        m_VoiceWait = "the mission's interactions not found yet";
         return false;
+    }
 
     std::string s_Name;
     uint32_t s_TargetPin = 0;
     auto s_Replay = WorldScript::PrepareReplay(p_Pin, s_Name, s_TargetPin);
     if (s_Replay == WorldScript::Replay::Skip) {
+        s_VoiceLog("skipped: not shared here, or this game already played it in the last 1.5 s");
         RememberScriptPin(p_Pin);
         return true;
     }
 
     if (s_Replay == WorldScript::Replay::Missing) {
+        s_VoiceLog("skipped: no such line in this game");
         BlackBox::Note("script", "partner's %s has no local entity %016llx", WorldScript::PinName(p_Pin.pin).c_str(),
             static_cast<unsigned long long>(p_Pin.key));
         return true;
     }
 
-    if (p_VoiceSpeaker.has_value() != WorldScript::IsVoice(p_Pin) || (p_Restoring && !WorldScript::Restorable(p_Pin)))
+    if (p_VoiceSpeaker.has_value() != WorldScript::IsVoice(p_Pin) || (p_Restoring && !WorldScript::Restorable(p_Pin))) {
+        s_VoiceLog("skipped: not a voice cue in this game");
         return true;
+    }
 
     const auto s_Target = m_ScriptRefs.find(p_Pin.key);
-    if (s_Target == m_ScriptRefs.end() || !s_Target->second)
+    if (s_Target == m_ScriptRefs.end() || !s_Target->second) {
+        m_VoiceWait = "the line's entity not found here";
         return false;
+    }
 
     VoiceEmitter* s_Voice = nullptr;
     ZEntityRef s_Speaker;
+    int32_t s_HandleBefore = -1;
     if (p_VoiceSpeaker) {
         const auto s_Emitter = m_VoiceEmitters.find(p_Pin.key);
-        if (s_Emitter == m_VoiceEmitters.end())
+        if (s_Emitter == m_VoiceEmitters.end()) {
+            s_VoiceLog("skipped: not a line this game watches");
             return true;
+        }
 
         s_Voice = &s_Emitter->second;
-        if (!s_Voice->narration && ReadVoiceHandle(s_Voice->entity, m_VoiceHandleOffset) >= 0)
+        s_HandleBefore = s_Voice->narration ? -1 : ReadVoiceHandle(s_Voice->entity, m_VoiceHandleOffset);
+        if (!s_Voice->narration && s_HandleBefore >= 0) {
+            s_VoiceLog("skipped: this game's scene holds the line (handle %d)", s_HandleBefore);
             return true; // the native scene already owns the line
+        }
 
         if (*p_VoiceSpeaker) {
             auto* s_Actor = FindNpc(*p_VoiceSpeaker);
-            if (!s_Actor)
+            if (!s_Actor) {
+                m_VoiceWait = "the speaker NPC not found here";
                 return false;
+            }
             s_Actor->GetID(s_Speaker);
         }
     }
 
     if (const auto s_Active = m_StoryActivity.find(p_Pin.key); s_Active != m_StoryActivity.end() &&
         ReadScriptBool(s_Active->second.state, s_Active->second.property).value_or(false)) {
-        if (p_Pin.pin == WorldScript::PinId("OnStart"))
+        if (p_Pin.pin == WorldScript::PinId("OnStart")) {
+            s_VoiceLog("skipped: its scene is already playing in this game");
             return true;
+        }
         // Both stock screenplay templates expose Done. Finishing the live copy also releases its roles.
         s_TargetPin = WorldScript::PinId("Done");
         s_Replay = WorldScript::Replay::Input;
@@ -10250,6 +10336,7 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restor
     else if (s_Voice) {
         const SpeechBinding s_Actor(s_Speaker);
         auto* s_Binding = s_Actor && !s_Voice->narration ? LineBinding(s_Voice->entity) : nullptr;
+        const char* s_OwnBinding = s_Voice->narration ? "narration" : SpeakerBindingKind(s_Voice->entity);
         SpeechBinding s_Original;
         if (s_Binding) {
             s_Original = *s_Binding;
@@ -10261,8 +10348,18 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restor
             *s_Binding = s_Original;
         if (!s_Voice->narration)
             s_Voice->handle = ReadVoiceHandle(s_Voice->entity, m_VoiceHandleOffset);
+        const auto s_Phase = WorldScript::PeerVoiceState(s_Voice->entity.m_pObj);
         if (!s_Applied)
             WorldScript::StopPeerVoice(s_Voice->entity.m_pObj);
+        coop::Transform s_Local;
+        const float s_Distance = GetLocalAvatar(s_Local) ? WatchedDistance(p_Pin.key, s_Local.pos) : -1.f;
+        s_VoiceLog("%s %s; handle %d -> %d; %s; speaker %s; %.1f m from our 47", s_Voice->narration ? "Trigger" : "Start",
+            s_Applied ? "signalled" : "refused", s_HandleBefore, s_Voice->narration ? -1 : s_Voice->handle, DescribePeerVoice(s_Phase),
+            s_Binding ? "the partner's NPC, bound for the Start" :
+                (s_Actor && !s_Voice->narration ? "given, but the line has no binding to swap it into" : "this game's own binding"),
+            s_Distance);
+        if (!s_Binding)
+            s_VoiceLog("this game's own binding: %s", s_OwnBinding);
     }
     else if (s_Replay == WorldScript::Replay::Input && (s_TargetPin == WorldScript::PinId("SetTrue") ||
         s_TargetPin == WorldScript::PinId("SetFalse") || s_TargetPin == WorldScript::PinId("SetCurrent"))) {
@@ -10285,8 +10382,16 @@ bool SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restor
 void SdkWorld::UpdatePeerVoices() {
     if (!m_InScene || !m_DoorsFound)
         return;
-    std::erase_if(m_PendingVoices, [&](const PendingVoice& p_Pending) {
-        return m_Now >= p_Pending.until || ApplyPeerScriptPin(p_Pending.cue.pin, false, p_Pending.cue.speaker);
+    std::erase_if(m_PendingVoices, [&](PendingVoice& p_Pending) {
+        if (m_Now >= p_Pending.until) {
+            CoopLog::Fmt(coop::LogLevel::Debug, "voice", "partner's line %016llx (speaker %016llx): dropped after 1.5 s: %s",
+                static_cast<unsigned long long>(p_Pending.cue.pin.key), static_cast<unsigned long long>(p_Pending.cue.speaker), p_Pending.waiting);
+            return true;
+        }
+        if (ApplyPeerScriptPin(p_Pending.cue.pin, false, p_Pending.cue.speaker))
+            return true;
+        p_Pending.waiting = m_VoiceWait ? m_VoiceWait : "not applied";
+        return false;
     });
 }
 
@@ -10327,6 +10432,8 @@ void SdkWorld::UpdatePeerMissionActions() {
 }
 
 // Test channel. script list [n] | goto <key> | fire <key> <pin> | stats | share 0/1
+//   | lines [n]: the nearest dialogue lines and narration, keys in hex, with how each speaker resolves here
+//   | voice <key> [speaker]: as if the partner's game had sent that line's cue (hex, as the voice log prints them)
 std::string SdkWorld::ScriptTest(const std::string& p_Arg) {
     std::istringstream s_Args(p_Arg);
     std::string s_What;
@@ -10356,6 +10463,44 @@ std::string SdkWorld::ScriptTest(const std::string& p_Arg) {
         }
 
         return s_Out;
+    }
+
+    if (s_What == "lines") {
+        size_t s_Max = 12;
+        s_Args >> s_Max;
+        auto s_List = WorldScript::List();
+        std::erase_if(s_List, [&](const WorldScript::Watched& w) { return !m_VoiceEmitters.contains(w.key); });
+        const auto s_Dist = [&](const WorldScript::Watched& w) {
+            return w.hasPos && s_Have ? coop::Distance({ w.pos[0], w.pos[1], w.pos[2] }, s_Local.pos) : 1e6f;
+        };
+        std::sort(s_List.begin(), s_List.end(), [&](const auto& a, const auto& b) { return s_Dist(a) < s_Dist(b); });
+        std::string s_Out = "script: " + std::to_string(s_List.size()) + " lines and narrations watched";
+
+        for (size_t i = 0; i < s_List.size() && i < s_Max; ++i) {
+            const auto& s_Voice = m_VoiceEmitters.at(s_List[i].key);
+            ZActor* s_Actor = s_Voice.narration ? nullptr : ResolvedSpeaker(s_Voice.entity);
+            char s_Text[300];
+            std::snprintf(s_Text, sizeof(s_Text), "\nscript: #%zu %s %016llx %.1f m, handle %d, speaker %016llx (%s)", i,
+                s_Voice.narration ? "narration" : "line", static_cast<unsigned long long>(s_List[i].key), s_Dist(s_List[i]),
+                s_Voice.narration ? -1 : ReadVoiceHandle(s_Voice.entity, m_VoiceHandleOffset), static_cast<unsigned long long>(NpcIdOf(s_Actor)),
+                s_Voice.narration ? "none for narration" : SpeakerBindingKind(s_Voice.entity));
+            s_Out += s_Text;
+        }
+
+        return s_Out;
+    }
+
+    if (s_What == "voice") {
+        unsigned long long s_Key = 0, s_Speaker = 0;
+        s_Args >> std::hex >> s_Key;
+        if (!(s_Args >> s_Speaker))
+            s_Speaker = 0;
+        const auto s_Voice = m_VoiceEmitters.find(s_Key);
+        if (s_Voice == m_VoiceEmitters.end())
+            return "script: no line or narration with that key here (script lines lists them)";
+        const WorldScript::VoiceCue s_Cue { { s_Key, WorldScript::PinId(s_Voice->second.narration ? "OnUnlocked" : "OnStart") }, s_Speaker };
+        OnPeerWorldEvent("Coop_Voice", WorldScript::EncodeVoice(s_Cue));
+        return "script: the line's cue was received as the partner's; what became of it is in the log (category voice)";
     }
 
     if (s_What == "goto") {
