@@ -1,6 +1,7 @@
 #include "HitmanCoop.h"
 #include "ActorLifecycle.h"
 #include "SceneClearHook.h"
+#include "ActorMotion.h"
 #include "CoopText.h"
 #include "SteamLink.h"
 #include "CrashTrace.h"
@@ -130,6 +131,7 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
     const size_t s_Puppets = CrashGuards::PuppetCount();
     const PoseHook::PinStats s_Pins = PoseHook::TakePinStats();
     char s_PinText[320] = "";
+    const std::string s_Motion = ActorMotion::TakeReport();
 
     // The world pins (PoseHook.h): how many puppets' skeletons had to be turned or shifted back
     // to where the partner's game has them, and by how much at most.
@@ -142,11 +144,11 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
     if (CoopLog::On(coop::LogLevel::Info) && w.frames > 0)
         CoopLog::Fmt(coop::LogLevel::Info, "perf",
             "%.0f fps (frames %.1f ms on average, the slowest %.0f ms), the mod %.2f ms a frame (the slowest %.1f ms)%s | in a mission: %s, "
-            "%zu puppets, their AI skipped %u times%s%s",
+            "%zu puppets, their AI skipped %u times%s%s%s%s",
             w.frames / s_Span, w.frameSum / w.frames * 1000.0, w.frameMax * 1000.0, w.modSum / w.frames, w.modMax,
             m_SlowMode ? ", slow-PC mode" : "", m_World.IsInScene() ? "yes" : "no", s_Puppets, s_SkippedNow,
             s_Puppets > 0 && s_SkippedNow == 0 ? " (PUPPETS' AI ISN'T BEING SKIPPED: they run their own AI against the partner's positions)" : "",
-            s_PinText);
+            s_PinText, s_Motion.empty() ? "" : " | ", s_Motion.c_str());
 
     w = {};
     w.since = p_Now;
@@ -333,6 +335,9 @@ void HitmanCoop::Init() {
     Logger::Info("[HitmanCoop] Game patches applied: {} of {} ({}).", s_Patches, CrashGuards::Count(), CrashGuards::Report());
     // Where the stand-in is deleted in the game's scene clear (StandInRetire.h).
     Logger::Info("[HitmanCoop] Scene clear hook: {}.", SceneClearHook::Install());
+    // Characters the mod moves keep the game's motion component in step (ActorMotionCode.h).
+    m_ActorMotionStatus = ActorMotion::Install();
+    Logger::Info("[HitmanCoop] Character motion sync: {}.", m_ActorMotionStatus);
 
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &HitmanCoop::OnLoadScene);
     Hooks::ZEntitySceneContext_ClearScene->AddDetour(this, &HitmanCoop::OnClearScene);
@@ -466,6 +471,9 @@ void HitmanCoop::WriteLogHeader(int p_Patches) {
     // Without it the stand-in can't be deleted with a scene, so none is spawned (StandInRetire.h).
     CoopLog::Fmt(SceneClearHook::Installed() ? LogLevel::Info : LogLevel::Warn, "start", "scene clear hook: %s",
         SceneClearHook::Installed() ? "on" : "off (its call site wasn't found in this game build: the partner is shown by marker only)");
+    // Without it the stand-in and the partner's NPCs can be turned back by the game (ActorMotionCode.h).
+    CoopLog::Fmt(ActorMotion::Installed() ? LogLevel::Info : LogLevel::Warn, "start", "character motion sync: %s%s", m_ActorMotionStatus.c_str(),
+        ActorMotion::Installed() ? "" : " (the partner's stand-in may face a fixed way after a vault)");
     // The game's own settings file, as the setup tuned it (made again here after a game update).
     CoopLog::Fmt(LogLevel::Info, "start", "game files: %s", GameTweaks::CheckAndHeal(s_Game).c_str());
     CoopLog::Fmt(LogLevel::Info, "start", "crash reports: %zu of the mod's functions can be named%s, a crash dump is %s", CrashTrace::SymbolCount(),

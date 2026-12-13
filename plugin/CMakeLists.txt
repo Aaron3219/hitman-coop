@@ -82,6 +82,7 @@ if (COOP_BUILD_TESTS)
             tests/TestStandInRetire.cpp
             tests/TestSceneClearHook.cpp
             tests/TestHeroMovement.cpp
+            tests/TestActorMotion.cpp
             Src/WorldScript.cpp
             Src/BlackBox.cpp
             Src/CrashGuards.cpp
@@ -89,6 +90,7 @@ if (COOP_BUILD_TESTS)
             Src/ProbeCode.cpp
             Src/LifecycleTrace.cpp
             Src/SceneClearCode.cpp
+            Src/ActorMotionCode.cpp
     )
     target_include_directories(coop_script_tests PRIVATE Src ../core/tests)
 endif ()

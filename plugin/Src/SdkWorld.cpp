@@ -3,6 +3,7 @@
 #include "ActorLists.h"
 #include "ActorRegistry.h"
 #include "SceneClearHook.h"
+#include "ActorMotion.h"
 #include "StandInRetire.h"
 
 #include "CrashGuards.h"
@@ -1276,7 +1277,7 @@ SdkWorld::Spawn SdkWorld::SpawnPartner(const coop::Transform& p_Xf) {
     s_Entity.SetProperty("m_eRoomBehaviour", ZSpatialEntity::ERoomBehaviour::ROOM_DYNAMIC);
 
     if (auto* s_Spatial = s_Entity.QueryInterface<ZSpatialEntity>())
-        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Xf));
+        ActorMotion::Place(s_Spatial, s_Actor, ToMatrix(p_Xf));
 
     m_Partner = s_Entity;
     m_PartnerActor = s_Actor;
@@ -1840,7 +1841,7 @@ bool SdkWorld::ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, cons
         if (auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>()) {
             const auto s_Actual = ToTransform(s_Spatial->GetObjectToWorldMatrix());
             if (coop::Distance(s_Actual.pos, p_Xf.pos) > 0.015f || coop::AngleBetween(s_Actual.rot, p_Xf.rot) > 0.01f)
-                s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Xf));
+                ActorMotion::Place(s_Spatial, s_Actor, ToMatrix(p_Xf));
         }
     }
 
@@ -2863,7 +2864,7 @@ void SdkWorld::ShowRemoteAvatar(const coop::Transform& p_Xf, const std::optional
     if (m_PartnerHidden) {
         // Back from a leave: show the stand-in again, where the partner is now.
         if (auto* s_Spatial = m_Partner.QueryInterface<ZSpatialEntity>())
-            s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Xf));
+            ActorMotion::Place(s_Spatial, m_PartnerActor, ToMatrix(p_Xf));
 
         if (m_Trace)
             m_Trace("partner: showing again");
@@ -2924,7 +2925,7 @@ void SdkWorld::ShowRemoteAvatar(const coop::Transform& p_Xf, const std::optional
 
             // Only a big gap (a vault, a ladder, lag) is closed by teleporting.
             if (coop::Distance(p_Xf.pos, s_Now.pos) > 8.f)
-                s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Xf));
+                ActorMotion::Place(s_Spatial, m_PartnerActor, ToMatrix(p_Xf));
 
             return;
         }
@@ -2942,7 +2943,9 @@ void SdkWorld::ShowRemoteAvatar(const coop::Transform& p_Xf, const std::optional
     if (coop::Distance(p_Xf.pos, s_Now.pos) < 0.01f && coop::AngleBetween(p_Xf.rot, s_Now.rot) < 0.005f)
         return;
 
-    s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Xf));
+    // Through the game's motion component too: placed by the spatial entity alone, the stand-in
+    // was turned back to a fixed rotation whenever the component wrote (ActorMotionCode.h).
+    ActorMotion::Place(s_Spatial, m_PartnerActor, ToMatrix(p_Xf));
 }
 
 void SdkWorld::HideRemoteAvatar() {
@@ -3494,13 +3497,13 @@ void SdkWorld::SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::
                 s_Yaw.w * q.y - s_Yaw.x * q.z + s_Yaw.y * q.w + s_Yaw.z * q.x,
                 s_Yaw.w * q.z + s_Yaw.x * q.y - s_Yaw.y * q.x + s_Yaw.z * q.w,
                 s_Yaw.w * q.w - s_Yaw.x * q.x - s_Yaw.y * q.y - s_Yaw.z * q.z });
-            s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Turned));
+            ActorMotion::Place(s_Spatial, s_Actor, ToMatrix(s_Turned));
             return;
         }
 
         const auto s_Actual = ToTransform(s_Spatial->GetObjectToWorldMatrix());
         if (coop::Distance(s_Actual.pos, p_Xf.pos) > 0.015f || coop::AngleBetween(s_Actual.rot, p_Xf.rot) > 0.01f)
-            s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Xf));
+            ActorMotion::Place(s_Spatial, s_Actor, ToMatrix(p_Xf));
     }
 }
 
