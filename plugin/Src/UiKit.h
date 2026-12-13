@@ -56,6 +56,11 @@ namespace Kit {
     void Body(const char* p_Format, ...);
 
     // ---- Controls ------------------------------------------------------------------------------
+    void SameLineIfFits(float p_Width, float p_Gap = -1.f);
+    float StandardButtonWidth(const char* p_Label);
+    bool WrappedSmallButton(const char* p_Label);
+    bool WrappedCheckbox(const char* p_Label, bool* p_Value);
+
     enum class Style {
         Primary,   // red: the one thing to do here
         Secondary, // outlined
@@ -64,13 +69,15 @@ namespace Kit {
     };
     // A button in the game's style: spaced capitals; under the cursor it turns white with dark
     // type. Width 0: fits its label; -1: the rest of the line. "##id" works as in ImGui.
+    float ButtonWidth(const char* p_Label);
     bool Button(const char* p_Label, Style p_Style = Style::Secondary, float p_Width = 0.f, float p_Height = 0.f, bool p_Enabled = true);
     // A large menu tile (icon, title, line under it), like the game's main menu.
+    float TileWidth(const char* p_Line);
     bool Tile(const char* p_Id, const char* p_Icon, const char* p_Title, const char* p_Line, ImVec2 p_Size, bool p_Primary = false, bool p_Enabled = true);
     // An entry of the side menu: white bar with dark type when selected. A badge (unread count) if > 0.
     bool NavItem(const char* p_Icon, const char* p_Label, bool p_Selected, int p_Badge = 0);
     // A small capsule with a word in it (status), and a dot.
-    void Pill(const char* p_Text, const ImVec4& p_Colour);
+    void Pill(const char* p_Text, const ImVec4& p_Colour, bool p_Inline = false);
     void Dot(const ImVec4& p_Colour, float p_Radius = 4.f);
     // A keyboard key, drawn as a key cap.
     void KeyCap(const char* p_Key);

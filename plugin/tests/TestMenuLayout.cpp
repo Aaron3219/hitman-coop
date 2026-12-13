@@ -73,3 +73,15 @@ TEST(MenuLayoutScope_RestoresNestedLayout) {
     CHECK(Kit::ScopedMenuLayout::Current() == previous);
     CHECK(previous->scale == 1.f);
 }
+
+TEST(MenuTiles_ReserveSpaceForBothDescriptionsAndGap) {
+    const Kit::MenuTiles wide(700.f, 10.f, 310.f, 345.f);
+    CHECK(wide.sideBySide && wide.width == 345.f);
+    const Kit::MenuTiles narrow(699.f, 10.f, 345.f, 310.f);
+    CHECK(!narrow.sideBySide && narrow.width == 699.f);
+}
+
+TEST(MenuTiles_UseAvailableWidthWhenStacked) {
+    const Kit::MenuTiles tiles(454.f, 10.f, 300.f, 320.f);
+    CHECK(!tiles.sideBySide && tiles.width == 454.f);
+}

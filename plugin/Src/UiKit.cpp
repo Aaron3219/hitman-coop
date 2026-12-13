@@ -5,6 +5,7 @@
 #include <IModSDK.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -218,14 +219,66 @@ void Body(const char* p_Format, ...) {
     ImGui::TextWrapped("%s", s_Buffer);
 }
 
+void SameLineIfFits(float p_Width, float p_Gap) {
+    const float s_Gap = p_Gap < 0.f ? ImGui::GetStyle().ItemSpacing.x : p_Gap;
+    const float s_Right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    if (ImGui::GetItemRectMax().x + s_Gap + p_Width <= s_Right)
+        ImGui::SameLine(0.f, s_Gap);
+}
+
+float StandardButtonWidth(const char* p_Label) {
+    return ImGui::CalcTextSize(p_Label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.f;
+}
+
+// Widget labels ignore PushTextWrapPos. Break them explicitly, keeping the whole
+// label clickable and its ImGui ID independent of where the breaks fall.
+static std::string WrappedLabel(const char* p_Label, float p_Width) {
+    const float s_Width = std::max(1.f, std::floor(p_Width));
+    std::string s_Label;
+    const char* s_End = p_Label + std::strlen(p_Label);
+    for (const char* s_Start = p_Label; s_Start < s_End;) {
+        const char* s_Next = ImGui::GetFont()->CalcWordWrapPosition(ImGui::GetFontSize(), s_Start, s_End, s_Width);
+        if (s_Next <= s_Start)
+            s_Next = s_End;
+        if (!s_Label.empty())
+            s_Label += '\n';
+        s_Label.append(s_Start, s_Next);
+        s_Start = s_Next;
+        while (s_Start < s_End && *s_Start == ' ')
+            ++s_Start;
+    }
+    return s_Label + "###" + p_Label;
+}
+
+bool WrappedSmallButton(const char* p_Label) {
+    const float s_Width = ImGui::GetContentRegionAvail().x - 2.f * ImGui::GetStyle().FramePadding.x;
+    return ImGui::SmallButton(WrappedLabel(p_Label, s_Width).c_str());
+}
+
+bool WrappedCheckbox(const char* p_Label, bool* p_Value) {
+    const float s_Width = ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemInnerSpacing.x;
+    return ImGui::Checkbox(WrappedLabel(p_Label, s_Width).c_str(), p_Value);
+}
+
+namespace {
+    struct ButtonLabel {
+        std::string text;
+        ImFont* font = Font(Weight::Bold);
+        float size = FontPixels() * 0.9f;
+        float spacing = S(1.2f);
+        float textWidth = SpacedWidth(font, size, text, spacing);
+        float width = textWidth + S(32.f);
+
+        explicit ButtonLabel(const char* p_Label) : text(Upper(Visible(p_Label))) {}
+    };
+}
+
+float ButtonWidth(const char* p_Label) { return ButtonLabel(p_Label).width; }
+
 bool Button(const char* p_Label, Style p_Style, float p_Width, float p_Height, bool p_Enabled) {
-    const std::string s_Text = Upper(Visible(p_Label));
-    ImFont* s_Font = Font(Weight::Bold);
-    const float s_Size = FontPixels() * 0.9f;
-    const float s_Spacing = S(1.2f);
-    const float s_TextW = SpacedWidth(s_Font, s_Size, s_Text, s_Spacing);
+    const ButtonLabel s_Label(p_Label);
     const float s_H = p_Height > 0.f ? p_Height : S(36.f);
-    const float s_W = p_Width > 0.f ? p_Width : p_Width < 0.f ? std::max(S(40.f), ImGui::GetContentRegionAvail().x) : s_TextW + S(32.f);
+    const float s_W = p_Width > 0.f ? p_Width : p_Width < 0.f ? std::max(S(40.f), ImGui::GetContentRegionAvail().x) : s_Label.width;
 
     ImGui::PushID(p_Label);
     const bool s_Clicked = ImGui::InvisibleButton("##kit", ImVec2(s_W, s_H)) && p_Enabled;
@@ -256,7 +309,7 @@ bool Button(const char* p_Label, Style p_Style, float p_Width, float p_Height, b
         case Style::Ghost:
             s_TextCol = Col(s_Hovered ? c_Paper : c_Muted, s_Alpha);
             if (s_Hovered)
-                s_List->AddLine(ImVec2(s_Min.x + S(16.f), s_Max.y - S(7.f)), ImVec2(s_Min.x + S(16.f) + s_TextW, s_Max.y - S(7.f)), Col(c_Red));
+                s_List->AddLine(ImVec2(s_Min.x + S(16.f), s_Max.y - S(7.f)), ImVec2(s_Min.x + S(16.f) + s_Label.textWidth, s_Max.y - S(7.f)), Col(c_Red));
             break;
         case Style::Danger:
             s_List->AddRectFilled(s_Min, s_Max, Col(s_Hovered ? c_Red : White(0.03f), s_Alpha));
@@ -264,12 +317,21 @@ bool Button(const char* p_Label, Style p_Style, float p_Width, float p_Height, b
             break;
     }
 
-    const float s_X = p_Style == Style::Ghost ? s_Min.x + S(16.f) : s_Min.x + (s_W - s_TextW) * 0.5f;
-    SpacedText(s_List, s_Font, s_Size, ImVec2(s_X, s_Min.y + (s_H - s_Size) * 0.5f), s_TextCol, s_Text, s_Spacing);
+    const float s_X = p_Style == Style::Ghost ? s_Min.x + S(16.f) : s_Min.x + (s_W - s_Label.textWidth) * 0.5f;
+    SpacedText(s_List, s_Label.font, s_Label.size, ImVec2(s_X, s_Min.y + (s_H - s_Label.size) * 0.5f), s_TextCol, s_Label.text, s_Label.spacing);
     return s_Clicked;
 }
 
+float TileWidth(const char* p_Line) {
+    return Font(Weight::Regular)->CalcTextSizeA(FontPixels() * 0.88f, FLT_MAX, 0.f, p_Line).x + S(32.f);
+}
+
 bool Tile(const char* p_Id, const char* p_Icon, const char* p_Title, const char* p_Line, ImVec2 p_Size, bool p_Primary, bool p_Enabled) {
+    const float s_Pad = S(16.f);
+    const float s_Base = FontPixels();
+    const float s_Wrap = std::max(1.f, p_Size.x - s_Pad * 2.f);
+    const float s_LineHeight = p_Line && *p_Line ? Font(Weight::Regular)->CalcTextSizeA(s_Base * 0.88f, FLT_MAX, s_Wrap, p_Line).y : 0.f;
+    p_Size.y += std::max(0.f, s_LineHeight - s_Base * 0.88f);
     ImGui::PushID(p_Id);
     const bool s_Clicked = ImGui::InvisibleButton("##tile", p_Size) && p_Enabled;
     const bool s_Hovered = p_Enabled && ImGui::IsItemHovered();
@@ -289,17 +351,14 @@ bool Tile(const char* p_Id, const char* p_Icon, const char* p_Title, const char*
     if (!p_Primary && !s_Hovered)
         s_List->AddRectFilled(s_Min, ImVec2(s_Min.x + S(3.f), s_Max.y), Col(c_Red, s_Alpha));
 
-    const float s_Pad = S(16.f);
-    const float s_Base = FontPixels();
     s_List->AddText(Font(Weight::Regular), s_Base * 1.9f, ImVec2(s_Min.x + s_Pad, s_Min.y + s_Pad - S(6.f)), Col(s_Ink, s_Alpha), p_Icon);
     const float s_TitleSize = s_Base * 1.35f;
-    const float s_TitleY = s_Max.y - s_Pad - s_TitleSize - (p_Line && *p_Line ? s_Base * 1.25f : 0.f);
+    const float s_TitleY = s_Max.y - s_Pad - s_TitleSize - (s_LineHeight > 0.f ? s_LineHeight + s_Base * 0.37f : 0.f);
     SpacedText(s_List, Font(Weight::Black), s_TitleSize, ImVec2(s_Min.x + s_Pad, s_TitleY), Col(s_Ink, s_Alpha), Upper(p_Title), S(1.8f));
 
     if (p_Line && *p_Line) {
         const ImVec4 s_LineCol = s_Hovered ? ImVec4(0.2f, 0.2f, 0.22f, 1.f) : p_Primary ? ImVec4(1.f, 0.85f, 0.85f, 1.f) : c_Muted;
-        s_List->AddText(Font(Weight::Regular), s_Base * 0.88f, ImVec2(s_Min.x + s_Pad, s_Max.y - s_Pad - s_Base * 0.95f), Col(s_LineCol, s_Alpha), p_Line, nullptr,
-            p_Size.x - s_Pad * 2.f);
+        s_List->AddText(Font(Weight::Regular), s_Base * 0.88f, ImVec2(s_Min.x + s_Pad, s_Max.y - s_Pad - s_LineHeight), Col(s_LineCol, s_Alpha), p_Line, nullptr, s_Wrap);
     }
 
     return s_Clicked;
@@ -342,12 +401,14 @@ bool NavItem(const char* p_Icon, const char* p_Label, bool p_Selected, int p_Bad
     return s_Clicked;
 }
 
-void Pill(const char* p_Text, const ImVec4& p_Colour) {
+void Pill(const char* p_Text, const ImVec4& p_Colour, bool p_Inline) {
     const std::string s_Text = Upper(p_Text);
     ImFont* s_Font = Font(Weight::Bold);
     const float s_Size = FontPixels() * 0.72f;
     const float s_W = SpacedWidth(s_Font, s_Size, s_Text, S(1.f)) + S(14.f);
     const float s_H = s_Size + S(8.f);
+    if (p_Inline)
+        SameLineIfFits(s_W);
     const ImVec2 s_At = ImGui::GetCursorScreenPos();
     const float s_Y = s_At.y + (ImGui::GetTextLineHeight() - s_H) * 0.5f + S(1.f);
     ImDrawList* s_List = ImGui::GetWindowDrawList();

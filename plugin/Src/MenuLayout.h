@@ -36,6 +36,17 @@ namespace Kit {
         }
     };
 
+    struct MenuTiles {
+        bool sideBySide;
+        float width;
+
+        MenuTiles(float p_Available, float p_Gap, float p_HostWidth, float p_JoinWidth) {
+            const float s_Half = (p_Available - p_Gap) * 0.5f;
+            sideBySide = s_Half >= std::max(p_HostWidth, p_JoinWidth);
+            width = sideBySide ? s_Half : p_Available;
+        }
+    };
+
     // Own the layout so a temporary is safe for the entire drawing scope.
     class ScopedMenuLayout {
     public:
