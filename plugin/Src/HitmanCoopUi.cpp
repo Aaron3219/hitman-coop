@@ -2,6 +2,7 @@
 // notifications, countdown, mission summary) and the CO-OP window. Render thread; what it shows of
 // the game thread's state is copied under m_StatusMutex.
 #include "HitmanCoop.h"
+#include "MenuLayout.h"
 #include "BlackBox.h"
 #include "CrashTrace.h"
 #include "CrashGuards.h"
@@ -1510,7 +1511,7 @@ void HitmanCoop::DrawPlayTab(const coop::SessionStatus& p_Status, bool p_InMissi
                 Kit::PopFont();
                 const std::string s_Code = m_Streamer ? "------" : p_Relay->code;
                 ImFont* s_Font = Kit::Font(Kit::Weight::Black);
-                const float s_Size = ImGui::GetStyle().FontSizeBase * Kit::Scale() * 2.6f;
+                const float s_Size = Kit::FontPixels() * 2.6f;
                 const ImVec2 s_At = ImGui::GetCursorScreenPos();
                 Kit::SpacedText(ImGui::GetWindowDrawList(), s_Font, s_Size, s_At, Kit::Col(Kit::c_Gold), s_Code, Kit::S(8.f));
                 ImGui::Dummy(ImVec2(Kit::SpacedWidth(s_Font, s_Size, s_Code, Kit::S(8.f)), s_Size));
@@ -1891,7 +1892,7 @@ void HitmanCoop::DrawHistory() {
 
 void HitmanCoop::DrawSettingsTab() {
     bool s_Changed = false;
-    const float s_Field = 200.f * m_WindowScale;
+    const float s_Field = Kit::S(200.f);
 
     if (ImGui::CollapsingHeader(ICON_MD_GROUPS " Playing together", ImGuiTreeNodeFlags_DefaultOpen)) {
         s_Changed |= ImGui::Checkbox("Follow the host's mission when I start one at the same location", &m_FollowHost);
@@ -1925,11 +1926,11 @@ void HitmanCoop::DrawSettingsTab() {
         s_Changed |= ImGui::SliderFloat("Name tag and mark size", &m_OverlayScale, 0.75f, 2.f, "%.2fx");
         s_Changed |= ImGui::Checkbox("Show the radar", &m_ShowRadar);
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(120.f * m_WindowScale);
+        ImGui::SetNextItemWidth(Kit::S(120.f));
         static constexpr const char* c_Ranges[] = { "25 m", "50 m", "100 m" };
         s_Changed |= ImGui::Combo("##HitmanCoopRadarRange", &m_RadarRange, c_Ranges, 3);
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(120.f * m_WindowScale);
+        ImGui::SetNextItemWidth(Kit::S(120.f));
         s_Changed |= ImGui::SliderFloat("##HitmanCoopRadarSize", &m_RadarSize, 0.6f, 2.f, "size %.1fx");
         s_Changed |= ImGui::Checkbox("Show the compass strip (top of the screen)", &m_ShowCompass);
         s_Changed |= ImGui::Checkbox("Target assist: show the mission's targets on the radar", &m_TargetAssist);
@@ -2145,7 +2146,7 @@ void HitmanCoop::DrawHotkeysTab() {
 }
 
 void HitmanCoop::DrawAboutTab(const coop::SessionStatus& p_Status) {
-    ImGui::PushFont(SDK()->GetImGuiBlackFont(), ImGui::GetStyle().FontSizeBase * m_WindowScale * 1.3f);
+    Kit::PushFont(Kit::Weight::Black, 1.3f);
     ImGui::TextColored(c_Red, "HITMAN CO-OP %s", c_ModVersion);
     ImGui::PopFont();
     ImGui::TextColored(c_Gold, ICON_MD_STAR " Created by %s", c_Author);
@@ -2281,13 +2282,14 @@ std::string HitmanCoop::Diagnostics(const coop::SessionStatus& p_Status) {
 
 void HitmanCoop::DrawWindow(const coop::SessionStatus& p_Status, bool p_InMission, const std::optional<coop::RelayState>& p_Relay) {
     const ImGuiViewport* s_View = ImGui::GetMainViewport();
-    Kit::SetScale(m_WindowScale);
-    const float s_Scale = m_WindowScale;
+    const Kit::MenuLayout s_Layout(s_View->Size.x, s_View->Size.y, m_WindowScale);
+    Kit::SetMenuLayout(s_Layout);
+    const float s_Scale = s_Layout.scale;
 
     // A good size the first time, never bigger than the screen, and always on it.
     ImGui::SetNextWindowSize(ImVec2(std::min(1000.f * s_Scale, s_View->Size.x - 40.f), std::min(680.f * s_Scale, s_View->Size.y - 80.f)), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImVec2(s_View->Pos.x + s_View->Size.x * 0.5f, s_View->Pos.y + s_View->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(720.f, s_View->Size.x - 20.f), std::min(460.f, s_View->Size.y - 20.f)),
+    ImGui::SetNextWindowSizeConstraints(ImVec2(s_Layout.minWidth, s_Layout.minHeight),
         ImVec2(s_View->Size.x - 20.f, s_View->Size.y - 20.f));
     Kit::PushTheme();
     Kit::PushFont(Kit::Weight::Regular, 1.f);
@@ -2315,7 +2317,7 @@ void HitmanCoop::DrawWindow(const coop::SessionStatus& p_Status, bool p_InMissio
         s_List->AddRectFilled(s_Pos, ImVec2(s_Pos.x + Kit::S(6.f), s_Pos.y + s_TopH), Kit::Col(Kit::c_Red));
         s_List->AddLine(ImVec2(s_Pos.x, s_Pos.y + s_TopH), ImVec2(s_Pos.x + s_Size.x, s_Pos.y + s_TopH), Kit::Col(ImVec4(1.f, 1.f, 1.f, 0.08f)));
         {
-            const float s_Base = ImGui::GetStyle().FontSizeBase * Kit::Scale();
+            const float s_Base = Kit::FontPixels();
             // The mark, and under it (placed by the mark's real height, so they never touch) who made it.
             const float s_MarkSize = s_Base * 1.45f;
             const float s_MarkY = s_Pos.y + (s_TopH - s_MarkSize - s_Base * 0.62f - Kit::S(5.f)) * 0.5f;
@@ -2431,6 +2433,7 @@ void HitmanCoop::DrawWindow(const coop::SessionStatus& p_Status, bool p_InMissio
     ImGui::End();
     Kit::PopFont();
     Kit::PopTheme();
+    Kit::ResetMenuLayout();
 }
 
 void HitmanCoop::OnDrawUI(bool p_HasFocus) {

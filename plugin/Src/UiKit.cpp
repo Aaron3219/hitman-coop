@@ -1,5 +1,6 @@
 // The HITMAN Co-op look (see UiKit.h).
 #include "UiKit.h"
+#include "MenuLayout.h"
 
 #include <IModSDK.h>
 
@@ -11,6 +12,7 @@
 namespace Kit {
 namespace {
     float g_Scale = 1.f;
+    float g_FontPixels = 0.f;
     ImGuiStyle g_Saved;
     bool g_Pushed = false;
 
@@ -30,7 +32,7 @@ namespace {
     // Text drawn into a reserved box at the cursor (the layout moves past it).
     void SpacedLine(Weight p_Weight, float p_Size, const std::string& p_Text, ImU32 p_Colour, float p_Spacing) {
         ImFont* s_Font = Font(p_Weight);
-        const float s_Size = ImGui::GetStyle().FontSizeBase * g_Scale * p_Size;
+        const float s_Size = FontPixels() * p_Size;
         const ImVec2 s_At = ImGui::GetCursorScreenPos();
         SpacedText(ImGui::GetWindowDrawList(), s_Font, s_Size, s_At, p_Colour, p_Text, p_Spacing);
         ImGui::Dummy(ImVec2(SpacedWidth(s_Font, s_Size, p_Text, p_Spacing), s_Size));
@@ -41,8 +43,17 @@ ImU32 Col(const ImVec4& p_Colour, float p_Alpha) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(p_Colour.x, p_Colour.y, p_Colour.z, p_Colour.w * std::clamp(p_Alpha, 0.f, 1.f)));
 }
 
-void SetScale(float p_Scale) { g_Scale = std::clamp(p_Scale, 0.5f, 3.f); }
-float Scale() { return g_Scale; }
+void SetMenuLayout(const MenuLayout& p_Layout) {
+    g_Scale = p_Layout.scale;
+    g_FontPixels = p_Layout.fontPixels;
+}
+
+void ResetMenuLayout() {
+    g_Scale = 1.f;
+    g_FontPixels = 0.f;
+}
+
+float FontPixels() { return g_FontPixels > 0.f ? g_FontPixels : ImGui::GetFontSize(); }
 float S(float p_Pixels) { return p_Pixels * g_Scale; }
 
 ImFont* Font(Weight p_Weight) {
@@ -56,7 +67,9 @@ ImFont* Font(Weight p_Weight) {
 }
 
 void PushFont(Weight p_Weight, float p_Size) {
-    ImGui::PushFont(Font(p_Weight), ImGui::GetStyle().FontSizeBase * g_Scale * p_Size);
+    // PushFont applies ImGui's global factors, while draw-list text takes pixels directly.
+    const auto& s_Style = ImGui::GetStyle();
+    ImGui::PushFont(Font(p_Weight), FontPixels() * p_Size / (s_Style.FontScaleMain * s_Style.FontScaleDpi));
 }
 
 void PopFont() { ImGui::PopFont(); }
@@ -213,7 +226,7 @@ void Body(const char* p_Format, ...) {
 bool Button(const char* p_Label, Style p_Style, float p_Width, float p_Height, bool p_Enabled) {
     const std::string s_Text = Upper(Visible(p_Label));
     ImFont* s_Font = Font(Weight::Bold);
-    const float s_Size = ImGui::GetStyle().FontSizeBase * g_Scale * 0.9f;
+    const float s_Size = FontPixels() * 0.9f;
     const float s_Spacing = S(1.2f);
     const float s_TextW = SpacedWidth(s_Font, s_Size, s_Text, s_Spacing);
     const float s_H = p_Height > 0.f ? p_Height : S(36.f);
@@ -282,7 +295,7 @@ bool Tile(const char* p_Id, const char* p_Icon, const char* p_Title, const char*
         s_List->AddRectFilled(s_Min, ImVec2(s_Min.x + S(3.f), s_Max.y), Col(c_Red, s_Alpha));
 
     const float s_Pad = S(16.f);
-    const float s_Base = ImGui::GetStyle().FontSizeBase * g_Scale;
+    const float s_Base = FontPixels();
     s_List->AddText(Font(Weight::Regular), s_Base * 1.9f, ImVec2(s_Min.x + s_Pad, s_Min.y + s_Pad - S(6.f)), Col(s_Ink, s_Alpha), p_Icon);
     const float s_TitleSize = s_Base * 1.35f;
     const float s_TitleY = s_Max.y - s_Pad - s_TitleSize - (p_Line && *p_Line ? s_Base * 1.25f : 0.f);
@@ -318,7 +331,7 @@ bool NavItem(const char* p_Icon, const char* p_Label, bool p_Selected, int p_Bad
         s_List->AddRectFilled(s_Min, s_Max, Col(White(0.08f)));
 
     const ImU32 s_Ink = Col(p_Selected ? c_Ink : s_Hovered ? c_Paper : c_Muted);
-    const float s_Base = ImGui::GetStyle().FontSizeBase * g_Scale;
+    const float s_Base = FontPixels();
     s_List->AddText(Font(Weight::Regular), s_Base * 1.0f, ImVec2(s_Min.x + S(16.f), s_Min.y + (s_H - s_Base) * 0.5f - S(3.f)), s_Ink, p_Icon);
     SpacedText(s_List, Font(Weight::Bold), s_Base * 0.8f, ImVec2(s_Min.x + S(52.f), s_Min.y + (s_H - s_Base * 0.8f) * 0.5f), s_Ink, Upper(p_Label), S(1.8f));
 
@@ -337,7 +350,7 @@ bool NavItem(const char* p_Icon, const char* p_Label, bool p_Selected, int p_Bad
 void Pill(const char* p_Text, const ImVec4& p_Colour) {
     const std::string s_Text = Upper(p_Text);
     ImFont* s_Font = Font(Weight::Bold);
-    const float s_Size = ImGui::GetStyle().FontSizeBase * g_Scale * 0.72f;
+    const float s_Size = FontPixels() * 0.72f;
     const float s_W = SpacedWidth(s_Font, s_Size, s_Text, S(1.f)) + S(14.f);
     const float s_H = s_Size + S(8.f);
     const ImVec2 s_At = ImGui::GetCursorScreenPos();
@@ -359,7 +372,7 @@ void Dot(const ImVec4& p_Colour, float p_Radius) {
 void KeyCap(const char* p_Key) {
     const std::string s_Text = Upper(p_Key);
     ImFont* s_Font = Font(Weight::Medium);
-    const float s_Size = ImGui::GetStyle().FontSizeBase * g_Scale * 0.8f;
+    const float s_Size = FontPixels() * 0.8f;
     const ImVec2 s_Ext = s_Font->CalcTextSizeA(s_Size, FLT_MAX, 0.f, s_Text.c_str());
     const float s_W = std::max(s_Ext.x + S(12.f), S(22.f));
     const float s_H = s_Size + S(8.f);

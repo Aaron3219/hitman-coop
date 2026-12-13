@@ -25,8 +25,9 @@ namespace Kit {
 
     // ---- Scale and fonts -----------------------------------------------------------------------
     // The window's scale (Settings), used by every size below.
-    void SetScale(float p_Scale);
-    float Scale();
+    void SetMenuLayout(const struct MenuLayout& p_Layout);
+    void ResetMenuLayout();
+    float FontPixels();
     float S(float p_Pixels); // p_Pixels at this scale
 
     enum class Weight { Light, Regular, Medium, Bold, Black };
