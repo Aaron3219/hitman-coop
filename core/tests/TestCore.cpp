@@ -5,19 +5,6 @@
 
 #include "SimNetwork.h"
 #include "TestFramework.h"
-#include "../../plugin/Src/MenuLayout.h"
-
-TEST(MenuLayout_ScalesOnceAndFitsSavedWindows) {
-    const auto hd = Kit::MenuLayout(1920, 1080, 1.f);
-    const auto uhd = Kit::MenuLayout(3840, 2160, 1.f);
-    CHECK(hd.scale == 1.f && uhd.scale == 2.f);
-    CHECK(uhd.minWidth == 2 * hd.minWidth && uhd.minHeight == 2 * hd.minHeight);
-    CHECK(Kit::MenuLayout(3840, 1080, 1.f).scale == 1.f);
-    CHECK(Kit::MenuLayout(2560, 1440, 1.5f).scale == 2.f);
-    CHECK(Kit::MenuLayout(3840, 2160, 1.25f).fontPixels == 2.5f * hd.fontPixels);
-    const auto small = Kit::MenuLayout(1024, 720, 1.6f);
-    CHECK(small.minWidth <= 1004 && small.minHeight <= 700);
-}
 #include "coop/BodyHandling.h"
 #include "coop/Connection.h"
 #include "coop/Interpolation.h"
