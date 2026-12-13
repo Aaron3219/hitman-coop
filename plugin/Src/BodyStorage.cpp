@@ -2,6 +2,7 @@
 
 #include "BlackBox.h"
 #include "HeroMovement.h"
+#include "WoundedFlag.h"
 
 #include "CrashGuards.h"
 
@@ -478,6 +479,16 @@ uint64_t BodyStorage::CurrentMovementMask(const ZHitman5* p_Player) {
     return HeroMovement::Mask(p_Player, CurrentMovementSlot(), ReadGuarded);
 }
 
+bool BodyStorage::Wounded(const ZActor* p_Actor) {
+    static const auto s_Fields = [] {
+        const auto s_Sites = CrashGuards::FindAll(WoundedFlag::c_Pattern);
+        const auto s_Found = s_Sites.size() == 1 ? WoundedFlag::FromCode(reinterpret_cast<const uint8_t*>(s_Sites.front())) : WoundedFlag::Fields {};
+        BlackBox::Note("victim", "wounded flag: %s (%zu matches)", s_Found ? "found" : "not found", s_Sites.size());
+        return s_Found;
+    }();
+    return WoundedFlag::IsSet(p_Actor, s_Fields, ReadGuarded);
+}
+
 int32_t BodyStorage::CurrentMovementType(const ZHitman5* p_Player) {
     return HeroMovement::Type(p_Player, CurrentMovementSlot(), ReadGuarded);
 }
@@ -510,6 +521,9 @@ ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMoveme
         // with its actor at +0x50, as the game's own victim condition counts it): read from the
         // current-movement slot, since ReadVictim takes only the current movement anyway.
         VictimMovement { BodyStorage::CurrentMovementSlot(), Move::eMovementRecoveryFinisher },
+        // The coup de grace (ZHM5MovementCoupDeGrace) keeps its victim as a TEntityRef at +0x60,
+        // the actor at +0x68, from when it starts until it ends; its victim getter returns none.
+        VictimMovement { BodyStorage::CurrentMovementSlot(), Move::eMovementCoupDeGrace, 0x68 },
     };
     for (const auto& s_Move : s_Movements) {
         ZActor* s_Victim = nullptr;

@@ -367,6 +367,79 @@ TEST(Session_VictimStreamsFromItsFirstPoseAndEndsWithItsOutcome) {
     CHECK(d.hostWorld.knockOuts[c_Npc] == 1 && d.clientWorld.knockOuts.empty());
 }
 
+// A fist fight leaves the NPC dazed: the world is told while the pair only waits for the finish
+// (so it can target the next NPC), and told again once the finish holds it.
+TEST(Session_TheWorldIsToldWhileAPairWaitsForAFinish) {
+    Duo d(23);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, {}, NpcFlag_Alive };
+    d.Step(0.5, false);
+    CHECK(d.clientWorld.heldPair == c_Npc && !d.clientWorld.heldPairWaits);
+
+    d.clientWorld.victim = {};
+    d.clientWorld.finishable = c_Npc;
+    d.Step(0.5, false);
+    CHECK(d.clientWorld.heldPair == c_Npc && d.clientWorld.heldPairWaits);
+
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, {}, NpcFlag_Alive };
+    d.clientWorld.victimTakedown = true;
+    d.Step(0.3, false);
+    CHECK(d.clientWorld.heldPair == c_Npc && !d.clientWorld.heldPairWaits);
+
+    d.clientWorld.victim = {};
+    d.clientWorld.finishable = 0;
+    d.clientWorld.npcs[c_Npc].flags |= NpcFlag_Pacified;
+    d.Step(1.0, false);
+    CHECK(d.clientWorld.heldPair == 0 && !d.clientWorld.heldPairWaits);
+}
+
+// The world keeps NPCs the move named off the partner's stream for the pair's read grace: the
+// session tells it the grace it runs with, so the two can't drift apart.
+TEST(Session_TheWorldIsToldThePairsReadGrace) {
+    Duo d(23);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    d.clientWorld.pairReadGrace = 0.5; // left from an earlier session: the world lives on
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(0.2, false);
+    CHECK(d.clientWorld.pairReadGrace == PairTimings {}.readGrace);
+
+    d.client.Config().pair.readGrace = 0.3;
+    d.Step(0.2, false);
+    CHECK(d.clientWorld.pairReadGrace == 0.3);
+}
+
+// While our pair only waits for 47 to finish its dazed NPC, the partner's game kills it (a shot):
+// the wait ends and the kill applies here at once, not after the whole finish wait.
+TEST(Session_APartnersKillEndsTheWaitForAFinish) {
+    Duo d(23);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, {}, NpcFlag_Alive };
+    d.Step(0.5, false);
+    d.clientWorld.victim = {};
+    d.clientWorld.finishable = c_Npc;
+    d.Step(0.5, false);
+    REQUIRE(d.clientWorld.heldPair == c_Npc && d.clientWorld.heldPairWaits);
+
+    d.hostWorld.npcs[c_Npc].flags &= ~NpcFlag_Alive;
+    d.Step(1.5, false);
+    CHECK(d.clientWorld.heldPair == 0);
+    CHECK(std::any_of(d.clientWorld.logLines.begin(), d.clientWorld.logLines.end(),
+        [](const std::string& l) { return l.find("the partner's game told its outcome") != std::string::npos; }));
+    CHECK(d.clientWorld.deathOutcomes[c_Npc] + d.clientWorld.killCalls[c_Npc] > 0);
+}
+
 // A takedown that kills: the kill rides on the end, and the host (who tells deaths) kills it once.
 TEST(Session_AClientsPairedKillIsAppliedByTheHostOnce) {
     Duo d(23);

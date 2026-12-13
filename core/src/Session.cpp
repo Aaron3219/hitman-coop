@@ -77,6 +77,7 @@ void Session::ResetVictimStream() {
     if (m_PairOut.Id())
         m_World.HoldLocalPair(0);
     m_PairOut.Reset();
+    m_PairOutWaits = false;
 }
 
 void Session::Puppet::PushMotion(double p_Now, uint32_t p_TimeMs, NpcMotion p_Motion) {
@@ -1442,6 +1443,7 @@ void Session::UpdateAvatar(double p_Now) {
         if (m_PairOut.Id()) {
             m_World.HoldLocalPair(0);
             m_PairOut.Reset();
+            m_PairOutWaits = false;
         }
         return;
     }
@@ -1619,6 +1621,10 @@ bool Session::HostAcceptsKill(uint64_t p_Id, bool p_Placed) const {
 void Session::UpdateLocalPair(double p_Now, uint32_t p_TimeMs) {
     m_PairOut.Timings() = m_Config.pair;
     m_PairOut.Timings().deathConfirm = m_Config.deathConfirm;
+    if (m_PairGraceTold != m_Config.pair.readGrace) { // every session tells it once: the world outlives sessions
+        m_PairGraceTold = m_Config.pair.readGrace;
+        m_World.LocalPairReadGrace(m_Config.pair.readGrace);
+    }
 
     auto& s_Frame = m_VictimSend;
     s_Frame.body.pose = {};
@@ -1629,7 +1635,12 @@ void Session::UpdateLocalPair(double p_Now, uint32_t p_TimeMs) {
         m_PairLastXf = s_Frame.xf;
     }
 
-    const auto s_Event = m_PairOut.Update(p_Now, m_World.LocalPairMove(), s_Flags);
+    PairMove s_Move = m_World.LocalPairMove();
+    // An outcome the partner's game told for our pair's NPC is held back while the pair lasts (see
+    // UpdateNpcOutcomes); a pair only waiting for a finish ends on it.
+    if (m_PairOut.Id() && m_NpcOutcomes.count(m_PairOut.Id()))
+        s_Move.outcomeTold = m_PairOut.Id();
+    const auto s_Event = m_PairOut.Update(p_Now, s_Move, s_Flags);
     if (s_Event.kind == VictimPairSender::Event::Kind::End) {
         EndLocalPair(s_Event, p_Now, p_TimeMs);
         return;
@@ -1643,6 +1654,10 @@ void Session::UpdateLocalPair(double p_Now, uint32_t p_TimeMs) {
 
     m_ContactId = m_PairOut.Id();
     m_ContactUntil = p_Now + m_Config.victimContactHold;
+    if (m_PairOut.WaitingForFinish() != m_PairOutWaits) {
+        m_PairOutWaits = m_PairOut.WaitingForFinish();
+        m_World.LocalPairWaitsForFinish(m_PairOutWaits);
+    }
     if (!s_Flags)
         return;
 
@@ -1677,6 +1692,7 @@ void Session::UpdateLocalPair(double p_Now, uint32_t p_TimeMs) {
 
 void Session::BeginLocalPair(const VictimPairSender::Event& p_Begin, double p_Now) {
     m_World.HoldLocalPair(p_Begin.id);
+    m_PairOutWaits = false;
     m_PairOutStats = {};
     m_PairOutStats.began = p_Now;
     m_ContactId = p_Begin.id;
@@ -1688,6 +1704,7 @@ void Session::BeginLocalPair(const VictimPairSender::Event& p_Begin, double p_No
 
 void Session::EndLocalPair(const VictimPairSender::Event& p_End, double p_Now, uint32_t p_TimeMs) {
     m_World.HoldLocalPair(0);
+    m_PairOutWaits = false;
     m_ContactId = p_End.id;
     m_ContactUntil = p_Now + m_Config.victimContactHold;
 
@@ -1719,10 +1736,13 @@ void Session::EndLocalPair(const VictimPairSender::Event& p_End, double p_Now, u
         }
     }
 
-    Log(LogLevel::Info, "victim", "our pair %u with %016llx ended %s (%s), %.2f s after the move let go, %.2f s in all: %u frames (%u without a pose, %u with another bone count), %zu bones%s",
+    char s_Waited[64] = "";
+    if (p_End.waited > 0.0)
+        std::snprintf(s_Waited, sizeof(s_Waited), "; it could be finished for %.2f s", p_End.waited);
+    Log(LogLevel::Info, "victim", "our pair %u with %016llx ended %s (%s), %.2f s after the move let go, %.2f s in all: %u frames (%u without a pose, %u with another bone count), %zu bones%s%s",
         p_End.pair, static_cast<unsigned long long>(p_End.id),
         p_End.outcome == PairOutcome::Killed ? "killed" : p_End.outcome == PairOutcome::KnockedOut ? "knocked out" : "standing", p_End.reason,
-        p_End.tail, p_Now - s_Stats.began, s_Stats.frames, s_Stats.noPose, s_Stats.otherBones, s_Stats.bones,
+        p_End.tail, p_Now - s_Stats.began, s_Stats.frames, s_Stats.noPose, s_Stats.otherBones, s_Stats.bones, s_Waited,
         s_Stats.frames ? "" : "; not told, the partner saw none of it");
 }
 

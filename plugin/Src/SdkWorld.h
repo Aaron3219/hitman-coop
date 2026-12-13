@@ -14,6 +14,7 @@
 
 #include "FactoryLifetime.h"
 #include "GlowSettings.h"
+#include "LocalPairGates.h"
 #include "Log.h"
 #include "PartnerPuppet.h"
 #include "PoseHook.h"
@@ -53,6 +54,8 @@ public:
     void SetRemoteSkeleton(const std::vector<int16_t>& p_Parents) override;
     coop::PairMove LocalPairMove() override { return m_PairMove; }
     void HoldLocalPair(uint64_t p_Id) override;
+    void LocalPairWaitsForFinish(bool p_Waits) override;
+    void LocalPairReadGrace(double p_Grace) override { m_PairReadGrace = p_Grace; }
     bool SampleLocalPair(coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override;
     bool ShowRemoteVictim(uint64_t p_Id, const coop::Transform& p_Xf, const coop::Pose& p_Pose, uint8_t p_Flags) override;
     void ReleaseRemoteVictim() override;
@@ -792,12 +795,16 @@ private:
     coop::PairMove m_PairMove;
     int32_t m_LastHeroMovement = -1; // logged on change
     uint64_t m_LastPairCandidate = 0;
+    uint64_t m_LastFinishable = 0;
+    bool m_LocalPairWaits = false; // the session's pair only waits for a finish (LocalPairWaitsForFinish)
     ZActor* m_LocalVictim = nullptr;
     uint64_t m_LocalVictimId = 0;
     bool m_LocalVictimFinal = false; // its poses come from the outer (final) animator, else the inner
     bool m_LocalVictimPosed = false; // a pose was captured this pair: the animator is kept
     uint64_t m_SubdueTargetId = 0;
     double m_SubdueTargetUntil = 0.0;
+    LocalPairGates::RecentCandidates m_RecentCandidates; // NPCs 47's move named lately: not driven by the partner
+    double m_PairReadGrace = coop::PairTimings {}.readGrace; // the session's (LocalPairReadGrace)
     std::optional<coop::Transform> m_RemoteVictimFrame;
     std::vector<PoseHook::Bone> m_VictimBones;
     // The partner's victim, posed and placed as on their screen.
