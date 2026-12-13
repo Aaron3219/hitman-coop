@@ -75,6 +75,9 @@ public:
     // The held pair only waits for 47 to finish its dazed NPC (VictimPairSender::WaitingForFinish),
     // told on each change; false again with every HoldLocalPair.
     virtual void LocalPairWaitsForFinish(bool /*p_Waits*/) {}
+    // The pair's read grace (PairTimings::readGrace) the session runs with, told once and on each
+    // change: how long the world keeps NPCs the move named off the partner's stream.
+    virtual void LocalPairReadGrace(double /*p_Grace*/) {}
     // The held NPC's world transform and NpcFlag_*, and its pose (root in that transform) when one
     // was captured since the last call (empty otherwise). False when it can't be read.
     virtual bool SampleLocalPair(Transform& /*p_Xf*/, Pose& /*p_Pose*/, uint8_t& /*p_Flags*/) { return false; }
@@ -604,6 +607,7 @@ private:
     // Our 47's victim, as streamed from here.
     VictimPairSender m_PairOut;
     bool m_PairOutWaits = false; // what the world was last told of m_PairOut.WaitingForFinish()
+    std::optional<double> m_PairGraceTold; // what the world was last told (LocalPairReadGrace)
     MsgVictimPose m_VictimSend;
     Transform m_PairLastXf;
     struct OwnPairStats {

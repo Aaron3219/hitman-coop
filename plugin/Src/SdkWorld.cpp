@@ -306,6 +306,7 @@ void SdkWorld::LetGoOfScene() {
     m_LocalVictimPosed = false;
     m_SubdueTargetId = 0;
     m_SubdueTargetUntil = 0.0;
+    m_RecentCandidates.Reset();
     m_RemoteVictim = nullptr;
     m_RemoteVictimId = 0;
     m_RemoteVictimFrame.reset();
@@ -1511,6 +1512,10 @@ void SdkWorld::UpdatePoses() {
 void SdkWorld::RefreshNpcControl() {
     if (m_InScene) {
         ReadLocalPairMove();
+        // Back to the partner's stream once the move hasn't named it for the read grace.
+        for (const uint64_t s_Id : m_RecentCandidates.Update(m_Now, m_PairMove.candidate, m_PairReadGrace))
+            if (auto* s_Actor = FindNpc(s_Id); m_SessionPuppets.contains(s_Id) && CanDriveNpc(s_Actor) && !CrashGuards::IsPuppet(s_Actor))
+                CrashGuards::SetPuppet(s_Actor, true);
         RefreshSubdueTarget(SDK()->GetLocalPlayer().m_pInterfaceRef);
         UpdateStoryActors();
     }
@@ -3455,7 +3460,9 @@ bool SdkWorld::CanSampleNpc(ZActor* p_Actor) const {
 }
 
 bool SdkWorld::CanDriveNpc(ZActor* p_Actor) const {
-    return CanSampleNpc(p_Actor) && p_Actor != FindNpc(m_SubdueTargetId);
+    // Not one 47's move named in the last moments either (LocalPairGates::RecentCandidates).
+    return CanSampleNpc(p_Actor) && p_Actor != FindNpc(m_SubdueTargetId) &&
+        !m_RecentCandidates.Any([&](uint64_t p_Id) { return FindNpc(p_Id) == p_Actor; });
 }
 
 void SdkWorld::ClearNpcMotion(uint64_t p_Id) {

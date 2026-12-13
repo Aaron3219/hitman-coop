@@ -398,6 +398,23 @@ TEST(Session_TheWorldIsToldWhileAPairWaitsForAFinish) {
     CHECK(d.clientWorld.heldPair == 0 && !d.clientWorld.heldPairWaits);
 }
 
+// The world keeps NPCs the move named off the partner's stream for the pair's read grace: the
+// session tells it the grace it runs with, so the two can't drift apart.
+TEST(Session_TheWorldIsToldThePairsReadGrace) {
+    Duo d(23);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    d.clientWorld.pairReadGrace = 0.5; // left from an earlier session: the world lives on
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(0.2, false);
+    CHECK(d.clientWorld.pairReadGrace == PairTimings {}.readGrace);
+
+    d.client.Config().pair.readGrace = 0.3;
+    d.Step(0.2, false);
+    CHECK(d.clientWorld.pairReadGrace == 0.3);
+}
+
 // A takedown that kills: the kill rides on the end, and the host (who tells deaths) kills it once.
 TEST(Session_AClientsPairedKillIsAppliedByTheHostOnce) {
     Duo d(23);

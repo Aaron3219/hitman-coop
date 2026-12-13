@@ -41,6 +41,12 @@ Both players always need the same version.
   coup de grace streams too, so the partner's copy no longer gets up in between and then drops.
   The knock-out finisher on a dazed NPC is recognised as well.
 
+- The next takedown's victim stays still for 47's move. Going straight from one takedown into the
+  next (or from a fist fight into another NPC), the new victim was moved by the partner's NPC sync
+  for a moment before its own stream began, undoing the game's line-up into the move. NPCs the move
+  has just named are now left alone for that moment, and one misread of the move (a frame on
+  another NPC) no longer ends a stream or starts a stray one.
+
 - Plays the partner's evaluated body pose on the avatar timeline during drags and dumps. The
   container is filled at the visible end of the move and the game's own HUD clears the actor's
   unconscious icon. Both players need network protocol 32.

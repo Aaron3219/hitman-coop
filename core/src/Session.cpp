@@ -1621,6 +1621,10 @@ bool Session::HostAcceptsKill(uint64_t p_Id, bool p_Placed) const {
 void Session::UpdateLocalPair(double p_Now, uint32_t p_TimeMs) {
     m_PairOut.Timings() = m_Config.pair;
     m_PairOut.Timings().deathConfirm = m_Config.deathConfirm;
+    if (m_PairGraceTold != m_Config.pair.readGrace) { // every session tells it once: the world outlives sessions
+        m_PairGraceTold = m_Config.pair.readGrace;
+        m_World.LocalPairReadGrace(m_Config.pair.readGrace);
+    }
 
     auto& s_Frame = m_VictimSend;
     s_Frame.body.pose = {};

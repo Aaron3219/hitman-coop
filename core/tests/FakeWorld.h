@@ -83,6 +83,7 @@ public:
         ++pairHolds;
     }
     void LocalPairWaitsForFinish(bool p_Waits) override { heldPairWaits = p_Waits; }
+    void LocalPairReadGrace(double p_Grace) override { pairReadGrace = p_Grace; }
 
     bool SampleLocalPair(coop::Transform& p_Xf, coop::Pose& p_Pose, uint8_t& p_Flags) override {
         if (!inScene || !heldPair)
@@ -354,6 +355,7 @@ public:
     int pairHolds = 0;
     uint64_t finishable = 0;     // the NPC our 47 could finish now (dazed by a fight)
     bool heldPairWaits = false;  // the session's pair only waits for a finish
+    double pairReadGrace = coop::PairTimings {}.readGrace; // as the session last told it
     Victim remoteVictim; // the partner's, as last shown
     int remoteVictimPoses = 0;
     std::vector<coop::ItemChange> itemChanges; // ours, waiting to be collected

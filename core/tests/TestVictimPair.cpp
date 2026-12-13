@@ -1,4 +1,5 @@
 #include "TestFramework.h"
+#include <string>
 #include "coop/VictimPair.h"
 
 using namespace coop;
@@ -349,6 +350,142 @@ TEST(VictimPair_TheMoveGoingOnToAnotherNpcEndsADownVictimsPair) {
     CHECK(t - s_Switch < 0.3);
     const auto b = s.Update(t + c_Tick, { 9, true }, std::nullopt);
     CHECK(b.kind == Kind::Begin && b.id == 9);
+}
+
+// Right after the move went on to another NPC, a tick that reads the old victim again (a misread
+// of the move) begins no pair for it: the new one begins on the next tick that reads it, not a
+// stray pair of the old one first.
+TEST(VictimPair_AMisreadOfTheOldVictimAfterASwitchBeginsNothing) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    const auto e = Run(s, t, 1.0, { 9, true }, c_Up);
+    CHECK(e.kind == Kind::End && e.id == 7);
+    t += c_Tick;
+    CHECK(s.Update(t, { 7, true }, c_Up).kind == Kind::None);
+    t += c_Tick;
+    const auto b = s.Update(t, { 9, true }, std::nullopt);
+    CHECK(b.kind == Kind::Begin && b.id == 9 && b.pair == 2);
+}
+
+// The same when the old victim was already down when the move went on (its end tells the
+// knock-out): a misread of it right after still begins nothing.
+TEST(VictimPair_AMisreadAfterASwitchFromASettledVictimBeginsNothing) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    const auto e = Run(s, t, 1.0, { 9, true }, c_Out);
+    CHECK(e.kind == Kind::End && e.id == 7 && e.outcome == PairOutcome::KnockedOut);
+    t += c_Tick;
+    CHECK(s.Update(t, { 7, true }, c_Out).kind == Kind::None);
+    t += c_Tick;
+    const auto b = s.Update(t, { 9, true }, std::nullopt);
+    CHECK(b.kind == Kind::Begin && b.id == 9 && b.pair == 2);
+}
+
+// A move that really goes back to the old victim begins its pair on the second tick in a row that
+// reads it; a scene reset forgets the switch.
+TEST(VictimPair_TheOldVictimBeginsAgainOnceTheMoveStaysOnIt) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    Run(s, t, 1.0, { 9, true }, c_Up);
+    const double s_Switched = t;
+    const auto b = Run(s, t, 1.0, { 7, true }, c_Up);
+    CHECK(b.kind == Kind::Begin && b.id == 7 && b.pair == 2);
+    CHECK(t - s_Switched > 0.05 && t - s_Switched < 0.1);
+
+    VictimPairSender r;
+    double u = 0.0;
+    r.Update(u, { 7, true }, std::nullopt);
+    Run(r, u, 0.5, { 7, true }, c_Up);
+    Run(r, u, 1.0, { 9, true }, c_Up);
+    r.Reset();
+    CHECK(r.Update(u + c_Tick, { 7, true }, std::nullopt).kind == Kind::Begin);
+}
+
+// One tick on another NPC (a misread) never switches, from a fight's finish wait or a tail: the
+// coup de grace that follows is still this pair.
+TEST(VictimPair_ASingleTickOnAnotherNpcNeverSwitches) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 1.0, { 7, false }, c_Up);
+    PairMove s_Dazed;
+    s_Dazed.finishable = 7;
+    Run(s, t, 0.5, s_Dazed, c_Up);
+    CHECK(s.WaitingForFinish());
+    PairMove s_Misread = s_Dazed;
+    s_Misread.candidate = 9;
+    t += c_Tick;
+    CHECK(s.Update(t, s_Misread, c_Up).kind == Kind::None);
+    PairMove s_Finish = s_Dazed;
+    s_Finish.candidate = 7;
+    s_Finish.takedown = true;
+    CHECK(Run(s, t, 0.3, s_Finish, c_Up).kind == Kind::None);
+    CHECK(s.Id() == 7 && s.Pair() == 1);
+
+    VictimPairSender u;
+    double v = 0.0;
+    u.Update(v, { 7, true }, std::nullopt);
+    Run(u, v, 0.5, { 7, true }, c_Up);
+    Run(u, v, 0.3, {}, c_Up); // the tail: let go, still up
+    v += c_Tick;
+    CHECK(u.Update(v, { 9, true }, c_Up).kind == Kind::None);
+    const auto e = Run(u, v, 1.0, {}, c_Up);
+    CHECK(e.kind == Kind::End && e.id == 7 && std::string(e.reason) == "the tail ran out");
+}
+
+// Two reads in a row means two reads of that NPC with no other between, a moment unread (0) not
+// counting: a real switch through the move's read gaps costs one tick, not one per gap.
+TEST(VictimPair_ASwitchThroughReadGapsCostsOneTick) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    Run(s, t, 0.3, {}, c_Up); // the tail
+    t += c_Tick;
+    CHECK(s.Update(t, { 9, true }, c_Up).kind == Kind::None);
+    t += c_Tick;
+    CHECK(s.Update(t, {}, c_Up).kind == Kind::None);
+    t += c_Tick;
+    const auto e = s.Update(t, { 9, true }, c_Up);
+    CHECK(e.kind == Kind::End && e.id == 7);
+    t += c_Tick;
+    const auto b = s.Update(t, {}, std::nullopt);
+    CHECK(b.kind == Kind::None);
+    t += c_Tick;
+    CHECK(s.Update(t, { 9, true }, std::nullopt).kind == Kind::Begin);
+}
+
+// Right after a pair ended any other way (here knocked out in its tail), a single read of an NPC
+// (the old victim again, or a bystander) begins nothing; one read twice begins.
+TEST(VictimPair_AMisreadRightAfterAnyEndBeginsNothing) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, true }, std::nullopt);
+    Run(s, t, 0.5, { 7, true }, c_Up);
+    const auto e = Run(s, t, 1.0, {}, c_Out);
+    CHECK(e.kind == Kind::End && e.id == 7 && e.outcome == PairOutcome::KnockedOut);
+    t += c_Tick;
+    CHECK(s.Update(t, { 7, true }, c_Out).kind == Kind::None);
+    t += c_Tick;
+    CHECK(s.Update(t, { 9, true }, std::nullopt).kind == Kind::None);
+    t += c_Tick;
+    const auto b = s.Update(t, { 9, true }, std::nullopt);
+    CHECK(b.kind == Kind::Begin && b.id == 9 && b.pair == 2);
+
+    // Long after an end, and before any pair at all, the first read begins at once.
+    VictimPairSender u;
+    double v = 0.0;
+    u.Update(v, { 7, true }, std::nullopt);
+    Run(u, v, 0.5, { 7, true }, c_Up);
+    Run(u, v, 1.0, {}, c_Out);
+    Run(u, v, 0.5, {}, std::nullopt);
+    CHECK(u.Update(v + c_Tick, { 9, true }, std::nullopt).kind == Kind::Begin);
 }
 
 // The victim can't be read for a tick (its transform, the NPC table refreshing): the pair holds.
