@@ -248,6 +248,32 @@ TEST(VictimPair_TheWaitForAFinishIsBounded) {
     CHECK(t - s_LetGo > 9.9 && t - s_LetGo < 10.5);
 }
 
+// The partner's game told the waiting NPC's outcome (a shot, a thrown object): no finish is coming,
+// so the pair ends on that tick and says why. While the move still holds the NPC it goes on.
+TEST(VictimPair_ThePartnersOutcomeEndsTheWaitForAFinish) {
+    VictimPairSender s;
+    double t = 0.0;
+    s.Update(t, { 7, false }, std::nullopt);
+    Run(s, t, 1.0, { 7, false }, c_Up);
+    PairMove s_Dazed;
+    s_Dazed.finishable = 7;
+    Run(s, t, 0.5, s_Dazed, c_Up);
+    REQUIRE(s.WaitingForFinish());
+    PairMove s_Told = s_Dazed;
+    s_Told.outcomeTold = 7;
+    t += c_Tick;
+    const auto e = s.Update(t, s_Told, c_Up);
+    CHECK(e.kind == Kind::End && e.outcome == PairOutcome::None);
+    CHECK(std::string(e.reason) == "the partner's game told its outcome");
+
+    VictimPairSender h;
+    double u = 0.0;
+    h.Update(u, { 7, true }, std::nullopt);
+    PairMove s_Held { 7, true };
+    s_Held.outcomeTold = 7;
+    CHECK(Run(h, u, 0.5, s_Held, c_Up).kind == Kind::None);
+}
+
 // The end says how long the NPC could be finished while the pair waited for that: in the log,
 // how long the game keeps a fight's NPC dazed.
 TEST(VictimPair_TheEndSaysHowLongItWaitedForAFinish) {

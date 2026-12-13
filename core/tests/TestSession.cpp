@@ -415,6 +415,31 @@ TEST(Session_TheWorldIsToldThePairsReadGrace) {
     CHECK(d.clientWorld.pairReadGrace == 0.3);
 }
 
+// While our pair only waits for 47 to finish its dazed NPC, the partner's game kills it (a shot):
+// the wait ends and the kill applies here at once, not after the whole finish wait.
+TEST(Session_APartnersKillEndsTheWaitForAFinish) {
+    Duo d(23);
+    d.HostLoads(c_Miami, 1);
+    d.ClientLoads(c_Miami, 1, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    constexpr uint64_t c_Npc = 0x1000;
+    d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, {}, NpcFlag_Alive };
+    d.Step(0.5, false);
+    d.clientWorld.victim = {};
+    d.clientWorld.finishable = c_Npc;
+    d.Step(0.5, false);
+    REQUIRE(d.clientWorld.heldPair == c_Npc && d.clientWorld.heldPairWaits);
+
+    d.hostWorld.npcs[c_Npc].flags &= ~NpcFlag_Alive;
+    d.Step(1.5, false);
+    CHECK(d.clientWorld.heldPair == 0);
+    CHECK(std::any_of(d.clientWorld.logLines.begin(), d.clientWorld.logLines.end(),
+        [](const std::string& l) { return l.find("the partner's game told its outcome") != std::string::npos; }));
+    CHECK(d.clientWorld.deathOutcomes[c_Npc] + d.clientWorld.killCalls[c_Npc] > 0);
+}
+
 // A takedown that kills: the kill rides on the end, and the host (who tells deaths) kills it once.
 TEST(Session_AClientsPairedKillIsAppliedByTheHostOnce) {
     Duo d(23);

@@ -1635,7 +1635,12 @@ void Session::UpdateLocalPair(double p_Now, uint32_t p_TimeMs) {
         m_PairLastXf = s_Frame.xf;
     }
 
-    const auto s_Event = m_PairOut.Update(p_Now, m_World.LocalPairMove(), s_Flags);
+    PairMove s_Move = m_World.LocalPairMove();
+    // An outcome the partner's game told for our pair's NPC is held back while the pair lasts (see
+    // UpdateNpcOutcomes); a pair only waiting for a finish ends on it.
+    if (m_PairOut.Id() && m_NpcOutcomes.count(m_PairOut.Id()))
+        s_Move.outcomeTold = m_PairOut.Id();
+    const auto s_Event = m_PairOut.Update(p_Now, s_Move, s_Flags);
     if (s_Event.kind == VictimPairSender::Event::Kind::End) {
         EndLocalPair(s_Event, p_Now, p_TimeMs);
         return;

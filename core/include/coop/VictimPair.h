@@ -23,6 +23,7 @@ struct PairMove {
     bool takedown = false;  // a move that ends with the NPC down; a plain fist fight isn't one
     uint64_t heldBody = 0;  // the body our 47 drags or dumps (0: none)
     uint64_t finishable = 0; // an NPC our 47 could finish now (dazed by a fight), 0: none
+    uint64_t outcomeTold = 0; // an NPC whose outcome the partner's game told, not applied here yet (the session fills it)
 };
 
 struct PairTimings {
@@ -152,6 +153,12 @@ private:
         // Picked up: the body's own sync has it from here.
         if (p_Move.heldBody == m_Id)
             return End(p_Now, s_Settled, "its body was picked up");
+
+        // Waiting for 47 to finish it, and the partner's game told its outcome (a shot, a thrown
+        // object): no finish is coming. That outcome is held back while this pair lasts, so the
+        // pair ends now and the outcome applies.
+        if (m_Waiting && !s_Seen && p_Move.outcomeTold == m_Id)
+            return End(p_Now, s_Settled, "the partner's game told its outcome");
 
         // Dazed by the fight, and 47 can still finish it: held for the finish (finishWait from the
         // fight at most), which is then part of this pair, so the watcher's copy doesn't get up in
