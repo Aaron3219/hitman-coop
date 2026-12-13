@@ -10035,11 +10035,15 @@ void SdkWorld::UpdateScriptSync() {
             if (s_Handle >= 0 && s_Handle != s_Voice.handle) {
                 // A line replayed here and not yet seen starting, started now by this game's
                 // scene: the input hook may already have handed it back (StopPeerVoice).
-                const bool s_Ours = WorldScript::TellsLineStart(s_Voice.entity.m_pObj) && !s_Voice.replayed;
+                const bool s_Ours = WorldScript::TellsLineStart(s_Voice.entity.m_pObj, s_Handle) && !s_Voice.replayed;
                 if (s_Ours) {
                     CoopLog::Fmt(coop::LogLevel::Debug, "voice", "our line %016llx started (handle %d -> %d)", static_cast<unsigned long long>(s_Key),
                         s_Voice.handle, s_Handle);
                     WorldScript::OnPin(s_Voice.entity.m_pObj, WorldScript::PinId("OnStart"), WorldScript::Value_None, 0, nullptr, false);
+                }
+                else if (WorldScript::PeerVoiceActive(s_Voice.entity.m_pObj)) {
+                    CoopLog::Fmt(coop::LogLevel::Debug, "voice", "line %016llx started here by what the partner's line set off "
+                        "(handle %d -> %d): the partner's, not sent back", static_cast<unsigned long long>(s_Key), s_Voice.handle, s_Handle);
                 }
                 else {
                     CoopLog::Fmt(coop::LogLevel::Debug, "voice", "partner's line %016llx also started by this game's scene (handle %d -> %d): "
@@ -10056,7 +10060,7 @@ void SdkWorld::UpdateScriptSync() {
                     s_Voice.replayed = false;
                     CoopLog::Fmt(coop::LogLevel::Debug, "voice", s_Phase == WorldScript::PeerVoicePhase::Started ?
                         "partner's line %016llx plays here (its start seen)" :
-                        "partner's line %016llx: no start seen here (refused, culled, or not started within 1.5 s)",
+                        "partner's line %016llx: no start seen here, or it ended at once (refused, or culled by distance)",
                         static_cast<unsigned long long>(s_Key));
                 }
             }

@@ -248,7 +248,10 @@ not cast`, `role, actor only in m_rActorProvider`, ...); on the other side, whet
 skipped (and why), dropped after 1.5 s (and what it waited for), or what the replayed `Start` did
 (the line's voice handle before and after), then whether the replay started (`plays here`) or not
 (`no start seen here`), and when this game's own scene started the same line too (`also started by
-this game's scene`: the line is this game's again). Distances are the speaking NPC's from our 47.
+this game's scene`: the line is this game's again; or `not started twice` when the replay still
+plays it). A replayed line's start and end reach the receiving game's scene as the partner's
+(narration endings set mission flags, one-liners reset their state), and what they set off there is
+not sent back. Distances are the speaking NPC's from our 47.
 A line's key is its place in the scene; inside IOI's generated conversation templates (root named
 `Conversation`, ids new in every content build) members count by name (`plugin/Src/SceneKeys.h`),
 so two games on different content builds (Steam and Epic, or two patch levels) still agree.

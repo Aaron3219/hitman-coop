@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -153,10 +154,27 @@ using LineHandleReader = int32_t (*)(void* p_Line);
 void SetLineHandleReader(LineHandleReader p_Reader);
 void StopPeerVoice(void* p_Object);
 bool PeerVoiceActive(void* p_Object);
-// This game's own scene started a dialogue line (its voice handle changed): true when the start is
-// ours to tell the partner, false when it takes over a line the partner's cue had started here.
-bool TellsLineStart(void* p_Object);
-bool BlocksPeerVoiceOutput(void* p_Object, uint32_t p_Pin);
+// This game's own scene started a dialogue line (its voice handle changed to p_Handle): true when
+// the start is ours to tell the partner; false when it is the partner's (its replay, or started
+// here by what a partner's line set off) or takes over a line the partner's cue had started here.
+bool TellsLineStart(void* p_Object, int32_t p_Handle);
+// Whose a start or end of a line is: this game's own; the partner's (a line replayed here from the
+// partner's cue, or set off by it): what it sets off here (a flag, an actor one-liner's state, a
+// condition) is the partner's line's and is not told back; or both games' scenes' (this game's own
+// scene started it too), dispatched as this game's own. See DispatchPeerVoiceOutput.
+enum class LineOutput { Ours, Partners, Shared };
+LineOutput PeerVoiceOutput(void* p_Object, uint32_t p_Pin);
+// This game's own scene starting a line (Start, or Trigger for narration) that already plays here
+// from the partner's cue: the input hook drops it, so the line doesn't start twice, and its end
+// still reaches this game's scene (as both games', see LineOutput::Shared). Only within moments of
+// the partner's cue, unless a partner's replayed action starts it while the cue's playback still
+// holds the line: a later Start is new.
+bool RepeatsPeerVoice(void* p_Object, uint32_t p_Pin);
+// A line started (Start, or Trigger for narration) while a partner's line or action is replayed
+// here: what the partner's line set off. The line is the partner's like its cue would be (its start
+// isn't told back, its start and end are dispatched as the partner's), so a chain of lines doesn't
+// bounce between the games.
+void ChainPeerVoice(void* p_Object, uint32_t p_Pin);
 // Where a partner's line replayed here stands (for the logs): its start not seen yet, started,
 // or nothing (never replayed, ended, or the window passed).
 enum class PeerVoicePhase { None, Waiting, Started };
@@ -194,12 +212,25 @@ public:
 };
 bool Replaying();
 
+// The output hook's dispatch of a line's start or end: a partner's goes to this game's scene with
+// what it sets off inside a ReplayScope (p_Dispatch calls the game's own dispatch and returns its
+// result); nullopt when it is this game's own (or both games'), for the hook to let through as usual.
+template <typename Dispatch>
+std::optional<bool> DispatchPeerVoiceOutput(void* p_Object, uint32_t p_Pin, Dispatch&& p_Dispatch) {
+    if (PeerVoiceOutput(p_Object, p_Pin) != LineOutput::Partners)
+        return std::nullopt;
+    const ReplayScope s_Scope;
+    return p_Dispatch();
+}
+
 struct Counts {
     size_t watched = 0, shared = 0;
     uint32_t seen = 0, told = 0, applied = 0, unknown = 0, scripted = 0, withData = 0, repeating = 0;
 };
 Counts Stats();
 std::string Describe();
+// The key of a watched entity (0 when not watched), for the logs.
+uint64_t KeyOf(void* p_Object);
 // A copy of what is watched (the test channel's list).
 std::vector<Watched> List();
 // A name for a pin id when it is one of the usual ones (for the logs), else its number.
