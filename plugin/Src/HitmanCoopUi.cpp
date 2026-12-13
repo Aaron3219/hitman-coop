@@ -1895,6 +1895,63 @@ void HitmanCoop::DrawHistory() {
     ImGui::EndChild();
 }
 
+bool HitmanCoop::DrawMenuAppearance() {
+    if (!ImGui::CollapsingHeader(ICON_MD_TUNE " Menu appearance")) {
+        m_MenuZoomEdit.Cancel();
+        return false;
+    }
+
+    const auto& s_Zoom = Kit::ScopedMenuLayout::Current()->zoom;
+    const auto* s_View = ImGui::GetMainViewport();
+    bool s_Changed = false;
+    bool s_First = true;
+    for (const auto& s_Preset : Kit::MenuScalePolicy::c_Presets) {
+        if (s_Preset.percent < s_Zoom.minPercent || s_Preset.percent > s_Zoom.maxPercent)
+            continue;
+        if (!s_First)
+            Kit::SameLineIfFits(Kit::StandardButtonWidth(s_Preset.label));
+        s_First = false;
+        const bool s_Selected = m_WindowScale == s_Preset.percent / 100.f;
+        if (s_Selected)
+            ImGui::PushStyleColor(ImGuiCol_Button, Kit::c_Red);
+        if (ImGui::Button(s_Preset.label)) {
+            m_MenuZoomEdit.Preview(s_Preset.percent);
+            s_Changed = m_MenuZoomEdit.Commit(s_Zoom, m_WindowScale);
+        }
+        if (s_Selected)
+            ImGui::PopStyleColor();
+    }
+
+    // Applying a change during the drag would move the slider under the pointer.
+    int s_Percent = m_MenuZoomEdit.Percent(s_Zoom, m_WindowScale);
+    ImGui::SetNextItemWidth(Kit::S(240.f));
+    if (ImGui::SliderInt("Menu scale", &s_Percent, s_Zoom.minPercent, s_Zoom.maxPercent, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+        m_MenuZoomEdit.Preview(s_Percent);
+    if (ImGui::GetIO().AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape))
+        m_MenuZoomEdit.Cancel();
+    else if (ImGui::IsItemDeactivatedAfterEdit())
+        s_Changed |= m_MenuZoomEdit.Commit(s_Zoom, m_WindowScale);
+    else if (!ImGui::IsItemActive())
+        m_MenuZoomEdit.Cancel();
+
+    const int s_Target = m_MenuZoomEdit.Percent(s_Zoom, m_WindowScale);
+    const float s_Preference = m_MenuZoomEdit.Pending() ? s_Target / 100.f : m_WindowScale;
+    const Kit::MenuLayout s_Preview(s_View->Size.x, s_View->Size.y, s_Preference);
+    Kit::Caption("%d%%  /  %.0f px body text  /  %.0f x %.0f default window", s_Target, s_Preview.fontPixels,
+        s_Preview.initialWidth, s_Preview.initialHeight);
+    if (!m_MenuZoomEdit.Pending() && s_Target != static_cast<int>(std::round(m_WindowScale * 100.f)))
+        Kit::Caption("Saved scale: %.0f%%. Limited to fit this display.", m_WindowScale * 100.f);
+
+    if (ImGui::Button("Reset scale")) {
+        s_Changed |= m_WindowScale != Kit::MenuScalePolicy::c_Default;
+        m_WindowScale = Kit::MenuScalePolicy::c_Default;
+    }
+    Kit::SameLineIfFits(Kit::StandardButtonWidth("Reset window size"));
+    if (ImGui::Button("Reset window size"))
+        m_MenuWindow.ResetSize();
+    return s_Changed;
+}
+
 void HitmanCoop::DrawSettingsTab() {
     bool s_Changed = false;
     const float s_Field = Kit::S(200.f);
@@ -1996,10 +2053,7 @@ void HitmanCoop::DrawSettingsTab() {
         s_Changed |= Kit::WrappedCheckbox("Copy my join code to the clipboard when it arrives", &m_AutoCopyCode);
     }
 
-    if (ImGui::CollapsingHeader(ICON_MD_TUNE " This window and NPCs")) {
-        ImGui::SetNextItemWidth(s_Field);
-        s_Changed |= ImGui::SliderFloat("Window text size", &m_WindowScale, 0.8f, 1.6f, "%.2fx");
-    }
+    s_Changed |= DrawMenuAppearance();
 
     if (ImGui::CollapsingHeader(ICON_MD_DESCRIPTION " Log (for bug reports)")) {
         static constexpr const char* c_Levels[] = { "Errors only", "Warnings", "Normal", "Verbose (for bug hunting)", "Everything (very large)" };
@@ -2539,4 +2593,6 @@ void HitmanCoop::OnDrawUI(bool p_HasFocus) {
 
     if (p_HasFocus && m_ShowWindow)
         DrawWindow(s_Status, s_InMission, s_Relay);
+    if (!p_HasFocus || !m_ShowWindow || m_Page != 3)
+        m_MenuZoomEdit.Cancel();
 }

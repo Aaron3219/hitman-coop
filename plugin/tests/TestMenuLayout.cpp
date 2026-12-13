@@ -4,6 +4,31 @@
 #include "MenuWindowState.h"
 #include "TestFramework.h"
 
+TEST(MenuZoom_OnlyCommitsCompletedEdits) {
+    Kit::MenuZoomEdit edit;
+    const auto zoom = Kit::MenuLayout(3840, 2160, 1.f).zoom;
+    float saved = 1.f;
+    edit.Preview(69);
+    CHECK(edit.Percent(zoom, saved) == 70);
+    CHECK(saved == 1.f);
+    edit.Cancel();
+    CHECK(edit.Percent(zoom, saved) == 100);
+    CHECK(!edit.Commit(zoom, saved));
+    edit.Preview(71);
+    CHECK(edit.Commit(zoom, saved));
+    CHECK(saved == 0.7f);
+    CHECK(!edit.Commit(zoom, saved));
+}
+
+TEST(MenuZoom_ViewingConstrainedSettingPreservesSavedPreference) {
+    Kit::MenuZoomEdit edit;
+    const auto zoom = Kit::MenuLayout(1920, 1080, 0.5f).zoom;
+    float saved = 0.5f;
+    CHECK(edit.Percent(zoom, saved) == 80);
+    CHECK(!edit.Commit(zoom, saved));
+    CHECK(saved == 0.5f);
+}
+
 TEST(MenuWindow_RestoresManualSizeAfterZoomAndViewportClamping) {
     Kit::MenuWindowState window;
     const Kit::MenuRect screen{ 100, 50, 3840, 2160 };

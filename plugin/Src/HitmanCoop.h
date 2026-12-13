@@ -301,6 +301,7 @@ private:
     void DrawChatTab(const coop::SessionStatus& p_Status);
     void DrawMissionTab(const coop::SessionStatus& p_Status);
     void DrawSettingsTab();
+    bool DrawMenuAppearance();
     void DrawHotkeysTab();
     void DrawAboutTab(const coop::SessionStatus& p_Status);
     void DrawHistory();
@@ -415,6 +416,7 @@ private:
     float m_OverlayScale = 1.f;
     float m_WindowScale = Kit::MenuScalePolicy::c_Default;
     Kit::MenuWindowState m_MenuWindow;
+    Kit::MenuZoomEdit m_MenuZoomEdit;
     int m_RadarRange = 1;     // 25, 50 or 100 m
     float m_RadarSize = 1.f;
     int m_MaxMarks = 1;

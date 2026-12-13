@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace Kit {
     struct MenuScalePolicy {
@@ -9,6 +10,13 @@ namespace Kit {
         static constexpr int c_MaxPercent = 200;
         static constexpr int c_Step = 5;
         static constexpr float c_Default = 1.f;
+        struct Preset {
+            const char* label;
+            int percent;
+        };
+        static constexpr Preset c_Presets[] = {
+            { "Compact", 50 }, { "Balanced", 70 }, { "Default", 100 }, { "Large", 125 }
+        };
         static constexpr float c_ReadableScale = 0.8f; // 12.8 px body at the 16 px design size.
 
         float display;
@@ -37,5 +45,33 @@ namespace Kit {
             const int s_Clamped = std::clamp(p_Percent, minPercent, maxPercent);
             return (s_Clamped + c_Step / 2) / c_Step * c_Step;
         }
+    };
+
+    // Keep an unfinished drag out of SaveSettings, including unrelated saves.
+    class MenuZoomEdit {
+    public:
+        void Preview(int p_Percent) { m_Draft = p_Percent; }
+        void Cancel() { m_Draft.reset(); }
+        bool Pending() const { return m_Draft.has_value(); }
+
+        int Percent(const MenuScalePolicy& p_Zoom, float p_Saved) const {
+            if (m_Draft)
+                return p_Zoom.Snap(*m_Draft);
+            return std::clamp(static_cast<int>(std::round(p_Saved * 100.f)), p_Zoom.minPercent, p_Zoom.maxPercent);
+        }
+
+        bool Commit(const MenuScalePolicy& p_Zoom, float& p_Saved) {
+            if (!m_Draft)
+                return false;
+            const float s_Value = Percent(p_Zoom, p_Saved) / 100.f;
+            Cancel();
+            if (s_Value == p_Saved)
+                return false;
+            p_Saved = s_Value;
+            return true;
+        }
+
+    private:
+        std::optional<int> m_Draft;
     };
 }
