@@ -24,9 +24,7 @@ namespace Kit {
     ImU32 Col(const ImVec4& p_Colour, float p_Alpha = 1.f);
 
     // ---- Scale and fonts -----------------------------------------------------------------------
-    // The window's scale (Settings), used by every size below.
-    void SetMenuLayout(const struct MenuLayout& p_Layout);
-    void ResetMenuLayout();
+    // Outside a menu scope use ImGui's current font and unscaled geometry.
     float FontPixels();
     float S(float p_Pixels); // p_Pixels at this scale
 

@@ -11,8 +11,6 @@
 
 namespace Kit {
 namespace {
-    float g_Scale = 1.f;
-    float g_FontPixels = 0.f;
     ImGuiStyle g_Saved;
     bool g_Pushed = false;
 
@@ -43,18 +41,15 @@ ImU32 Col(const ImVec4& p_Colour, float p_Alpha) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(p_Colour.x, p_Colour.y, p_Colour.z, p_Colour.w * std::clamp(p_Alpha, 0.f, 1.f)));
 }
 
-void SetMenuLayout(const MenuLayout& p_Layout) {
-    g_Scale = p_Layout.scale;
-    g_FontPixels = p_Layout.fontPixels;
+float FontPixels() {
+    const auto* s_Layout = ScopedMenuLayout::Current();
+    return s_Layout ? s_Layout->fontPixels : ImGui::GetFontSize();
 }
 
-void ResetMenuLayout() {
-    g_Scale = 1.f;
-    g_FontPixels = 0.f;
+float S(float p_Pixels) {
+    const auto* s_Layout = ScopedMenuLayout::Current();
+    return s_Layout ? p_Pixels * s_Layout->scale : p_Pixels;
 }
-
-float FontPixels() { return g_FontPixels > 0.f ? g_FontPixels : ImGui::GetFontSize(); }
-float S(float p_Pixels) { return p_Pixels * g_Scale; }
 
 ImFont* Font(Weight p_Weight) {
     switch (p_Weight) {

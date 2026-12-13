@@ -50,3 +50,26 @@ TEST(MenuLayout_PreservesFirstUseSizeAndMargins) {
     const Kit::MenuLayout small(1024, 720, 1.f);
     CHECK(small.initialWidth == 984 && small.initialHeight == 640);
 }
+
+TEST(MenuLayoutScope_RestoresAfterEarlyReturn) {
+    CHECK(Kit::ScopedMenuLayout::Current() == nullptr);
+    const auto draw = [](bool visible) {
+        const Kit::ScopedMenuLayout scope(Kit::MenuLayout(3840, 2160, 1.f));
+        if (!visible)
+            return Kit::ScopedMenuLayout::Current()->fontPixels;
+        return 0.f;
+    };
+    CHECK(draw(false) == 32.f);
+    CHECK(Kit::ScopedMenuLayout::Current() == nullptr);
+}
+
+TEST(MenuLayoutScope_RestoresNestedLayout) {
+    const Kit::ScopedMenuLayout outer(Kit::MenuLayout(1920, 1080, 1.f));
+    const auto* previous = Kit::ScopedMenuLayout::Current();
+    {
+        const Kit::ScopedMenuLayout inner(Kit::MenuLayout(3840, 2160, 1.f));
+        CHECK(Kit::ScopedMenuLayout::Current()->scale == 2.f);
+    }
+    CHECK(Kit::ScopedMenuLayout::Current() == previous);
+    CHECK(previous->scale == 1.f);
+}

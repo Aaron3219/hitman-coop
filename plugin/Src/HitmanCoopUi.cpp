@@ -2148,7 +2148,7 @@ void HitmanCoop::DrawHotkeysTab() {
 void HitmanCoop::DrawAboutTab(const coop::SessionStatus& p_Status) {
     Kit::PushFont(Kit::Weight::Black, 1.3f);
     ImGui::TextColored(c_Red, "HITMAN CO-OP %s", c_ModVersion);
-    ImGui::PopFont();
+    Kit::PopFont();
     ImGui::TextColored(c_Gold, ICON_MD_STAR " Created by %s", c_Author);
     ImGui::TextDisabled("Protocol %u, game %s, build for game %s.x", coop::kProtocolVersion, m_GameVersion.c_str(), c_GameTarget);
     ImGui::Spacing();
@@ -2286,7 +2286,7 @@ void HitmanCoop::DrawWindow(const coop::SessionStatus& p_Status, bool p_InMissio
     if (s_Layout.maxWidth <= 0.f || s_Layout.maxHeight <= 0.f)
         return;
 
-    Kit::SetMenuLayout(s_Layout);
+    const Kit::ScopedMenuLayout s_LayoutScope(s_Layout);
 
     // A good size the first time, never bigger than the screen, and always on it.
     ImGui::SetNextWindowSize(ImVec2(s_Layout.initialWidth, s_Layout.initialHeight), ImGuiCond_FirstUseEver);
@@ -2435,7 +2435,6 @@ void HitmanCoop::DrawWindow(const coop::SessionStatus& p_Status, bool p_InMissio
     ImGui::End();
     Kit::PopFont();
     Kit::PopTheme();
-    Kit::ResetMenuLayout();
 }
 
 void HitmanCoop::OnDrawUI(bool p_HasFocus) {

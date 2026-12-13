@@ -35,4 +35,25 @@ namespace Kit {
             initialHeight = std::clamp(std::min(c_DefaultHeight * scale, p_Height - c_InitialMarginY), minHeight, maxHeight);
         }
     };
+
+    // Own the layout so a temporary is safe for the entire drawing scope.
+    class ScopedMenuLayout {
+    public:
+        explicit ScopedMenuLayout(const MenuLayout& p_Layout) : m_Layout(p_Layout), m_Previous(g_Current) {
+            g_Current = &m_Layout;
+        }
+
+        ~ScopedMenuLayout() { g_Current = m_Previous; }
+        ScopedMenuLayout(const ScopedMenuLayout&) = delete;
+        ScopedMenuLayout& operator=(const ScopedMenuLayout&) = delete;
+        ScopedMenuLayout(ScopedMenuLayout&&) = delete;
+        ScopedMenuLayout& operator=(ScopedMenuLayout&&) = delete;
+
+        static const MenuLayout* Current() { return g_Current; }
+
+    private:
+        inline static thread_local const MenuLayout* g_Current = nullptr;
+        const MenuLayout m_Layout;
+        const MenuLayout* const m_Previous;
+    };
 }
