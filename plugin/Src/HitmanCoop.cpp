@@ -739,7 +739,16 @@ void HitmanCoop::LoadSettings() {
     m_ToastChat = GetSettingBool("notifications", "chat", true);
     m_ToastSeconds = std::clamp(static_cast<float>(GetSettingDouble("notifications", "seconds", 8.0)), 3.f, 20.f);
     m_OverlayScale = std::clamp(static_cast<float>(GetSettingDouble("general", "overlay_scale", 1.0)), 0.75f, 2.f);
-    m_WindowScale = Kit::MenuScalePolicy::Validate(static_cast<float>(GetSettingDouble("general", "window_scale", Kit::MenuScalePolicy::c_Default)));
+    const auto& s_Menu = Kit::MenuScalePolicy::c_Menu;
+    const auto& s_Text = Kit::MenuScalePolicy::c_Text;
+    m_WindowScale = s_Menu.Validate(static_cast<float>(GetSettingDouble("general", "window_scale", s_Menu.Value(100))));
+    m_MenuTextScale = s_Text.Validate(static_cast<float>(GetSettingDouble("general", "menu_text_scale", s_Text.Value(100))));
+    m_MenuWindow.Restore({
+        static_cast<float>(GetSettingDouble("window", "center_x", 0.5)),
+        static_cast<float>(GetSettingDouble("window", "center_y", 0.5)),
+        static_cast<float>(GetSettingDouble("window", "design_width", 0.0)),
+        static_cast<float>(GetSettingDouble("window", "design_height", 0.0))
+    });
     m_RadarRange = std::clamp(static_cast<int>(GetSettingInt("general", "radar_range", 1)), 0, 2);
     m_RadarSize = std::clamp(static_cast<float>(GetSettingDouble("general", "radar_size", 1.0)), 0.6f, 2.f);
     m_MaxMarks = std::clamp(static_cast<int>(GetSettingInt("marks", "per_player", 1)), 1, 3);
@@ -884,6 +893,7 @@ void HitmanCoop::SaveSettings() {
     SetSettingDouble("notifications", "seconds", m_ToastSeconds);
     SetSettingDouble("general", "overlay_scale", m_OverlayScale);
     SetSettingDouble("general", "window_scale", m_WindowScale);
+    SetSettingDouble("general", "menu_text_scale", m_MenuTextScale);
     SetSettingInt("general", "radar_range", m_RadarRange);
     SetSettingDouble("general", "radar_size", m_RadarSize);
     SetSettingInt("marks", "per_player", m_MaxMarks);

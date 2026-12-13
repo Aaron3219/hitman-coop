@@ -210,14 +210,18 @@ On Linux or the Steam Deck, extract `HitmanCoop-<version>-linux.tar.gz` and run
 The CO-OP window has pages for Play, Chat, Mission (stats, your co-op record, notification history),
 Settings, Controls and About (help and the bug report button).
 
-To resize the entire F2 menu, open **Settings > Menu appearance**. On a 4K display, try
-**Balanced (70%)** for a smaller window or **Compact (50%)** for the most space. **Default (100%)**
-keeps the original scale. You can also drag the slider to preview a size and release to apply it.
-The slider uses 5% steps. Available sizes depend on the display. Your saved preference returns
-when you switch back to a display that supports it.
+Open **Settings > Menu appearance** to adjust **Menu scale** (70–180%) and **Text size** (65–120%).
+Both sliders use 5% steps. Drag to preview, release to apply or press Escape to cancel.
+Choose **Compact (75%)**, **Default (100%)**, **Large (125%)** or **Extra large (150%)** for a quick
+menu adjustment that keeps your text preference.
 
-**Reset scale** returns to 100%. **Reset window size** restores the default dimensions for your
-current scale after a manual resize. Neither changes the in-game HUD.
+At 100% on both sliders the default window is 700 × 476 with 14 px body text at 1080p,
+or 1400 × 952 with 28 px body text at 4K. The menu scales with the game viewport. Extra
+ultrawide space does not enlarge it. Very small text triggers a warning.
+
+**Reset scales** returns both sliders to 100%. Dragging the window border changes the space
+available for content. The menu remembers its relative position and size across resolutions.
+**Reset window size** restores the default dimensions at the current scale. The HUD is independent.
 
 ## Playing over the internet
 

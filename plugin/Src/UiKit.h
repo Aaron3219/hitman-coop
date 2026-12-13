@@ -9,6 +9,8 @@
 #include <string>
 
 namespace Kit {
+    struct ScaleRange;
+    class MenuScaleEdit;
     // ---- Colours -------------------------------------------------------------------------------
     inline const ImVec4 c_Red(0.89f, 0.05f, 0.10f, 1.f);       // the signature red
     inline const ImVec4 c_RedDim(0.55f, 0.04f, 0.07f, 1.f);
@@ -50,14 +52,22 @@ namespace Kit {
     void Title(const char* p_Text, const char* p_Subtitle = nullptr);
     // A section heading: small bold spaced capitals, muted, a hairline under it.
     void Heading(const char* p_Text);
+    // Keep at least three lines visible and let the surrounding page scroll.
+    float LogHeight(float p_ReservedBelow = 0.f);
+    float ControlsTableHeight();
+    // Coloured status text, wrapped.
+    void StatusText(const ImVec4& p_Colour, const char* p_Format, ...) IM_FMTARGS(2);
     // Muted text, wrapped.
     void Caption(const char* p_Format, ...);
     // Body text, wrapped.
     void Body(const char* p_Format, ...);
 
     // ---- Controls ------------------------------------------------------------------------------
+    bool ScaleSlider(const char* p_Label, const ScaleRange& p_Range, MenuScaleEdit& p_Edit, float& p_Saved);
     void SameLineIfFits(float p_Width, float p_Gap = -1.f);
     float StandardButtonWidth(const char* p_Label);
+    // Set the next field width and move its label above it when needed.
+    std::string FieldLabel(const char* p_Label, float p_Width);
     bool WrappedSmallButton(const char* p_Label);
     bool WrappedCheckbox(const char* p_Label, bool* p_Value);
 

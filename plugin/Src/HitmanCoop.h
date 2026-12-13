@@ -414,9 +414,13 @@ private:
     bool m_ToastKillFeed = true, m_ToastChallenges = true, m_ToastAlerts = true, m_ToastChat = true;
     float m_ToastSeconds = 8.f;
     float m_OverlayScale = 1.f;
-    float m_WindowScale = Kit::MenuScalePolicy::c_Default;
+    float m_WindowScale = Kit::MenuScalePolicy::c_Menu.Value(100);
+    float m_MenuTextScale = Kit::MenuScalePolicy::c_Text.Value(100);
+    float m_LastMenuFontTarget = 0.f;
+    float m_LastMenuFontSize = 0.f;
     Kit::MenuWindowState m_MenuWindow;
-    Kit::MenuZoomEdit m_MenuZoomEdit;
+    Kit::MenuScaleEdit m_MenuZoomEdit;
+    Kit::MenuScaleEdit m_MenuTextEdit;
     int m_RadarRange = 1;     // 25, 50 or 100 m
     float m_RadarSize = 1.f;
     int m_MaxMarks = 1;

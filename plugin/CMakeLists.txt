@@ -71,6 +71,8 @@ if (COOP_BUILD_TESTS)
     add_executable(coop_script_tests
             ../core/tests/Main.cpp
             tests/TestMenuLayout.cpp
+            tests/TestMenuFonts.cpp
+            Src/UiKit.cpp
             tests/TestStandInItems.cpp
             tests/TestWorldScript.cpp
             tests/TestCrashGuards.cpp
@@ -96,4 +98,6 @@ if (COOP_BUILD_TESTS)
             Src/ActorMotionCode.cpp
     )
     target_include_directories(coop_script_tests PRIVATE Src ../core/tests)
+    # Use the same bundled ImGui as the plugin. Tests supply their own font provider.
+    target_link_libraries(coop_script_tests PRIVATE ZHMModSDK)
 endif ()

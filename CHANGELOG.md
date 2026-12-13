@@ -5,9 +5,11 @@ Both players always need the same version.
 
 ## Unreleased
 
-- The F2 menu now has zoom presets and a percentage slider under Settings > Menu appearance.
-  At 4K you can shrink the whole window to 50%. The default and existing scale settings stay the same.
-  Changing zoom resizes the window proportionally, and you can reset its size separately.
+- F2 now scales with the game viewport and remembers manual window sizing across resolutions.
+  Settings > Menu appearance offers menu scale (70–180%) and text size (65–120%) in 5% steps.
+  The new 100% defaults match the previous 70% menu and 125% text settings at 4K.
+  Saved multipliers within the new ranges are preserved. Menu controls and custom labels
+  use the same text scale when the SDK applies additional font multipliers.
 
 - Takedowns sync for both players. The partner's victim stood still through the takedown,
   then dropped and flung its ragdoll at the end. Several causes:

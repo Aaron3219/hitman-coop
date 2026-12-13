@@ -2,8 +2,6 @@
 #include "UiKit.h"
 #include "MenuLayout.h"
 
-#include <IModSDK.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -52,20 +50,16 @@ float S(float p_Pixels) {
     return s_Layout ? p_Pixels * s_Layout->scale : p_Pixels;
 }
 
-ImFont* Font(Weight p_Weight) {
-    switch (p_Weight) {
-        case Weight::Light: return SDK()->GetImGuiLightFont();
-        case Weight::Medium: return SDK()->GetImGuiMediumFont();
-        case Weight::Bold: return SDK()->GetImGuiBoldFont();
-        case Weight::Black: return SDK()->GetImGuiBlackFont();
-        default: return SDK()->GetImGuiRegularFont();
-    }
-}
-
 void PushFont(Weight p_Weight, float p_Size) {
     // PushFont applies ImGui's global factors, while draw-list text takes pixels directly.
     const auto& s_Style = ImGui::GetStyle();
-    ImGui::PushFont(Font(p_Weight), FontPixels() * p_Size / (s_Style.FontScaleMain * s_Style.FontScaleDpi));
+    ImFont* s_Font = Font(p_Weight);
+    float s_Factor = s_Style.FontScaleMain * s_Style.FontScaleDpi;
+#ifndef IMGUI_DISABLE_OBSOLETE_FUNCTIONS
+    // Both bundled SDKs also apply the legacy factors, including on the first frame.
+    s_Factor *= ImGui::GetIO().FontGlobalScale * (s_Font ? s_Font : ImGui::GetFont())->Scale;
+#endif
+    ImGui::PushFont(s_Font, FontPixels() * p_Size / s_Factor);
 }
 
 void PopFont() { ImGui::PopFont(); }
@@ -199,6 +193,52 @@ void Heading(const char* p_Text) {
     ImGui::Dummy(ImVec2(s_Width, S(4.f)));
 }
 
+// Use step indices for both keyboard and pointer input. Applying changes during
+// a drag would move the control under the pointer.
+bool ScaleSlider(const char* p_Label, const ScaleRange& p_Range, MenuScaleEdit& p_Edit, float& p_Saved) {
+    constexpr int s_Step = ScaleRange::c_Step;
+    const int s_Percent = p_Edit.Percent(p_Range, p_Saved);
+    int s_Index = p_Range.Snap(s_Percent) / s_Step;
+    const std::string s_Label = std::to_string(s_Percent) + "%%";
+    ImGui::SetNextItemWidth(S(240.f));
+    const bool s_Edited = ImGui::SliderInt(p_Label, &s_Index, p_Range.minPercent / s_Step, p_Range.maxPercent / s_Step,
+        s_Label.c_str(), ImGuiSliderFlags_NoInput);
+    // A click can confirm an exact step hidden by rounding. Keyboard focus alone
+    // must not snap an existing preference to the nearest step.
+    const bool s_ConfirmedStep = ImGui::IsItemActivated() && ImGui::IsItemClicked();
+    if (s_Edited || s_ConfirmedStep)
+        p_Edit.Preview(s_Index * s_Step);
+    if (ImGui::GetIO().AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape))
+        p_Edit.Cancel();
+    else if (ImGui::IsItemDeactivated())
+        return p_Edit.Commit(p_Range, p_Saved);
+    else if (!ImGui::IsItemActive())
+        p_Edit.Cancel();
+    return false;
+}
+
+float ControlsTableHeight() {
+    // Frozen header, group label and a compact binding with three stacked small buttons.
+    const float s_Row = ImGui::GetTextLineHeight() + 2.f * ImGui::GetStyle().CellPadding.y;
+    const float s_Minimum = 3.f * s_Row + 2.f * ImGui::GetTextLineHeightWithSpacing();
+    const float s_Footer = 2.f * ImGui::GetFrameHeightWithSpacing();
+    return std::max(s_Minimum, ImGui::GetContentRegionAvail().y - s_Footer);
+}
+
+float LogHeight(float p_ReservedBelow) {
+    const float s_Minimum = 3.f * ImGui::GetTextLineHeightWithSpacing() + 2.f * ImGui::GetStyle().WindowPadding.y;
+    return std::max(s_Minimum, ImGui::GetContentRegionAvail().y - p_ReservedBelow);
+}
+
+void StatusText(const ImVec4& p_Colour, const char* p_Format, ...) {
+    va_list s_Args;
+    va_start(s_Args, p_Format);
+    ImGui::PushStyleColor(ImGuiCol_Text, p_Colour);
+    ImGui::TextWrappedV(p_Format, s_Args);
+    ImGui::PopStyleColor();
+    va_end(s_Args);
+}
+
 void Caption(const char* p_Format, ...) {
     char s_Buffer[1024];
     va_list s_Args;
@@ -248,6 +288,16 @@ static std::string WrappedLabel(const char* p_Label, float p_Width) {
             ++s_Start;
     }
     return s_Label + "###" + p_Label;
+}
+
+std::string FieldLabel(const char* p_Label, float p_Width) {
+    const float s_Available = ImGui::GetContentRegionAvail().x;
+    const bool s_Stack = p_Width + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(p_Label).x > s_Available;
+    if (s_Stack)
+        ImGui::TextWrapped("%s", p_Label);
+    ImGui::SetNextItemWidth(std::min(p_Width, s_Available));
+    // Keep the widget ID stable when the user resizes the window.
+    return std::string(s_Stack ? "" : p_Label) + "###" + p_Label;
 }
 
 bool WrappedSmallButton(const char* p_Label) {
