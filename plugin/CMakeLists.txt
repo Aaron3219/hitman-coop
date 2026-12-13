@@ -75,6 +75,7 @@ if (COOP_BUILD_TESTS)
             Src/UiKit.cpp
             tests/TestStandInItems.cpp
             tests/TestWorldScript.cpp
+            tests/TestSceneKeys.cpp
             tests/TestCrashGuards.cpp
             tests/TestActorRegistry.cpp
             tests/TestFactoryLifetime.cpp

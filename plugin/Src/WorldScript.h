@@ -145,8 +145,17 @@ bool MightWatch(void* p_Object);
 void OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName, bool p_Input);
 bool BlocksReplay(void* p_Object, uint32_t p_Pin);
 void StartPeerVoice(void* p_Object, bool p_Narration);
+// The voice handle the partner's replayed line got here (-1 when unknown). A line whose handle then
+// changes was started again by this game's own scene, and its outputs are this game's.
+void TagPeerVoice(void* p_Object, int32_t p_Handle);
+// How a dialogue line's current voice handle is read (set once the handle's place is known).
+using LineHandleReader = int32_t (*)(void* p_Line);
+void SetLineHandleReader(LineHandleReader p_Reader);
 void StopPeerVoice(void* p_Object);
 bool PeerVoiceActive(void* p_Object);
+// This game's own scene started a dialogue line (its voice handle changed): true when the start is
+// ours to tell the partner, false when it takes over a line the partner's cue had started here.
+bool TellsLineStart(void* p_Object);
 bool BlocksPeerVoiceOutput(void* p_Object, uint32_t p_Pin);
 // Where a partner's line replayed here stands (for the logs): its start not seen yet, started,
 // or nothing (never replayed, ended, or the window passed).

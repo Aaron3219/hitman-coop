@@ -535,6 +535,7 @@ public:
         ZEntityRef entity;
         bool narration;
         int32_t handle = -1;
+        bool replayed = false; // a partner's cue started it here; the log tells whether it plays
     };
     std::unordered_map<uint64_t, VoiceEmitter> m_VoiceEmitters;
     uint32_t m_VoiceHandleOffset = 0;

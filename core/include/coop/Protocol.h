@@ -31,7 +31,9 @@ namespace coop {
 //     message for a paired victim).
 // 40: container animations identify the prop and retain the stored world-space pose.
 // 41: container poses can carry measured world-space hip, chest and head positions.
-constexpr uint32_t kProtocolVersion = 41;
+// 42-43: voice and story test builds using the container format from 40.
+// 44: name-based conversation keys with the container format from 41.
+constexpr uint32_t kProtocolVersion = 44;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;

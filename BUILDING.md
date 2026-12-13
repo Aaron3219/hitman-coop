@@ -245,10 +245,14 @@ own log lines (`log: ...`). `HitmanCoop-NetTest.exe host [--seconds N]` is a fak
 Each voice cue is logged under the category `voice` at log level debug: on the side that played
 the line, whether it was sent, with which speaker and how that speaker's binding resolved (`role,
 not cast`, `role, actor only in m_rActorProvider`, ...); on the other side, whether it was received,
-skipped (and why), dropped after 1.5 s (and what it waited for), or what the replayed `Start` did:
-the line's voice handle before and after, and whether its `OnStart` was seen (`playing`), not yet
-(`queued, or refused`) or came with its end at once (`culled or skipped`). Both halves can be run by
-one player:
+skipped (and why), dropped after 1.5 s (and what it waited for), or what the replayed `Start` did
+(the line's voice handle before and after), then whether the replay started (`plays here`) or not
+(`no start seen here`), and when this game's own scene started the same line too (`also started by
+this game's scene`: the line is this game's again). Distances are the speaking NPC's from our 47.
+A line's key is its place in the scene; inside IOI's generated conversation templates (root named
+`Conversation`, ids new in every content build) members count by name (`plugin/Src/SceneKeys.h`),
+so two games on different content builds (Steam and Epic, or two patch levels) still agree.
+Both halves can be run by one player:
 
 1. The side that starts the line: host a mission with the bot joined (it gets in sync on its
    own), start the line, then read `voice | our line <key> sent, speaker <id> (...)` in the log;

@@ -286,6 +286,70 @@ TEST(Script_APeerLineSaysWhetherItsStartAndEndWereSeen) {
     Clear();
 }
 
+// Both games run some scenes on their own (an interaction both replay): the partner's cue for a
+// line can land just before this game's scene starts the same line. This game's start then owns
+// the line again, so its scene gets the line's end and goes on.
+TEST(Script_ThisGamesOwnStartTakesOverAPartnersReplayedLine) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+
+    StartPeerVoice(&s_Line, false);
+    CHECK(BlocksPeerVoiceOutput(&s_Line, PinId("OnStart")));
+    CHECK(!TellsLineStart(&s_Line));
+    CHECK(!PeerVoiceActive(&s_Line));
+    CHECK(!BlocksPeerVoiceOutput(&s_Line, PinId("OnCompleted")));
+
+    CHECK(TellsLineStart(&s_Line));
+    Clear();
+}
+
+namespace {
+int32_t g_LineHandle = -1;
+int32_t ReadTestHandle(void*) { return g_LineHandle; }
+}
+
+// This game's own start gives the line a new voice handle before its outputs fire: the line's
+// outputs reach this game's scene from that moment, not a frame later.
+TEST(Script_ALineWithANewHandleIsThisGamesOwnAtOnce) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    SetLineHandleReader(&ReadTestHandle);
+
+    g_LineHandle = -1;
+    StartPeerVoice(&s_Line, false);
+    g_LineHandle = 3;
+    TagPeerVoice(&s_Line, 3);
+    CHECK(BlocksPeerVoiceOutput(&s_Line, PinId("OnStart")));
+
+    g_LineHandle = 4;
+    CHECK(!BlocksPeerVoiceOutput(&s_Line, PinId("OnStart")));
+    CHECK(!PeerVoiceActive(&s_Line));
+    CHECK(!BlocksPeerVoiceOutput(&s_Line, PinId("OnCompleted")));
+    // The poll that sees the new handle a frame later doesn't tell the partner about it.
+    CHECK(!TellsLineStart(&s_Line));
+    CHECK(TellsLineStart(&s_Line));
+
+    // A replay whose handle couldn't be read is held by its window alone.
+    StartPeerVoice(&s_Line, false);
+    TagPeerVoice(&s_Line, -1);
+    CHECK(BlocksPeerVoiceOutput(&s_Line, PinId("OnStart")));
+    StopPeerVoice(&s_Line);
+
+    SetLineHandleReader(nullptr);
+    Clear();
+}
+
+// A replay that never started is the partner's no longer: a start after its window is this game's.
+TEST(Script_AStartAfterAnUnstartedReplaysWindowIsTold) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    StartPeerVoice(&s_Line, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+    CHECK(TellsLineStart(&s_Line));
+    CHECK(TellsLineStart(&s_Line));
+    Clear();
+}
+
 TEST(Script_VoiceCueCarriesTheActorResolvedByTheSendingGame) {
     const VoiceCue s_Cue { { 27, PinId("OnStart") }, 0xA3B4D83CFE87D100 };
     VoiceCue s_Decoded;
