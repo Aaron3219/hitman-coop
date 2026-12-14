@@ -104,6 +104,62 @@ TEST(Script_PresenceRemainsSatisfiedAsEitherPlayerEntersAndLeaves) {
     CHECK(!s_Zone.TakeLocal(false));
 }
 
+TEST(Script_FootprintZonesStayLocalBesideSharedMissionZones) {
+    struct Parent {
+        int32_t externalSceneIndex;
+        int32_t entityIndex;
+    };
+    struct Entity {
+        std::string_view entityName;
+        Parent logicalParent { -1, -1 };
+    };
+    const std::array<Entity, 9> s_Entities {{
+        { "FX_Footsteps_01" }, { "FX_Footsteps" }, { "FX_Footprints" }, { "Investigation" },
+        { "Outside", { -1, 0 } },                  // Dartmoor, polled by ShouldDoFootsteps
+        { "VolumeTriggerCharacter 1", { -1, 0 } }, // writes Inside through OnTrue/OnFalse
+        { "VolumeTriggerCharacter", { -1, 1 } },
+        { "Include_Areas", { -1, 2 } },
+        { "Outside", { -1, 3 } },
+    }};
+    for (size_t i = 4; i < 8; ++i)
+        CHECK(MissionGraph::InFootprintGroup(s_Entities, s_Entities[i].logicalParent));
+    CHECK(!MissionGraph::InFootprintGroup(s_Entities, s_Entities[8].logicalParent));
+    CHECK(!MissionGraph::InFootprintGroup(s_Entities, s_Entities[0].logicalParent));
+    CHECK(!MissionGraph::InFootprintGroup(s_Entities, Parent { 0, 0 }));
+    CHECK(!MissionGraph::InFootprintGroup(s_Entities, Parent { -1, 9 }));
+}
+
+TEST(Script_DartmoorWindowStopsBothShoesEvenWithStaleOutdoorState) {
+    using MissionGraph::DartmoorFootprintUpdate;
+    MissionPresence::State s_Outside;
+    s_Outside.SetPeer(true);
+    s_Outside.TakeLocal(true);
+    CHECK(DartmoorFootprintUpdate(-0.48f, s_Outside.local, true, {}) == true);
+
+    // The local trigger missed the exit. Fernsby's office floor is at z=4.
+    CHECK(DartmoorFootprintUpdate(4.f, s_Outside.local, true, true) == false);
+    // A native write arriving after the climb must be corrected again.
+    CHECK(DartmoorFootprintUpdate(4.f, s_Outside.local, true, false) == false);
+    for (int i = 0; i < 50; ++i)
+        CHECK(!DartmoorFootprintUpdate(4.f, s_Outside.local, false, false).has_value());
+    // The flag was already cleared, but the walking operation still needs refreshing.
+    CHECK(DartmoorFootprintUpdate(4.f, false, false, true) == false);
+
+    s_Outside.TakeLocal(false);
+    CHECK(s_Outside.Active());
+    CHECK(DartmoorFootprintUpdate(0.f, s_Outside.local, true, true) == false);
+    s_Outside.TakeLocal(true);
+    CHECK(DartmoorFootprintUpdate(-0.48f, s_Outside.local, false, false) == true);
+    CHECK(!DartmoorFootprintUpdate(-0.48f, true, true, true).has_value());
+}
+
+TEST(Script_DartmoorUnknownTriggerNeverEnablesFootprints) {
+    using MissionGraph::DartmoorFootprintUpdate;
+    CHECK(DartmoorFootprintUpdate(4.f, {}, true, {}) == false);
+    CHECK(!DartmoorFootprintUpdate(0.f, {}, false, false).has_value());
+    CHECK(!DartmoorFootprintUpdate(0.f, {}, true, {}).has_value());
+}
+
 TEST(Script_ConversationStartsWithoutWaitingForNearbyPromptState) {
     int s_Prompt, s_Speaker;
     SetHero(0, 0, 0, &s_Prompt);

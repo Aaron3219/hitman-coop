@@ -242,6 +242,7 @@ void SdkWorld::LetGoOfScene() {
     WorldScript::Clear();
     MissionPresence::ClearScene();
     m_Presence.clear();
+    m_Footprints = {};
     m_PendingPresence.clear();
     m_PresenceSynced = false;
     m_ScriptRefs.clear();
@@ -7243,6 +7244,7 @@ void SdkWorld::FindDoors() {
     m_ItemKeys.clear();
     m_SceneItemKeys.clear();
 
+    const bool s_BulldogScene = m_Scene.scene.ends_with("/scene_bulldog.entity");
     const STypeID* s_Single = (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5SingleDoor2"));
     const STypeID* s_Double = (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5DoubleDoor2"));
     const STypeID* s_BodyContainer = BodyStorage::Available() ? (*Globals::TypeRegistry)->GetTypeID(ZString("ZHM5BodyContainer")) : nullptr;
@@ -7365,6 +7367,7 @@ void SdkWorld::FindDoors() {
     m_MissionFlags.clear();
     MissionPresence::ClearScene();
     m_Presence.clear();
+    m_Footprints = {};
     m_BodyContainers.clear();
 
     if (Globals::HM5ActionManager) {
@@ -7606,6 +7609,29 @@ void SdkWorld::FindDoors() {
         };
 
         const bool s_Dartmoor = p_Placement.parentBlueprint == MissionGraph::c_DartmoorScenario;
+        // Resolve siblings in the same instance even when the template's logical
+        // parent names and pin connections are unavailable during the scene scan.
+        if ((s_Dartmoor || s_BulldogScene) && p_Placement.member == MissionGraph::c_DartmoorShoeFlag && s_HasType(p_Ref, s_Value)) {
+            const auto s_Sibling = [&](uint64_t p_Member) {
+                return TemplateMember(p_Placement.parent, p_Placement.parentFactory, p_Placement.parentBlueprint, p_Member);
+            };
+            const auto s_Ground = s_Sibling(MissionGraph::c_DartmoorFootprintZone);
+            const auto s_Moving = s_Sibling(MissionGraph::c_DartmoorMovingSteps);
+            if (s_Dartmoor || (s_HasType(s_Ground, s_Volume) && s_HasType(s_Moving, s_StoryGate))) {
+                m_Footprints.shoeFlag = p_Ref;
+                s_PrivateObjects.insert(p_Ref.m_pObj);
+                if (s_Condition && s_HasType(s_Ground, s_Volume)) {
+                    m_Footprints.ground = s_Ground.QueryInterface(s_Condition);
+                    if (m_Footprints.ground)
+                        s_PrivatePredicates.insert(m_Footprints.ground);
+                }
+                if (s_HasType(s_Moving, s_StoryGate)) {
+                    m_Footprints.movingSteps = s_Moving;
+                    s_PrivateObjects.insert(s_Moving.m_pObj);
+                }
+            }
+        }
+
         if (s_Dartmoor) {
             s_WatchStates(MissionGraph::c_DartmoorStates);
             if (p_Placement.member == MissionGraph::c_DartmoorFoyerReply || p_Placement.member == MissionGraph::c_DartmoorInvestigatorReply)
@@ -7868,6 +7894,9 @@ void SdkWorld::FindDoors() {
                 s_Node.forwardsInput = s_Nested->inputPinForwardings.size() != 0;
             if (s_Condition)
                 s_Node.condition = s_Node.ref.QueryInterface(s_Condition);
+            // A partner standing in mud must not keep our shoe decals enabled indoors.
+            if (s_Node.condition && MissionGraph::InFootprintGroup(s_Template.subEntities, s_Template.subEntities[i].logicalParent))
+                s_PrivatePredicates.insert(s_Node.condition);
             const auto s_Direct = s_Values.find(s_Node.ref.m_pObj);
             s_Node.value = s_Direct != s_Values.end() && !s_Direct->second.stage;
             if (s_LocalPresentation.contains(s_Node.ref.m_pObj) || s_PrivateObjects.contains(s_Node.ref.m_pObj) ||
@@ -8159,6 +8188,15 @@ void SdkWorld::FindDoors() {
     }
 
     std::erase_if(m_Presence, [&](const auto& p_Binding) { return s_PrivatePredicates.contains(p_Binding.second.condition); });
+
+    if (s_BulldogScene || m_Footprints.shoeFlag) {
+        // Validate the native getter without publishing the volume to the peer.
+        if (!MissionPresence::Register(m_Footprints.ground, MissionPresence::Kind::Volume))
+            m_Footprints.ground = nullptr;
+        const bool s_Found = m_Footprints.shoeFlag && m_Footprints.ground && m_Footprints.movingSteps;
+        CoopLog::Fmt(s_Found ? coop::LogLevel::Info : coop::LogLevel::Warn, "footprints",
+            "Dartmoor: ground=%d shoe flag=%d moving steps=%d", !!m_Footprints.ground, !!m_Footprints.shoeFlag, !!m_Footprints.movingSteps);
+    }
 
     for (auto& [s_Key, s_Door] : m_Doors)
         s_Door.known = ReadDoorOpen(s_Door.ref, s_Door.open);
@@ -9624,8 +9662,10 @@ void SdkWorld::UpdateScriptSync() {
     if (s_Have && !m_DoorsFound)
         FindDoors();
 
-    if (s_Have && m_DoorsFound)
+    if (s_Have && m_DoorsFound) {
         UpdateMissionPresence();
+        UpdateFootprints(s_Local.pos.z);
+    }
 
     if (m_PresenceSynced && m_VoiceHandleOffset) {
         for (auto& [s_Key, s_Voice] : m_VoiceEmitters) {
@@ -9696,6 +9736,48 @@ void SdkWorld::UpdateScriptSync() {
         BlackBox::Note("script", "sent %s of %016llx to partner", WorldScript::PinName(s_Fired.pin).c_str(),
             static_cast<unsigned long long>(s_Fired.key));
     }
+}
+
+void SdkWorld::UpdateFootprints(float p_FeetZ) {
+    auto& s_Fx = m_Footprints;
+    if (!s_Fx.shoeFlag)
+        return;
+
+    const auto s_Flag = ReadScriptBool(s_Fx.shoeFlag, "m_bValue");
+    if (!s_Flag) {
+        CoopLog::Fmt(coop::LogLevel::Warn, "footprints", "Dartmoor: unreadable shoe flag");
+        s_Fx.shoeFlag = {};
+        return;
+    }
+    std::optional<bool> s_Ground;
+    if (s_Fx.ground)
+        s_Ground = MissionPresence::ReadLocal(s_Fx.ground, MissionPresence::Kind::Volume);
+    const auto s_Allowed = MissionGraph::DartmoorFootprintUpdate(p_FeetZ, s_Ground, *s_Flag, s_Fx.lastAllowed);
+    if (!s_Allowed)
+        return;
+
+    // Both shoes and the delayed prints after stopping use bIsOutside. The walking
+    // path also caches it in a second operation, which can miss the same transition.
+    if (s_Flag != s_Allowed) {
+        SignalMissionPin(s_Fx.shoeFlag, WorldScript::PinId(*s_Allowed ? "SetTrue" : "SetFalse"), {}, true);
+        if (ReadScriptBool(s_Fx.shoeFlag, "m_bValue") != s_Allowed)
+            s_Fx.shoeFlag.SetProperty("m_bValue", *s_Allowed);
+        const bool s_Applied = ReadScriptBool(s_Fx.shoeFlag, "m_bValue") == s_Allowed;
+        if (!s_Fx.reported || !s_Applied) {
+            CoopLog::Fmt(s_Applied ? coop::LogLevel::Info : coop::LogLevel::Warn, "footprints",
+                "Dartmoor: shoe flag %d -> %d, applied=%d", *s_Flag, *s_Allowed, s_Applied);
+            s_Fx.reported = true;
+        }
+        if (!s_Applied) {
+            s_Fx.shoeFlag = {};
+            return;
+        }
+    }
+    const bool s_Refreshed = s_Fx.movingSteps && SignalMissionPin(s_Fx.movingSteps, WorldScript::PinId("ForceUpdateValue"), {}, true);
+    if (s_Fx.lastAllowed != s_Allowed)
+        CoopLog::Fmt(coop::LogLevel::Debug, "footprints", "feet z=%.2f ground=%d prints=%d refreshed=%d",
+            p_FeetZ, s_Ground ? int(*s_Ground) : -1, *s_Allowed, s_Refreshed);
+    s_Fx.lastAllowed = s_Allowed;
 }
 
 void SdkWorld::UpdateMissionPresence() {

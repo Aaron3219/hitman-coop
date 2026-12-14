@@ -5,6 +5,9 @@ Both players always need the same version.
 
 ## Unreleased
 
+- Footprint triggers use the local player's position. In Dartmoor, climbing into
+  the manor clears the shoe effect for both walking and stopping.
+
 - F2 now scales with the game viewport and remembers manual window sizing across resolutions.
   Settings > Menu appearance offers menu scale (70–180%) and text size (65–120%) in 5% steps.
   The new 100% defaults match the previous 70% menu and 125% text settings at 4K.

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -12,6 +14,18 @@
 namespace MissionGraph {
 
 enum class Flow { Other, Action, Relay, Predicate, LocalPresentation };
+
+// Footprint effects use ordinary character volumes. Dartmoor polls Outside through
+// ShouldDoFootsteps. Hawke's Bay wires OnTrue/OnFalse straight to a flag. Check the
+// effect group so mission volumes with the same names can still be shared.
+inline bool InFootprintGroup(const auto& p_Entities, const auto& p_Parent) {
+    if (p_Parent.externalSceneIndex != -1 || p_Parent.entityIndex < 0 ||
+        static_cast<size_t>(p_Parent.entityIndex) >= p_Entities.size())
+        return false;
+
+    const std::string_view s_Group = p_Entities[p_Parent.entityIndex].entityName;
+    return s_Group == "FX_Footsteps" || s_Group == "FX_Footsteps_01" || s_Group == "FX_Footprints";
+}
 
 constexpr bool FollowsOutcome(Flow p_From, Flow p_To, bool p_PrivateFrom, bool p_PrivateTo, bool p_Completed) {
     return p_To != Flow::LocalPresentation && !p_PrivateTo &&
@@ -137,6 +151,23 @@ inline constexpr uint64_t c_StateEntity = 0x101C483D6AC6D733;
 inline constexpr uint64_t c_StateSetTemplate = 0x00C854B2D821C680;
 inline constexpr uint64_t c_StateSetProxy = 0xD6ED03FEB3794C79;
 inline constexpr uint64_t c_DartmoorScenario = 0x0061ABD80908FB2A;
+// FX_Footsteps_01. The shoe flag starts true and ShouldDoFootsteps normally
+// updates it on an edge. Walking also depends on a cached operation.
+inline constexpr uint64_t c_DartmoorFootprintZone = 0xFB0D807A9416C6CF;
+inline constexpr uint64_t c_DartmoorShoeFlag = 0x6654C5DE57959FF9;
+inline constexpr uint64_t c_DartmoorMovingSteps = 0x5B54011148F06629;
+
+// In scenario_bulldog the highest of Outside's five boxes ends at z=0.6844.
+// BuildingsHeight starts at z=1.5067. Above that gap we can reject even a stale
+// trigger after a vault. Below it only the local native trigger can enable prints.
+constexpr std::optional<bool> DartmoorFootprintUpdate(float p_FeetZ, std::optional<bool> p_LocalGround,
+    bool p_ShoeFlag, std::optional<bool> p_LastAllowed) {
+    const auto s_Allowed = p_FeetZ >= 1.5f ? std::optional(false) : p_LocalGround;
+    if (s_Allowed == p_ShoeFlag && s_Allowed == p_LastAllowed)
+        return std::nullopt;
+    return s_Allowed;
+}
+
 // Set after the foyer greeting or the investigator's next approach, respectively.
 inline constexpr uint64_t c_DartmoorFoyerReply = 0x2B4D67A758DBEFAD;
 inline constexpr uint64_t c_DartmoorInvestigatorReply = 0xC5AE958822A064D9;

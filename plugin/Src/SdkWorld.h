@@ -603,6 +603,13 @@ public:
     std::vector<std::pair<uint64_t, bool>> m_PendingPresence;
     bool m_PresenceSynced = false;
     void UpdateMissionPresence();
+    struct FootprintEffects {
+        void* ground = nullptr;
+        ZEntityRef shoeFlag, movingSteps;
+        std::optional<bool> lastAllowed;
+        bool reported = false;
+    } m_Footprints;
+    void UpdateFootprints(float p_FeetZ);
     struct PendingMissionAction {
         double until = 0.0;
         double retryAt = 0.0;
