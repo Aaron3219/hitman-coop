@@ -339,6 +339,9 @@ public:
     bool m_DoorsFound = false;
     double m_DoorsSearchAt = 0.0;
     void FindDoors();
+    // Once per scene scan: how the running game shows the conversation templates around the dialogue
+    // lines (for the name-keyed conversation lines, SceneKeys::KeyedByName).
+    void LogConversationTemplates() const;
     void CollectDoorChanges(std::vector<coop::ItemChange>& p_Out);
     void ApplyPeerDoor(const coop::ItemChange& p_Change);
     struct ScenePlacement {

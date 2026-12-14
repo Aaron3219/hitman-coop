@@ -7286,6 +7286,180 @@ uint64_t MemberHop(uint64_t p_Instance, const STemplateEntityBlueprint* p_Templa
 }
 }
 
+void SdkWorld::LogConversationTemplates() const {
+    // The dialogue line template (DialogLine, a TBLU id like the factory's m_ridResource): each
+    // instance is a member of a conversation template. Its speaking entity is member 'DialogLine'.
+    constexpr uint64_t c_DialogLineTemplate = 0x00DE2ABB239AEA06;
+    constexpr uint64_t c_DialogLineSpeaker = 0x342D3F1994B78C4E;
+    // Raw places in the game's structures (SDK layout), read under a guard: a wrong place on this
+    // game build shows in the log instead of crashing. Faults caught here are not crashes.
+    constexpr size_t c_BlueprintAt = 0x1A0, c_SubsAt = 0x08, c_SubSize = sizeof(STemplateBlueprintSubEntity);
+    constexpr size_t c_IdAt = 0x28, c_NameAt = 0x38, c_MaxMembers = 4096;
+    constexpr int c_MaxFaults = 8;
+    static_assert(offsetof(STemplateEntityBlueprint, subEntities) == c_SubsAt);
+    static_assert(offsetof(STemplateBlueprintSubEntity, entityId) == c_IdAt && offsetof(STemplateBlueprintSubEntity, entityName) == c_NameAt);
+    const BlackBox::Guarded s_Guarded("logging how the game shows the conversation templates");
+
+    LARGE_INTEGER s_Start, s_End, s_Freq;
+    QueryPerformanceCounter(&s_Start);
+    int s_Faults = 0;
+    // Reads p_Size bytes at p_Base + p_Offset; never from a null base, and no more after a few faults.
+    const auto s_Read = [&](const void* p_Base, size_t p_Offset, void* p_To, size_t p_Size) {
+        if (!p_Base || s_Faults >= c_MaxFaults)
+            return false;
+        if (CopyGuarded(static_cast<const uint8_t*>(p_Base) + p_Offset, p_To, p_Size))
+            return true;
+        ++s_Faults;
+        return false;
+    };
+    const auto s_Name = [&](const uint8_t* p_String) -> std::string {
+        uint32_t s_Length = 0;
+        const char* s_Chars = nullptr;
+        if (!s_Read(p_String, 0, &s_Length, 4) || !s_Read(p_String, 8, &s_Chars, 8))
+            return "<unreadable>";
+        s_Length &= 0x3FFFFFFF;
+        if (!s_Length)
+            return "";
+        char s_Text[97] {};
+        const size_t s_Take = std::min<size_t>(s_Length, 96);
+        if (!s_Read(s_Chars, 0, s_Text, s_Take))
+            return "<unreadable chars, length " + std::to_string(s_Length) + ">";
+        return std::string(s_Text, s_Take);
+    };
+
+    struct Count {
+        size_t lines = 0, noParent = 0, template_ = 0, aspect = 0, other = 0, noData = 0, badSubs = 0, rootOut = 0, conversation = 0,
+            otherRoot = 0, memberMissing = 0, memberNoName = 0, byName = 0, productionByName = 0;
+    } s_Count;
+    std::unordered_set<std::string> s_SampledOutcomes;
+    std::map<std::string, size_t> s_RootNames;
+    std::vector<std::string> s_Samples;
+    void* const s_SdkVtbl = Globals::ZTemplateEntityBlueprintFactory_vtbl;
+    void* s_BrickVtbl = nullptr;
+    ForEachScenePart([&](const ZEntityRef& p_Part, uint64_t) {
+        if (const auto* s_Factory = p_Part.GetBlueprintFactory(); s_Factory && !s_BrickVtbl)
+            s_Read(s_Factory, 0, &s_BrickVtbl, 8);
+    });
+
+    ForEachSceneEntity([&](uint64_t p_Key, const ZEntityRef&, const ScenePlacement& p_Placement) {
+        if (!p_Placement.blueprint || p_Placement.blueprint->m_ridResource.GetID() != c_DialogLineTemplate)
+            return;
+        ++s_Count.lines;
+        auto* s_Parent = p_Placement.parentFactory;
+        if (!s_Parent) {
+            ++s_Count.noParent;
+            return;
+        }
+
+        // What the keys actually do: the member part MemberHop takes here, by name or by id.
+        if (MemberHop(0, TemplateOf(s_Parent), p_Placement.member) != SceneKeys::Hop(0, p_Placement.member))
+            ++s_Count.productionByName;
+
+        void* s_Vtbl = nullptr;
+        s_Read(s_Parent, 0, &s_Vtbl, 8);
+        const bool s_Template = s_Vtbl && s_Vtbl == s_SdkVtbl;
+        const bool s_Aspect = s_Parent->IsAspectEntityBlueprintFactory();
+        ++(s_Template ? s_Count.template_ : s_Aspect ? s_Count.aspect : s_Count.other);
+
+        const uint8_t* s_Blueprint = nullptr;
+        int32_t s_Root = -1;
+        const uint8_t* s_SubsBegin = nullptr;
+        const uint8_t* s_SubsEnd = nullptr;
+        size_t s_Subs = 0;
+        const int64_t s_Live = s_Parent->GetSubEntitiesCount();
+        std::string s_Outcome, s_RootName = "-", s_MemberName = "-";
+
+        if (!s_Template)
+            s_Outcome = s_Aspect ? "aspect" : "not a template";
+        else if (!s_Read(s_Parent, c_BlueprintAt, &s_Blueprint, 8) || !s_Blueprint ||
+            !s_Read(s_Blueprint, 4, &s_Root, 4) || !s_Read(s_Blueprint, c_SubsAt, &s_SubsBegin, 8) || !s_Read(s_Blueprint, c_SubsAt + 8, &s_SubsEnd, 8)) {
+            s_Outcome = "no blueprint data";
+            ++s_Count.noData;
+        }
+        else if (s_SubsEnd < s_SubsBegin || (s_SubsEnd - s_SubsBegin) % c_SubSize ||
+            (s_Subs = static_cast<size_t>(s_SubsEnd - s_SubsBegin) / c_SubSize) == 0 || s_Subs > c_MaxMembers || static_cast<int64_t>(s_Subs) != s_Live) {
+            s_Outcome = "members not as the game counts";
+            ++s_Count.badSubs;
+        }
+        else if (s_Root < 0 || static_cast<size_t>(s_Root) >= s_Subs) {
+            s_Outcome = "root out of range";
+            ++s_Count.rootOut;
+        }
+        else {
+            s_RootName = s_Name(s_SubsBegin + static_cast<size_t>(s_Root) * c_SubSize + c_NameAt);
+            ++s_RootNames[s_RootName];
+            if (!SceneKeys::KeyedByName(s_RootName)) {
+                s_Outcome = "other root";
+                ++s_Count.otherRoot;
+            }
+            else {
+                ++s_Count.conversation;
+                bool s_Found = false;
+                for (size_t i = 0; i < s_Subs && !s_Found; ++i) {
+                    uint64_t s_Id = 0;
+                    if (!s_Read(s_SubsBegin, i * c_SubSize + c_IdAt, &s_Id, 8))
+                        break;
+                    if (s_Id != p_Placement.member)
+                        continue;
+                    s_Found = true;
+                    s_MemberName = s_Name(s_SubsBegin + i * c_SubSize + c_NameAt);
+                }
+                if (!s_Found) {
+                    s_Outcome = "member not found";
+                    ++s_Count.memberMissing;
+                }
+                else if (s_MemberName.empty() || s_MemberName.front() == '<') {
+                    s_Outcome = "member without a readable name";
+                    ++s_Count.memberNoName;
+                }
+                else {
+                    s_Outcome = "keyed by name";
+                    ++s_Count.byName;
+                }
+            }
+        }
+
+        // One sample per outcome: what the line's voice key is, and the raw words around the
+        // blueprint pointer (a moved field shows up there on another game build).
+        if (s_Samples.size() < 12 && s_SampledOutcomes.insert(s_Outcome).second) {
+            char s_Text[768];
+            std::snprintf(s_Text, sizeof(s_Text),
+                "sample (%s): voice key %016llx, conversation %016llx, vtable %p (aspect %d), TemplateOf %s, blueprint %p, root %d of %zu "
+                "members (%lld bytes; the game counts %lld), root '%s', member %016llx '%s'",
+                s_Outcome.c_str(), static_cast<unsigned long long>(SceneKeys::WatchKey(SceneKeys::Hop(p_Key, c_DialogLineSpeaker))),
+                static_cast<unsigned long long>(p_Placement.parentBlueprint), s_Vtbl, s_Aspect ? 1 : 0, TemplateOf(s_Parent) ? "found" : "null",
+                static_cast<const void*>(s_Blueprint), s_Root, s_Subs, static_cast<long long>(s_SubsEnd - s_SubsBegin), static_cast<long long>(s_Live),
+                s_RootName.c_str(), static_cast<unsigned long long>(p_Placement.member), s_MemberName.c_str());
+            s_Samples.emplace_back(s_Text);
+            std::string s_Raw = "sample words at +0x180..+0x1d8:";
+            for (size_t s_At = 0x180; s_At < 0x1E0; s_At += 8) {
+                uint64_t s_Word = 0;
+                char s_Hex[24];
+                std::snprintf(s_Hex, sizeof(s_Hex), s_Read(s_Parent, s_At, &s_Word, 8) ? " %llx" : " ?", static_cast<unsigned long long>(s_Word));
+                s_Raw += s_Hex;
+            }
+            s_Samples.push_back(std::move(s_Raw));
+        }
+    });
+
+    QueryPerformanceCounter(&s_End);
+    QueryPerformanceFrequency(&s_Freq);
+    std::string s_Roots;
+    for (const auto& [s_RootText, s_N] : s_RootNames)
+        if (s_Roots.size() < 300)
+            s_Roots += (s_Roots.empty() ? "" : ", ") + ("'" + s_RootText + "' " + std::to_string(s_N));
+    CoopLog::Fmt(coop::LogLevel::Info, "keys",
+        "dialogue lines in templates: %zu (no parent %zu); keyed by name %zu by the keys, %zu by this check; parent is a template %zu, "
+        "aspect %zu, other %zu (SDK template vtable %p, brick vtable %p); no blueprint data %zu, members not as the game counts %zu, "
+        "root out of range %zu; root 'Conversation' %zu, other root %zu (%s); member not found %zu, member without a readable name %zu; "
+        "%d reads faulted; %lld ms",
+        s_Count.lines, s_Count.noParent, s_Count.productionByName, s_Count.byName, s_Count.template_, s_Count.aspect, s_Count.other, s_SdkVtbl,
+        s_BrickVtbl, s_Count.noData, s_Count.badSubs, s_Count.rootOut, s_Count.conversation, s_Count.otherRoot, s_Roots.c_str(),
+        s_Count.memberMissing, s_Count.memberNoName, s_Faults, static_cast<long long>((s_End.QuadPart - s_Start.QuadPart) * 1000 / s_Freq.QuadPart));
+    for (const auto& s_Sample : s_Samples)
+        CoopLog::Fmt(coop::LogLevel::Info, "keys", "%s", s_Sample.c_str());
+}
+
 void SdkWorld::ForEachSceneEntity(const std::function<void(uint64_t, const ZEntityRef&, const ScenePlacement&)>& p_Do) const {
     ForEachScenePart([&](const ZEntityRef& p_Part, uint64_t p_Key) { ForEachEntityInPart(p_Part, p_Key, p_Do); });
 }
@@ -8585,6 +8759,8 @@ void SdkWorld::FindDoors() {
 
     QueryPerformanceCounter(&s_End);
     QueryPerformanceFrequency(&s_Freq);
+
+    LogConversationTemplates();
 
     if (m_Trace)
         m_Trace("doors: " + std::to_string(m_Doors.size()) + " found, and " + std::to_string(m_ItemKeys.size()) + " of " +
