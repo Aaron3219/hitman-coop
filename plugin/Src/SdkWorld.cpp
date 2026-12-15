@@ -1541,6 +1541,7 @@ void* NpcAnimatorOf(ZActor* p_Actor) {
 }
 
 void BonesToPose(const std::vector<PoseHook::Bone>& p_Bones, coop::Pose& p_Out) {
+    p_Out.joints.reset();
     p_Out.rotations.resize(p_Bones.size());
 
     for (size_t i = 0; i < p_Bones.size(); ++i) {
@@ -5913,6 +5914,10 @@ void SdkWorld::CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<
     }
 }
 
+namespace {
+bool ReadContainerPose(const ZActor* p_Actor, size_t p_Count, std::vector<PoseHook::Bone>& p_Bones, coop::Pose& p_Pose);
+}
+
 void SdkWorld::CollectStoredBodies(coop::BodyUpdates& p_Out) {
     for (const auto& [s_Key, s_Container] : m_BodyContainers) {
         BodyStorage::Contents s_Contents;
@@ -5952,6 +5957,17 @@ void SdkWorld::CollectStoredBodies(coop::BodyUpdates& p_Out) {
             const auto& s_Last = s_Body.latestPose;
             p_Out.changes.push_back({ s_Body.handling.Latest(),
                 s_Last.change.container == s_Key ? s_Last.pose : coop::Pose {} });
+            // The final pose can be newer than the last 32 ms motion sample.
+            if (s_Last.change.container == s_Key && s_Stored.m_pInterfaceRef->m_bEnabled &&
+                ReadContainerPose(s_Stored.m_pInterfaceRef, s_Last.pose.rotations.size(), m_BodyPoseScratch, m_LoosePoseScratch))
+                std::swap(p_Out.changes.back().pose, m_LoosePoseScratch);
+            auto& s_Final = p_Out.changes.back().pose;
+            coop::BodyJoints s_Joints;
+            if (s_Final.rotations.size() >= 2 && s_Stored.m_pInterfaceRef->m_bEnabled &&
+                BodyStorage::WorldJoints(s_Stored.m_pInterfaceRef, s_Joints))
+                s_Final.joints = s_Joints;
+            CoopLog::Fmt(coop::LogLevel::Debug, "body", "%016llx stored source: native joints %d, hip %.3f %.3f %.3f",
+                static_cast<unsigned long long>(s_Id), int(s_Final.joints.has_value()), s_Joints.hip.x, s_Joints.hip.y, s_Joints.hip.z);
         }
     }
 }
@@ -5977,6 +5993,19 @@ bool ReadBodyPose(const std::vector<PoseHook::Bone>& p_Bones, coop::Pose& p_Pose
     }
     return true;
 }
+
+bool ReadContainerPose(const ZActor* p_Actor, size_t p_Count, std::vector<PoseHook::Bone>& p_Bones, coop::Pose& p_Pose) {
+    if (!p_Actor || p_Count < 2 || p_Count > coop::kMaxPoseBones)
+        return false;
+    const auto* s_Mesh = p_Actor->m_pGeomLinkedEntityInterface.m_pInterfaceRef;
+    p_Bones.resize(p_Count);
+    if (!PoseHook::LinkedBodyPose(s_Mesh, p_Count, p_Bones.data(), p_Count) || !ReadBodyPose(p_Bones, p_Pose))
+        return false;
+    const auto s_Root = coop::PoseRootInWorld(SdkWorld::ToTransform(s_Mesh->GetObjectToWorldMatrix()), p_Pose);
+    p_Pose.rootPos = s_Root.pos;
+    p_Pose.rotations.front() = s_Root.rot;
+    return coop::Length(s_Root.pos) <= 100000.f;
+}
 }
 
 void SdkWorld::CollectWorldBody(Body& p_Body, void* p_Animator, const coop::BodyChange& p_Change, coop::BodyUpdates& p_Out) {
@@ -5985,6 +6014,12 @@ void SdkWorld::CollectWorldBody(Body& p_Body, void* p_Animator, const coop::Body
         ReadBodyPose(m_BodyPoseScratch, m_LoosePoseScratch, true)) {
         p_Body.latestPose.change = p_Change;
         std::swap(p_Body.latestPose.pose, m_LoosePoseScratch);
+        if (p_Change.container && ReadContainerPose(p_Body.actor, p_Body.latestPose.pose.rotations.size(),
+                m_BodyPoseScratch, m_LoosePoseScratch))
+            std::swap(p_Body.latestPose.pose, m_LoosePoseScratch);
+        coop::BodyJoints s_Joints;
+        if (p_Change.container && BodyStorage::WorldJoints(p_Body.actor, s_Joints))
+            p_Body.latestPose.pose.joints = s_Joints;
     }
     const bool s_HavePose = !p_Body.latestPose.pose.rotations.empty();
     const bool s_UsePhysicsPosition = p_Change.overEdge && s_HavePose && GetTickCount64() - p_Body.capturedAt > 150 &&
@@ -6148,7 +6183,8 @@ void SdkWorld::PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame
         return;
 
     const auto& s_Change = p_Frame.change;
-    const auto s_Anchor = coop::ContainerAnchor(p_Frame);
+    // Keep the source actor's clip origin. The slot offset belongs to the skeleton.
+    const auto& s_Anchor = s_Change.xf;
     if (!s_Change.Stored()) {
         HoldBody(s_Change.id, s_Actor, s_Anchor, true);
         const auto s_Bin = m_BodyContainers.find(s_Change.container);
@@ -6158,6 +6194,34 @@ void SdkWorld::PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame
 
     if (p_Frame.pose.rotations.size() < 2)
         return;
+    // Measure the previous evaluated frame BEFORE moving the actor for this one.
+    // The animation worker can skip a submitted pose or evaluate it more than once.
+    void* s_Animator = PoseHook::BodyAnimator(s_Actor);
+    if (s_Animator != p_Body.posedAnimator) {
+        ClearPresentedBody(p_Body);
+        p_Body.posedAnimator = s_Animator;
+    }
+    bool s_Updated = false;
+    if (s_Animator && p_Frame.pose.joints) {
+        const auto s_Last = PoseHook::TakeEvaluatedPlacement(s_Animator);
+        coop::BodyJoints s_Actual;
+        if (s_Last && BodyStorage::WorldJoints(s_Actor, s_Actual)) {
+            const auto s_Adjusted = s_Last->Adjust(s_Actual);
+            s_Updated = coop::Distance(s_Adjusted, p_Body.jointCorrection) > 0.001f;
+            p_Body.jointCorrection = s_Adjusted;
+            if (m_Now >= p_Body.nextJointReport) {
+                CoopLog::Fmt(coop::LogLevel::Debug, "body",
+                    "%016llx %s joint error cm: hip %.1f chest %.1f head %.1f, correction %.1f",
+                    static_cast<unsigned long long>(s_Change.id), s_Change.Stored() ? "stored" : "moving",
+                    100.f * coop::Distance(s_Last->target.hip, s_Actual.hip),
+                    100.f * coop::Distance(s_Last->target.chest, s_Actual.chest),
+                    100.f * coop::Distance(s_Last->target.head, s_Actual.head), 100.f * coop::Length(s_Adjusted));
+                p_Body.nextJointReport = m_Now + (s_Change.Stored() ? 5.0 : 0.5);
+            }
+        }
+    }
+    else
+        p_Body.jointCorrection = {};
     ZEntityRef s_Ref;
     s_Actor->GetID(s_Ref);
     auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>();
@@ -6178,11 +6242,6 @@ void SdkWorld::PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame
         ActorMotion::Place(s_Spatial, s_Actor, ToMatrix(s_Anchor));
     if (p_Start && !s_Spatial->m_bVisible)
         s_Ref.SetProperty("m_bVisible", true);
-    void* s_Animator = PoseHook::BodyAnimator(s_Actor);
-    if (s_Animator != p_Body.posedAnimator) {
-        ClearPresentedBody(p_Body);
-        p_Body.posedAnimator = s_Animator;
-    }
     if (!s_Animator)
         return;
 
@@ -6190,16 +6249,56 @@ void SdkWorld::PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame
     // linked geometry after placement, including when a disguise swaps the mesh.
     const auto* s_Geometry = s_Actor->m_pGeomLinkedEntityInterface.m_pInterfaceRef;
     const auto s_Model = ToTransform((s_Geometry ? s_Geometry : s_Spatial)->GetObjectToWorldMatrix());
-    if (!p_Start && s_Change.Stored() && p_Body.posedModel &&
+    const auto s_Close = [](const coop::Transform& a, const coop::Transform& b) {
+        return coop::Distance(a.pos, b.pos) < 0.002f && coop::AngleBetween(a.rot, b.rot) < 0.003f;
+    };
+    // A linked pose is from a completed job. Only trust its root if bone 1
+    // matches the last submission, never an old drag pose or a replacement rig.
+    PoseHook::Bone s_Read[2];
+    if (!p_Frame.pose.joints && p_Body.posedModel && PoseHook::LinkedBodyPose(s_Geometry, p_Frame.pose.rotations.size(), s_Read, 2)) {
+        const auto s_Joint = [](const PoseHook::Bone& b) -> coop::Transform {
+            return { { b.pos[0], b.pos[1], b.pos[2] }, coop::Normalize({ b.rot[0], b.rot[1], b.rot[2], b.rot[3] }) };
+        };
+        const auto s_Seen = s_Joint(s_Read[0]);
+        if (s_Close(s_Joint(s_Read[1]), p_Body.submittedHip) && coop::Length(s_Seen.pos) < 5.f &&
+            std::isfinite(coop::Dot(s_Seen.rot, s_Seen.rot))) {
+            if (s_Close(s_Seen, p_Body.submittedRoot)) {
+                s_Updated = p_Body.evaluatedRoot.has_value();
+                p_Body.evaluatedRoot.reset();
+            }
+            else if (!p_Body.evaluatedRoot || !s_Close(s_Seen, *p_Body.evaluatedRoot)) {
+                s_Updated = true;
+                p_Body.evaluatedRoot = s_Seen;
+            }
+        }
+    }
+    if (!p_Start && !s_Updated && s_Change.Stored() && p_Body.posedModel &&
         coop::Distance(s_Model.pos, p_Body.posedModel->pos) < 0.001f &&
         coop::AngleBetween(s_Model.rot, p_Body.posedModel->rot) < 0.001f)
         return;
 
     const auto s_Root = coop::ContainerModelRoot(p_Frame.pose, s_Model);
+    coop::Transform s_Hip { p_Frame.pose.pelvisPos, p_Frame.pose.rotations[1] };
+    std::optional<coop::BodyPlacement> s_Placement;
+    if (p_Frame.pose.joints) {
+        p_Body.evaluatedRoot.reset();
+        s_Placement = coop::BodyPlacement { *p_Frame.pose.joints, p_Body.jointCorrection };
+        s_Hip = coop::ContainerPelvis(p_Frame.pose, { p_Frame.pose.rootPos, p_Frame.pose.rotations.front() });
+        s_Hip.pos = s_Hip.pos + coop::Rotate(coop::Conjugate(p_Frame.pose.rotations.front()), p_Body.jointCorrection);
+    }
+    else if (p_Body.evaluatedRoot) {
+        const auto& s_Seen = *p_Body.evaluatedRoot;
+        s_Hip = coop::ContainerPelvis(p_Frame.pose, { s_Model.pos + coop::Rotate(s_Model.rot, s_Seen.pos),
+            coop::Normalize(coop::Multiply(s_Model.rot, s_Seen.rot)) });
+    }
     PoseToBones(p_Frame.pose, m_BodyPoseScratch);
     m_BodyPoseScratch.front() = { { s_Root.rot.x, s_Root.rot.y, s_Root.rot.z, s_Root.rot.w },
         { s_Root.pos.x, s_Root.pos.y, s_Root.pos.z, 0.f } };
-    PoseHook::SetBodyPose(s_Animator, std::nullopt, m_BodyPoseScratch);
+    m_BodyPoseScratch[1] = { { s_Hip.rot.x, s_Hip.rot.y, s_Hip.rot.z, s_Hip.rot.w },
+        { s_Hip.pos.x, s_Hip.pos.y, s_Hip.pos.z, 0.f } };
+    PoseHook::SetBodyPose(s_Animator, std::nullopt, m_BodyPoseScratch, false, s_Placement);
+    p_Body.submittedRoot = s_Root;
+    p_Body.submittedHip = s_Hip;
     p_Body.posedModel = s_Model;
     if (p_Start && s_Change.Stored())
         CoopLog::Fmt(coop::LogLevel::Debug, "body", "%016llx stored: proxy %.2f %.2f %.2f, model %.2f %.2f %.2f, local root %.2f %.2f %.2f",
@@ -6227,6 +6326,9 @@ void SdkWorld::ClearPresentedBody(Body& p_Body) {
         PoseHook::ClearBodyPose(p_Body.posedAnimator);
     p_Body.posedAnimator = nullptr;
     p_Body.posedModel.reset();
+    p_Body.evaluatedRoot.reset();
+    p_Body.jointCorrection = {};
+    p_Body.nextJointReport = 0.0;
 }
 
 void SdkWorld::RetryPeerBodies() {

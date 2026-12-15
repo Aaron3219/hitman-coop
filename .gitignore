@@ -1,7 +1,8 @@
 /_deps/
 /_build
 /_build-3280/
-/_dist/
+/_dist/*
+!/_dist/Build-Setup.ps1
 /core/build*/
 /ref/
 /local/

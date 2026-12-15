@@ -55,6 +55,7 @@ std::atomic<int> g_BodyWorldLayout { 0 };
 struct BodyPlayback {
     std::vector<PoseHook::Bone> bones;
     std::optional<PoseHook::Pin> pin;
+    std::optional<coop::BodyPlacement> requested, evaluated;
     uint64_t releasedAt = 0;
 };
 constexpr uint64_t c_ReleaseBlendMs = 180;
@@ -561,7 +562,7 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
     if (s_Playback == g_BodyPlayback.end())
         return;
 
-    const auto& s_Body = s_Playback->second;
+    auto& s_Body = s_Playback->second;
     float s_Weight = 1.f;
     if (s_Body.releasedAt) {
         s_Weight -= static_cast<float>(GetTickCount64() - s_Body.releasedAt) / static_cast<float>(c_ReleaseBlendMs);
@@ -596,6 +597,7 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
             for (int j = 0; j < 3; ++j)
                 s_To.pos[j] = s_Weight == 1.f ? s_From.pos[j] : std::lerp(s_To.pos[j], s_From.pos[j], s_Weight);
     }
+    s_Body.evaluated = s_Body.requested;
 }
 
 void Update(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, uint64_t p_A5, uint64_t p_A6, uint64_t p_A7) {
@@ -850,7 +852,42 @@ bool PoseHook::TakeLooseBodyPose(void* p_Animator, const coop::Vec3& p_Near, uin
     return true;
 }
 
-void PoseHook::SetBodyPose(void* p_Animator, const std::optional<coop::Transform>& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release) {
+bool PoseHook::LinkedBodyPose(const void* p_Geometry, size_t p_Count, Bone* p_Out, size_t p_Copy) noexcept {
+    if (!p_Geometry || !p_Out || p_Copy < 2 || p_Copy > p_Count || p_Count >= 1024)
+        return false;
+    // ZGetHeroBonePositionEntity uses ZLinkedEntity's indexed bone lookup
+    // (slot 126). Verify its ready bit and pose field before reading either.
+    constexpr uint8_t c_Lookup[] { 0xF6, 0x81, 0x14, 0x03, 0, 0, 1, 0x74, 0x2B,
+        0x4C, 0x8B, 0x89, 0x28, 0x02, 0, 0, 0x4D, 0x85, 0xC9 };
+    __try {
+        const auto* s_Mesh = static_cast<const uint8_t*>(p_Geometry);
+        const auto* s_Table = *reinterpret_cast<const uint8_t* const* const*>(s_Mesh);
+        if (!s_Table || !s_Table[126] || std::memcmp(s_Table[126] + 0x19, c_Lookup, sizeof(c_Lookup)) ||
+            !(s_Mesh[0x314] & 1))
+            return false;
+        const auto* s_Pose = *reinterpret_cast<const uint8_t* const*>(s_Mesh + 0x228);
+        Bone* s_Bones = nullptr;
+        uint32_t s_Count = 0;
+        if (!ReadablePose(s_Pose, s_Bones, s_Count) || s_Count != p_Count)
+            return false;
+        std::memcpy(p_Out, s_Bones, p_Copy * sizeof(Bone));
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+std::optional<coop::BodyPlacement> PoseHook::TakeEvaluatedPlacement(void* p_Animator) {
+    std::lock_guard s_Lock(g_BodyMutex);
+    auto s_It = g_BodyPlayback.find(p_Animator);
+    if (s_It == g_BodyPlayback.end())
+        return {};
+    return std::exchange(s_It->second.evaluated, std::nullopt);
+}
+
+void PoseHook::SetBodyPose(void* p_Animator, const std::optional<coop::Transform>& p_Frame, const std::vector<Bone>& p_Pose,
+    bool p_Release, std::optional<coop::BodyPlacement> p_Placement) {
     if (!p_Animator || p_Pose.size() < 2)
         return;
 
@@ -867,6 +904,9 @@ void PoseHook::SetBodyPose(void* p_Animator, const std::optional<coop::Transform
         BodyBucket(p_Animator).fetch_add(1, std::memory_order_relaxed);
     auto& s_Body = s_Entry->second;
     s_Body.bones = p_Pose;
+    s_Body.requested = p_Placement;
+    if (!p_Placement)
+        s_Body.evaluated.reset();
     s_Body.pin = p_Frame ? std::optional(MakePin(p_Animator, *p_Frame)) : std::nullopt;
     s_Body.releasedAt = p_Release ? s_Now : 0;
 }

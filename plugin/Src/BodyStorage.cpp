@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include <Glacier/ZActor.h>
+#include <Glacier/ZLinkedEntity.h>
 #include <Glacier/ZPhysics.h>
 
 namespace {
@@ -499,6 +500,36 @@ bool TranslateParts(const ZRagdollHandler* p_Handler, const RagdollPlacement& p_
     }
 }
 
+}
+
+bool BodyStorage::WorldJoints(const ZActor* p_Actor, coop::BodyJoints& p_Out) noexcept {
+    // Same ID lookup and world matrix query as ZGetHeroBonePositionEntity.
+    // Verify both calls (ID to rig index, index to matrix) before invoking it.
+    constexpr uint8_t c_Lookup[] { 0xFF, 0x93, 0xE8, 0x02, 0, 0, 0x48, 0x8B, 0xD6, 0x48, 0x8B, 0xCF,
+        0x44, 0x8B, 0xC0, 0xFF, 0x93, 0xF0, 0x03, 0, 0 };
+    using Query = SMatrix43* (*)(const ZLinkedEntity*, SMatrix43*, BoneId_Enum);
+    __try {
+        const auto* s_Mesh = p_Actor ? p_Actor->m_pGeomLinkedEntityInterface.m_pInterfaceRef : nullptr;
+        if (!s_Mesh)
+            return false;
+        const auto* s_Method = (*reinterpret_cast<const uint8_t* const* const*>(s_Mesh))[96];
+        if (!s_Method || std::memcmp(s_Method + 27, c_Lookup, sizeof(c_Lookup)) != 0)
+            return false;
+        const auto s_Query = reinterpret_cast<Query>(s_Method);
+        const BoneId_Enum s_Ids[] { BoneId_Enum::PELVIS, BoneId_Enum::SPINE_2, BoneId_Enum::HEAD };
+        coop::Vec3* s_Points[] { &p_Out.hip, &p_Out.chest, &p_Out.head };
+        for (int i = 0; i < 3; ++i) {
+            alignas(16) SMatrix43 s_World;
+            if (s_Query(s_Mesh, &s_World, s_Ids[i]) != &s_World)
+                return false;
+            *s_Points[i] = { s_World.Trans.x, s_World.Trans.y, s_World.Trans.z };
+        }
+        const auto s_At = s_Mesh->GetObjectToWorldMatrix().Trans;
+        return p_Out.Valid({ s_At.x, s_At.y, s_At.z });
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 bool BodyStorage::Available() {

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "coop/Math.h"
+#include "coop/BodyHandling.h"
 
 // Copies skeleton poses between characters, so the partner's stand-in moves exactly like the
 // partner's 47: walking, running, crouching, subduing, killing, climbing, anything.
@@ -94,8 +95,12 @@ bool BodyPose(void* p_Animator, const void* p_RigAnimator, int32_t p_GripBone, c
 // Local ragdolls are sampled independently of 47, including while they are being let go.
 void WatchLooseBodies(std::vector<void*>& p_Animators);
 bool TakeLooseBodyPose(void* p_Animator, const coop::Vec3& p_Near, uint64_t& p_LastCapture, std::vector<Bone>& p_Out);
+// The linked geometry's evaluated local pose, after the animator returned.
+bool LinkedBodyPose(const void* p_Geometry, size_t p_Count, Bone* p_Out, size_t p_Copy) noexcept;
 // A pose already expressed in the rendered model's space needs no world pin.
-void SetBodyPose(void* p_Animator, const std::optional<coop::Transform>& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release = false);
+void SetBodyPose(void* p_Animator, const std::optional<coop::Transform>& p_Frame, const std::vector<Bone>& p_Pose,
+    bool p_Release = false, std::optional<coop::BodyPlacement> p_Placement = {});
+std::optional<coop::BodyPlacement> TakeEvaluatedPlacement(void* p_Animator);
 void ClearBodyPose(void* p_Animator);
 void ClearBodyPoses();
 // Capture the visible root cheaply for actors outside the full-pose budget.

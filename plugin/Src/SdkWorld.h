@@ -365,6 +365,10 @@ public:
         double stillSince = -1.0;
         void* posedAnimator = nullptr;
         std::optional<coop::Transform> posedModel;
+        coop::Transform submittedRoot, submittedHip;
+        std::optional<coop::Transform> evaluatedRoot;
+        coop::Vec3 jointCorrection;
+        double nextJointReport = 0.0;
         bool authored = false;
         bool pairedFall = false;
         // What it wears: 47 taking its clothes changes it (the partner is told, see BodyOutfit).

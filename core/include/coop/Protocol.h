@@ -30,7 +30,8 @@ namespace coop {
 // 39: each pair is numbered, and its end carries the outcome (no separate knock-out or death
 //     message for a paired victim).
 // 40: container animations identify the prop and retain the stored world-space pose.
-constexpr uint32_t kProtocolVersion = 40;
+// 41: container poses can carry measured world-space hip, chest and head positions.
+constexpr uint32_t kProtocolVersion = 41;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;

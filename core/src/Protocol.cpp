@@ -550,8 +550,20 @@ bool MsgNpcPose::Read(ByteReader& r) {
     return true;
 }
 
-static void WritePose(ByteWriter& w, const Pose& pose) {
-    for (const Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
+static void WritePose(ByteWriter& w, const Pose& pose, const Vec3* origin = nullptr) {
+    // Four relative millimetre vectors fit the same 24 bytes as two float vectors.
+    const bool measured = origin && pose.joints && pose.rotations.size() >= 2 &&
+        pose.joints->Valid(*origin) && Distance(pose.rootPos, *origin) < 10.f && Distance(pose.rootPos, pose.joints->hip) < 10.f;
+    if (origin)
+        w.Bool(measured);
+    if (measured) {
+        for (auto point : { pose.rootPos, pose.joints->hip, pose.joints->chest, pose.joints->head }) {
+            const auto delta = (point - *origin) * 1000.f;
+            for (float value : { delta.x, delta.y, delta.z })
+                w.I16(static_cast<int16_t>(std::lround(value)));
+        }
+    }
+    else for (const Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
         w.F32(s_Pos->x);
         w.F32(s_Pos->y);
         w.F32(s_Pos->z);
@@ -564,8 +576,23 @@ static void WritePose(ByteWriter& w, const Pose& pose) {
         w.U32(PackQuat(pose.rotations[i]));
 }
 
-static bool ReadPose(ByteReader& r, Pose& pose, bool p_WorldRoot = false) {
-    for (Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
+static bool ReadPose(ByteReader& r, Pose& pose, bool p_WorldRoot = false, const Vec3* origin = nullptr) {
+    pose.joints.reset();
+    bool measured = false;
+    if (origin && !r.Bool(measured))
+        return false;
+    if (measured) {
+        auto& joints = pose.joints.emplace();
+        for (auto* point : { &pose.rootPos, &joints.hip, &joints.chest, &joints.head }) {
+            int16_t x, y, z;
+            if (!r.I16(x) || !r.I16(y) || !r.I16(z))
+                return false;
+            *point = *origin + Vec3 { x * .001f, y * .001f, z * .001f };
+        }
+        if (!joints.Valid(*origin) || Distance(pose.rootPos, *origin) > 10.f || Distance(pose.rootPos, joints.hip) > 10.f)
+            return r.Fail();
+    }
+    else for (Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
         if (!r.F32(s_Pos->x) || !r.F32(s_Pos->y) || !r.F32(s_Pos->z))
             return false;
 
@@ -595,6 +622,11 @@ static bool ReadPose(ByteReader& r, Pose& pose, bool p_WorldRoot = false) {
         s_Rot = UnpackQuat(s_Packed);
     }
 
+    if (measured) {
+        if (s_Count < 2)
+            return r.Fail();
+        pose.pelvisPos = Rotate(Conjugate(pose.rotations.front()), pose.joints->hip - pose.rootPos);
+    }
     return true;
 }
 
@@ -782,7 +814,7 @@ void MsgBody::Write(ByteWriter& w) const {
     if (change.phase == BodyPhase::Hidden || change.phase == BodyPhase::Dumping)
         w.U64(change.container);
     if (change.WorldPose())
-        WritePose(w, pose);
+        WritePose(w, pose, change.container ? &change.xf.pos : nullptr);
     else if (change.Held() && update == Motion) {
         w.Bool(atGrip);
         WritePose(w, pose);
@@ -817,7 +849,8 @@ bool MsgBody::Read(ByteReader& r) {
     if (change.closing && (!change.container || change.phase != BodyPhase::Dumping))
         return r.Fail();
     if (change.WorldPose())
-        return ReadPose(r, pose, true) && pose.rotations.size() != 1 && (update != Motion || !pose.rotations.empty());
+        return ReadPose(r, pose, true, change.container ? &change.xf.pos : nullptr) &&
+            pose.rotations.size() != 1 && (update != Motion || !pose.rotations.empty());
     if (change.Held() && update == Motion)
         return r.Bool(atGrip) && ReadPose(r, pose) && pose.rotations.size() != 1 && (!atGrip || !pose.rotations.empty());
     return true;

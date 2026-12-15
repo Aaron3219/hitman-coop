@@ -5,13 +5,13 @@ Both players always need the same version.
 
 ## Unreleased
 
-- Wardrobe and chest playback keeps the NPC's hip movement and positions the
-  skeleton relative to the visible model, including after an outfit change.
+- Wardrobe and chest playback compares the NPC's hip, chest and head positions
+  on both PCs and corrects a shared offset during playback and after storage.
 
 - Neither agent can push, pull or kick the other through a window or over
   a ledge. Those prompts remain available for NPCs.
 
-- Both players need network protocol 40. Wardrobes and chests receive the
+- Both players need network protocol 41. Wardrobes and chests receive the
   NPC's animation in world space, including the final pose on reconnect.
   The watching player keeps the occupant in the container's inventory and
   the game clears the marker at the old location.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include "coop/Math.h"
 
 #include <Glacier/ZEntity.h>
 
@@ -23,6 +24,7 @@ bool Store(const TEntityRef<ZActor>& p_Body, const ZEntityRef& p_Ref, void* p_Co
 void AnimateContainer(void* p_Container, bool p_Start);
 bool Closing(const void* p_Container);
 bool IsHidden(const ZActor* p_Body);
+bool WorldJoints(const ZActor* p_Actor, coop::BodyJoints& p_Out) noexcept;
 enum class Action { Drag, Container, OverEdge };
 // The native disposal movement owns the target after dragging gives it up.
 bool GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body, Action& p_Action, void** p_Container = nullptr);

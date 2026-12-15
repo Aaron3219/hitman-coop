@@ -92,22 +92,39 @@ private:
     bool m_ConfirmedHidden = false;
 };
 
-// Move just the interaction proxy under the hips. The clip origin can remain at
-// the door throughout the animation. Preserve it and the pelvis curve for playback.
-inline Transform ContainerAnchor(const BodyFrame& p_Frame) {
-    const auto& s_Pose = p_Frame.pose;
-    if (!p_Frame.change.container || s_Pose.rotations.size() < 2)
-        return p_Frame.change.xf;
-    const auto s_Rotation = s_Pose.rotations.front();
-    return { s_Pose.rootPos + Rotate(s_Rotation, { s_Pose.pelvisPos.x, s_Pose.pelvisPos.y, 0.f }), s_Rotation };
-}
-
 // Bone 0 is absolute on the wire. Express it in the linked mesh's space once.
 // Bone 1 stays relative to bone 0, even when the mesh is still at the drag position.
 inline Transform ContainerModelRoot(const Pose& p_Pose, const Transform& p_Model) {
     const auto s_Inverse = Conjugate(p_Model.rot);
     return { Rotate(s_Inverse, p_Pose.rootPos - p_Model.pos), Normalize(Multiply(s_Inverse, p_Pose.rotations.front())) };
 }
+
+// If the game replaced the root after the pose job, put the hip in that root's
+// frame. Work from the original sample on every tick so corrections never add up.
+inline Transform ContainerPelvis(const Pose& p_Pose, const Transform& p_WorldRoot) {
+    const auto s_Inverse = Conjugate(p_WorldRoot.rot);
+    const auto s_Hip = p_Pose.joints ? p_Pose.joints->hip : p_Pose.rootPos + Rotate(p_Pose.rotations.front(), p_Pose.pelvisPos);
+    return { Rotate(s_Inverse, s_Hip - p_WorldRoot.pos),
+        Normalize(Multiply(s_Inverse, Multiply(p_Pose.rotations.front(), p_Pose.rotations[1]))) };
+}
+
+// Correct a shared displacement, never stretch a limb or chase a different
+// animation frame. Keep the correction paired with the pose that was evaluated.
+struct BodyPlacement {
+    BodyJoints target;
+    Vec3 correction;
+
+    Vec3 Adjust(const BodyJoints& actual) const {
+        const auto hip = target.hip - actual.hip;
+        const auto chest = target.chest - actual.chest;
+        const auto head = target.head - actual.head;
+        if (Distance(hip, chest) > 0.12f || Distance(hip, head) > 0.12f)
+            return correction;
+        const auto error = (hip + chest + head) * (1.f / 3.f);
+        const auto next = correction + error;
+        return Length(error) > 0.01f && Length(next) <= 4.f ? next : correction;
+    }
+};
 
 // Compare to the last published pose, so slow movement accumulates while small
 // solver fluctuations can come to rest.

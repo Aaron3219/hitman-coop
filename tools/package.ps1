@@ -12,6 +12,10 @@
 param(
     [string]$Version = "",
     [string]$OutDir = (Join-Path $PSScriptRoot "..\_dist"),
+    # For local builds, stop after producing the self-contained Windows installer.
+    [switch]$SetupOnly,
+    [string]$Python = "python",
+    [string]$SymbolDir = "",
     # Leaves the 3.280 build out (a quick build of the current one only).
     [switch]$No3280,
     # Where the mod's updater downloads this version's files from (see plugin/Src/Updater.h).
@@ -45,6 +49,9 @@ function Read-Text([string]$Path) { [System.Text.Encoding]::ASCII.GetString([Sys
 foreach ($B in $Builds) {
     $B.ModDll = Join-Path $Root "$($B.BuildDir)\install\mods\HitmanCoop.dll"
     $B.Built = Join-Path $Root "$($B.BuildDir)\plugin\RelWithDebInfo\HitmanCoop.dll"
+    if (-not (Test-Path -LiteralPath $B.Built)) {
+        $B.Built = Join-Path $Root "$($B.BuildDir)\plugin\HitmanCoop.dll"
+    }
     $B.SdkRoot = Join-Path $Root $B.Sdk
 
     if (-not (Test-Path $B.ModDll)) { throw "The game $($B.Game) build isn't installed at $($B.ModDll). Build and install $($B.BuildDir) first (see BUILDING.md)." }
@@ -115,9 +122,10 @@ foreach ($B in $Builds) {
     # so a report can be looked into long after the build folder has moved on.
     $Pdb = [System.IO.Path]::ChangeExtension($B.Built, ".pdb")
     if (-not (Test-Path $Pdb)) { throw "No symbol file for the $($B.Game) build: $Pdb" }
-    & python -I (Join-Path $Root "tools\symbolize.py") $B.Built $Pdb --export (Join-Path $Files "mods\HitmanCoop.sym")
+    & $Python -I (Join-Path $Root "tools\symbolize.py") $B.Built $Pdb --export (Join-Path $Files "mods\HitmanCoop.sym")
     if ($LASTEXITCODE -ne 0) { throw "Could not write HitmanCoop.sym for the $($B.Game) build" }
-    $Keep = Join-Path $Root "_dist\symbols\$Version\game-$($B.Game)"
+    if (-not $SymbolDir) { $SymbolDir = Join-Path $Root "_dist\symbols\$Version" }
+    $Keep = Join-Path $SymbolDir "game-$($B.Game)"
     New-Item -ItemType Directory -Force $Keep | Out-Null
     Copy-Item $B.Built, $Pdb $Keep -Force
 }
@@ -151,7 +159,7 @@ $Sums = foreach ($Item in Get-ChildItem $Stage -Recurse -File | Where-Object { $
 # next to it) and once with every file inside it (the one-file download).
 $SetupSrc = Join-Path $Root "installer\setup"
 $Icon = Join-Path $SetupSrc "setup.ico"
-if (-not (Test-Path $Icon)) { & python (Join-Path $SetupSrc "make_icon.py") $Icon }
+if (-not (Test-Path $Icon)) { & $Python (Join-Path $SetupSrc "make_icon.py") $Icon }
 $Csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $FxDir = Split-Path $Csc
 $SetupVersion = [regex]::Match((Get-Content (Join-Path $SetupSrc "Setup.cs") -Raw), 'const string Version = "([^"]+)"').Groups[1].Value
@@ -166,6 +174,13 @@ function Build-Setup([string]$Out, [string[]]$Extra) {
         "/r:$FxDir\System.Web.Extensions.dll" @Extra @Sources
     if ($LASTEXITCODE -ne 0) { throw "Building $Out failed." }
     Sign-File $Out
+}
+
+if ($SetupOnly) {
+    $Payload = Join-Path $OutDir "payload.zip"
+    Compress-Archive -Path "$Stage\*" -DestinationPath $Payload
+    Build-Setup (Join-Path $OutDir "Setup.exe") @("/resource:$Payload,payload.zip")
+    return
 }
 
 Build-Setup (Join-Path $Stage "HitmanCoop-Setup.exe") @()

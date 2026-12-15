@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace coop {
@@ -77,12 +78,22 @@ inline Transform Lerp(const Transform& a, const Transform& b, float t) {
     return { Lerp(a.pos, b.pos, t), Nlerp(a.rot, b.rot, t) };
 }
 
+struct BodyJoints {
+    Vec3 hip, chest, head;
+
+    bool Valid(Vec3 origin) const {
+        const float torso = Distance(hip, chest), neck = Distance(chest, head);
+        return Distance(hip, origin) < 10.f && torso > 0.05f && torso < 1.f && neck > 0.05f && neck < 1.f;
+    }
+};
+
 // A character's skeleton pose: every bone's parent-relative rotation, plus the positions of the
 // root and pelvis (other bones keep the receiving character's own bone lengths).
 struct Pose {
     std::vector<Quat> rotations;
     Vec3 rootPos;
     Vec3 pelvisPos;
+    std::optional<BodyJoints> joints; // world positions measured on the linked NPC during storage
 };
 
 // The pose must contain a root rotation.
@@ -102,6 +113,11 @@ inline Pose Lerp(const Pose& a, const Pose& b, float t) {
 
     s_Out.rootPos = Lerp(a.rootPos, b.rootPos, t);
     s_Out.pelvisPos = Lerp(a.pelvisPos, b.pelvisPos, t);
+    if (a.joints && b.joints)
+        s_Out.joints = BodyJoints { Lerp(a.joints->hip, b.joints->hip, t), Lerp(a.joints->chest, b.joints->chest, t),
+            Lerp(a.joints->head, b.joints->head, t) };
+    else if (t <= 0.f || t >= 1.f)
+        s_Out.joints = t <= 0.f ? a.joints : b.joints;
     return s_Out;
 }
 
