@@ -86,6 +86,7 @@ bool WatchedPose(void* p_Animator, const coop::Transform& p_Frame, std::vector<B
 // The outer animator publishes the blended result, including ragdoll and paired animation.
 // The Morpheme hook alone sees the pose before those systems have run.
 void* BodyAnimator(const void* p_Character);
+bool PlayingBody(const void* p_Character);
 void WatchAvatar(void* p_Animator);
 void WatchBody(void* p_Animator);
 void AdvanceFrame();

@@ -724,6 +724,16 @@ void** BodyAnimatorTable(const void* p_Character, uint32_t p_Offset, void*& p_An
 }
 }
 
+bool PoseHook::PlayingBody(const void* p_Character) {
+    if (!g_BodyTable)
+        return false;
+    auto* s_Animator = BodyAnimator(p_Character);
+    if (!s_Animator || !BodyBucket(s_Animator).load(std::memory_order_relaxed))
+        return false;
+    std::lock_guard s_Lock(g_BodyMutex);
+    return g_BodyPlayback.contains(s_Animator);
+}
+
 void* PoseHook::BodyAnimator(const void* p_Character) {
     if (!p_Character)
         return nullptr;

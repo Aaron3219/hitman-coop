@@ -1,6 +1,8 @@
 #include "BodyStorage.h"
 
 #include "BlackBox.h"
+#include "Globals.h"
+#include "PoseHook.h"
 #include "HeroMovement.h"
 #include "Log.h"
 #include "WoundedFlag.h"
@@ -500,6 +502,29 @@ bool TranslateParts(const ZRagdollHandler* p_Handler, const RagdollPlacement& p_
     }
 }
 
+}
+
+// Immediately before HUD projection, the engine has filled the icon anchor from
+// its AI head cache. That cache doesn't follow the pose applied by PoseHook.
+// Only replace XYZ of the display point. Leave distance, visibility and AI alone.
+void BodyStorage::AlignBodyIcons(float p_Height) {
+    if (!Globals::ActorManager)
+        return;
+    for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
+        auto* s_Actor = s_Entry.m_pInterfaceRef;
+        if (!s_Actor || !s_Actor->m_bEnabled)
+            continue;
+        auto* s_Record = reinterpret_cast<uint8_t*>(s_Actor) + 0x1280;
+        if (!s_Record[0x55] || *reinterpret_cast<const EActorAIDot*>(s_Record) != EActorAIDot::eAAID_Unconscious ||
+            !PoseHook::PlayingBody(s_Actor))
+            continue;
+
+        coop::BodyJoints s_Joints {};
+        if (WorldJoints(s_Actor, s_Joints)) {
+            const float s_Point[] { s_Joints.head.x, s_Joints.head.y, s_Joints.head.z + p_Height };
+            std::memcpy(s_Record + 0x40, s_Point, sizeof(s_Point));
+        }
+    }
 }
 
 bool BodyStorage::WorldJoints(const ZActor* p_Actor, coop::BodyJoints& p_Out) noexcept {

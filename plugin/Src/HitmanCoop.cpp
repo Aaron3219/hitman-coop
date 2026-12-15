@@ -337,6 +337,7 @@ void HitmanCoop::Init() {
     Logger::Info("[HitmanCoop] Game patches applied: {} of {} ({}).", s_Patches, CrashGuards::Count(), CrashGuards::Report());
     // Where the stand-in is deleted in the game's scene clear (StandInRetire.h).
     Logger::Info("[HitmanCoop] Scene clear hook: {}.", SceneClearHook::Install());
+    Logger::Info("[HitmanCoop] Body icons: {}.", SceneClearHook::InstallBodyIcons());
     // Characters the mod moves keep the game's motion component in step (ActorMotionCode.h).
     m_ActorMotionStatus = ActorMotion::Install();
     Logger::Info("[HitmanCoop] Character motion sync: {}.", m_ActorMotionStatus);

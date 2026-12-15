@@ -11,6 +11,8 @@ struct float4;
 
 namespace BodyStorage {
 
+void AlignBodyIcons(float p_Height);
+
 struct Contents {
     std::array<TEntityRef<ZActor>, 2> actors {};
     uint32_t count = 0;
