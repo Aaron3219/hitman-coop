@@ -1893,7 +1893,7 @@ void Session::ReceiveBody(const MsgBody& p_Body, double p_Now) {
 
         for (auto& s_Phase : s_Track->second) {
             if (s_Phase.sequence != p_Body.sequence || s_Phase.change.phase != s_Change.phase ||
-                s_Phase.change.overEdge != s_Change.overEdge ||
+                s_Phase.change.overEdge != s_Change.overEdge || s_Phase.change.container != s_Change.container ||
                 static_cast<int32_t>(p_Body.timeMs - s_Phase.timeMs) < 0)
                 continue;
 

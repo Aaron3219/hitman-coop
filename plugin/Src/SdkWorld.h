@@ -372,6 +372,7 @@ public:
         int32_t charset = -1;
         int32_t variation = -1;
         bool peerHidden = false; // put away in the partner's game: no drag, no knock-out icon here
+        double suspendedAt = -1.0; // ragdoll paused for a peer's container animation
         // Still in its clothes (ZActor's m_bHasClothOutfit), watched on every scan: however the
         // game strips a body, this goes off, and the partner is told.
         bool clothKnown = false;
@@ -390,6 +391,8 @@ public:
     void CollectStoredBodies(coop::BodyUpdates& p_Out);
     void CollectWorldBody(Body& p_Body, void* p_Animator, const coop::BodyChange& p_Change, coop::BodyUpdates& p_Out);
     void PresentBodyPose(Body& p_Body, void* p_Animator, const coop::Transform* p_Attachment, const coop::Pose& p_Pose);
+    void PresentContainerBody(Body& p_Body, coop::BodyFrame& p_Frame, bool p_Start);
+    static void ResumeBodyPhysics(Body& p_Body);
     static void ClearPresentedBody(Body& p_Body);
     struct PendingBody {
         coop::BodyFrame frame;

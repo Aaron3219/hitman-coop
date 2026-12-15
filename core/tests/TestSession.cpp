@@ -2690,6 +2690,47 @@ TEST(Session_LooseBodyInterpolatesAndKeepsItsReliableRestPose) {
     CHECK(d.clientWorld.peerBodies.size() == 2);
 }
 
+TEST(Session_ContainerAnimationAndStoredPoseSurviveLostMotion) {
+    Duo d(137);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+
+    BodyFrame frame { { 89, BodyPhase::Dumping, {}, false, 0xf188db4d08372f39ull } };
+    frame.pose.rotations.resize(3);
+    frame.pose.rootPos = { 28.5f, 4.f, 4.f };
+    d.hostWorld.bodyChanges.push_back(frame);
+    d.Step(0.25);
+    REQUIRE(d.clientWorld.peerBodies.size() == 1);
+    CHECK(d.clientWorld.peerBodies.front().container == frame.change.container);
+    CHECK(!d.clientWorld.peerBodies.front().Stored());
+    frame.pose.pelvisPos = { 0.9f, -1.3f, 1.04f };
+    frame.change.closing = true;
+    d.hostWorld.movingBodies = { frame };
+    d.Step(0.4);
+    CHECK(std::ranges::any_of(d.clientWorld.peerLooseBodies, [&](const BodyFrame& f) {
+        return f.change.phase == BodyPhase::Dumping && f.change.container == frame.change.container &&
+            f.change.closing && f.pose.pelvisPos.y < -1.f;
+    }));
+
+    d.net->config.cut = true;
+    d.hostWorld.movingBodies.clear();
+    frame.pose.pelvisPos.y = -1.52f;
+    frame.change.phase = BodyPhase::Hidden;
+    frame.change.closing = false;
+    d.hostWorld.bodyChanges.push_back(frame);
+    d.Step(0.3);
+    d.net->config.cut = false;
+    d.net->config.duplicate = 1.0;
+    d.Step(1.0);
+    REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 2);
+    const auto& stored = d.clientWorld.peerBodyKeyframes.back();
+    CHECK(stored.change.Stored() && stored.change.container == frame.change.container);
+    CHECK(stored.pose.pelvisPos.y == -1.52f);
+    CHECK(d.clientWorld.peerBodyFrames.empty());
+}
+
 TEST(Session_LedgeDisposalReplaysTheWorldPoseThroughLanding) {
     Duo d(129);
     d.HostLoads(c_Miami, 0);
@@ -2899,6 +2940,8 @@ TEST(Session_LateJoinAndReconnectRestoreTheHostsCurrentMissionState) {
         { 101, ItemFlag_Rest, { { -2.f, 1.f, 0.f } }, "fd56a934-f402-4b02-bdf7-9bf3d6ed9a2b" }
     };
     snapshot.bodies = { { { 37, BodyPhase::Hidden, {}, true, 0x1234 } }, { { 38, BodyPhase::NaturalRest, { { 1.f, 2.f, 3.f } } } } };
+    snapshot.bodies.front().pose.rotations.resize(3);
+    snapshot.bodies.front().pose.rootPos = { 29.5f, 2.4f, 4.f };
     auto& rest = snapshot.bodies.back();
     rest.pose.rotations = { { 0.f, 0.f, 1.f, 0.f }, {} };
     rest.pose.rootPos.z = 0.25f;
@@ -2922,7 +2965,8 @@ TEST(Session_LateJoinAndReconnectRestoreTheHostsCurrentMissionState) {
     CHECK(d.clientWorld.peerBodies[0].phase == BodyPhase::Hidden && d.clientWorld.peerBodies[0].dead);
     CHECK(d.clientWorld.peerBodies[0].container == 0x1234);
     CHECK(d.clientWorld.peerBodies[1].xf.pos.z == 3.f);
-    REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 1);
+    REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 2);
+    CHECK(d.clientWorld.peerBodyKeyframes.front().pose.rootPos.x == 29.5f);
     CHECK(d.clientWorld.peerBodyKeyframes.back().pose.rootPos.z == 0.25f);
     CHECK(AngleBetween(d.clientWorld.peerBodyKeyframes.back().pose.rotations.front(), rest.pose.rotations.front()) < 0.003f);
     CHECK(d.clientWorld.remoteOutfit == d.hostWorld.outfit);
@@ -2942,7 +2986,9 @@ TEST(Session_LateJoinAndReconnectRestoreTheHostsCurrentMissionState) {
     d.Step(1.0);
     REQUIRE(d.clientWorld.peerItems.size() == 3);
     CHECK(d.clientWorld.peerItems.back().flags == ItemFlag_Rest && d.clientWorld.peerItems.back().xf.pos.x == 4.f);
-    REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 2);
+    REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 4);
+    CHECK(d.clientWorld.peerBodyKeyframes[2].change.Stored());
+    CHECK(d.clientWorld.peerBodyKeyframes[2].pose.rootPos.y == 2.4f);
     CHECK(d.clientWorld.peerBodyKeyframes.back().change.id == rest.change.id);
     CHECK(d.clientWorld.peerBodyKeyframes.back().pose.rootPos.z == 0.25f);
     REQUIRE(d.clientWorld.restoredEvents.size() == 6);

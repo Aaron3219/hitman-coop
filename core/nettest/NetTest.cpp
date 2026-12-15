@@ -412,6 +412,7 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     Log("Bot joining %s. Keys: K kill nearest NPC, S stand, O orbit, Q quit.", p_Address.c_str());
 
     bool s_Orbit = true;
+    uint64_t s_ItemId = 1;
     bool s_Front = false;
     float s_FrontOffset = 0.f;
     bool s_At = false;
@@ -655,6 +656,12 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
             s_Session.SetLocalPlayerState(s_State);
             Log("Away (tabbed out), colour green.");
         }
+        else if (p_Command.starts_with("itemid ")) {
+            // Use an actual scene item for the pickup/drop cycle, or 1 for a dynamic copy.
+            const auto s_Id = std::strtoull(p_Command.c_str() + 7, nullptr, 10);
+            if (s_Id)
+                s_ItemId = s_Id;
+        }
         else if (p_Command.rfind("hold", 0) == 0) {
             // hold <repository id>, or hold back <repository id>.
             std::string s_Repo = p_Command.size() > 5 ? p_Command.substr(5) : std::string();
@@ -665,17 +672,17 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
             s_World.localEquipment = {};
             if (!s_Repo.empty())
                 s_World.localEquipment[s_Back ? Equipment_Back : Equipment_RightHand] = {
-                    1, s_Repo, { { 0.25f, s_Back ? 0.2f : -0.3f, 1.15f }, {} }
+                    s_ItemId, s_Repo, { { 0.25f, s_Back ? 0.2f : -0.3f, 1.15f }, {} }
                 };
             Log("Holding '%s'.", s_Repo.c_str());
         }
         else if (p_Command.starts_with("dropitem ")) {
             s_World.localEquipment = {};
             const coop::Transform s_DropPose { s_World.player.pos + coop::Vec3 { 0.2f, 0.f, 0.1f }, {} };
-            s_World.itemChanges.push_back({ 1, ItemFlag_Rest, s_DropPose, p_Command.substr(9) });
+            s_World.itemChanges.push_back({ s_ItemId, ItemFlag_Rest, s_DropPose, p_Command.substr(9) });
         }
         else if (p_Command == "takeitem") {
-            s_World.itemChanges.push_back({ 1, ItemFlag_Taken, {} });
+            s_World.itemChanges.push_back({ s_ItemId, ItemFlag_Taken, {} });
         }
         else if (p_Command == "ping") {
             s_Session.SendMissionEvent("Coop_Ping", "");

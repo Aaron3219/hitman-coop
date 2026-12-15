@@ -5,6 +5,17 @@ Both players always need the same version.
 
 ## Unreleased
 
+- Neither agent can push, pull or kick the other through a window or over
+  a ledge. Those prompts remain available for NPCs.
+
+- Both players need network protocol 40. Wardrobes and chests receive the
+  NPC's animation in world space, including the final pose on reconnect.
+  The watching player keeps the occupant in the container's inventory and
+  the game clears the marker at the old location.
+
+- Picking up a dropped item again removes its model from the floor in the
+  other player's game. Dropping it again makes it visible and pickable.
+
 - Footprint triggers use the local player's position. In Dartmoor, climbing into
   the manor clears the shoe effect for both walking and stopping.
 
@@ -28,7 +39,7 @@ Both players always need the same version.
   that outcome, which the watching game applies from the frame it played last. A fist fight that
   ends with the NPC on its feet lets it go at once, and dragging the body ends the pair. The NPC
   under 47's subdue prompt keeps streaming its pose until the takedown starts. Each pair writes
-  one `victim` line to both players' logs. Both players need network protocol 39.
+  one `victim` line to both players' logs.
 
 - Takedowns are recognised at all. 47's moves were read from the wrong word of his state: a game
   flag word (aiming, surrendering, "fired last frame") was taken for the list of his movements, so

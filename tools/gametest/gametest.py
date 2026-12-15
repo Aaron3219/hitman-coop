@@ -791,6 +791,54 @@ def scenario_pickup(g, r, ctx):
     r.check("still running 3 s after the pickup", g.running())
 
 
+def check_peer_item_pickup(g, r, partner):
+    """Cover both a map item and a drop with its own inventory ID in the other game."""
+    since = len(g.log())
+    g.command("standinitem placed")
+    pattern = r"\| placed (\d+) repo ([0-9A-Fa-f-]+)"
+    line = g.wait_log(pattern, 2, since)
+    if not r.check("there is a nearby scene item for the pickup test", line, line):
+        return
+    placed, repo = re.search(pattern, line).groups()
+
+    def check_models(name, *patterns):
+        deadline = time.monotonic() + 6
+        while True:
+            since = len(g.log())
+            g.command(f"standinitem status {placed}")
+            state = g.wait_log(r"\| models", 1, since) or ""
+            if all(re.search(p, state) for p in patterns):
+                return r.check(name, True, state)
+            if time.monotonic() >= deadline:
+                return r.check(name, False, state)
+            time.sleep(0.2)
+
+    original_hidden = rf"placed {placed} entity \d+ visible 0 pickup 0"
+    carried = rf"{repo} slot 0 entity \d+ visible 1 pickup 0"
+    stowed = rf"{repo} slot -1 entity \d+ visible 0 pickup 0"
+    try:
+        partner.send(f"itemid {placed}")
+        partner.send("takeitem")
+        partner.send(f"hold {repo}")
+        check_models("the partner picks up a scene item", original_hidden, carried)
+
+        # The original can disappear into inventory. Its drop then has a new ID and
+        # no scene spawner to hide the copy when it goes back into the partner's hand.
+        partner.send("itemid 3")
+        for cycle in (1, 2):
+            partner.send(f"dropitem {repo}")
+            check_models(f"drop {cycle} shows only the pickable copy", original_hidden, stowed,
+                         r"world 3 entity \d+ visible 1 pickup 1")
+            partner.send("takeitem")
+            partner.send(f"hold {repo}")
+            time.sleep(3)  # Check again after the dropped model's placement pin would expire.
+            check_models(f"pickup {cycle} leaves no visible floor copy", original_hidden, carried,
+                         r"world 3 entity \d+ visible 0 pickup 0")
+    finally:
+        partner.send("hold")
+        partner.send("itemid 1")
+
+
 def scenario_extras(g, r, ctx):
     """0.13.96, in a mission with the bot: the flight recorder, the guarded calls, held items given
     to the stand-in over and over (the rifle crash), the script sync's list, NPC ids, game files."""
@@ -857,6 +905,7 @@ def scenario_extras(g, r, ctx):
     redropped = model_id(r"world 1 entity (\d+) visible 1 pickup 1")
     r.check("dropping again reuses the same pickable world model", loose is not None and redropped == loose, (loose, redropped))
     partner.send("takeitem")
+    check_peer_item_pickup(g, r, partner)
 
     # The flight recorder: holds the detail the log leaves out, and saves.
     g.command("blackbox")

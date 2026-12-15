@@ -24,6 +24,27 @@ inline constexpr const char* c_SlotPattern = "4C 8B 88 ?? ?? ?? ?? 83 FA 0A 74 ?
 inline constexpr size_t c_SlotDisp = 3;
 inline constexpr uint32_t c_TypeAt = 0x28;
 inline constexpr uint32_t c_OwnerAt = 0x38;
+inline constexpr uint32_t c_VictimAt = 0x50;
+
+enum class LedgeAction { Push, Pull, Kick };
+
+// These movements pick a target independently of the ordinary close-combat prompt.
+// Apply after selection, before the game consumes the offer and any buffered input.
+// Leave the engine's actor reference and movements already in progress alone.
+inline void SuppressPartnerAction(uint8_t* p_Move, const void* p_Partner, LedgeAction p_Action) noexcept {
+    if (!p_Partner || !p_Move || p_Move[0x0C])
+        return;
+
+    const void* s_Target = nullptr;
+    std::memcpy(&s_Target, p_Move + c_VictimAt, sizeof(s_Target));
+    if (s_Target != p_Partner)
+        return;
+
+    p_Move[0x0D] = 0; // available
+    p_Move[0x70] = 0; // input
+    if (p_Action == LedgeAction::Push)
+        p_Move[0x6C0] = 0; // pending push, also tested after the late target refresh
+}
 
 // The slot's offset in the hero, from the pattern's match: 0 when it can't be one.
 inline uint32_t SlotFromCode(const uint8_t* p_Match, size_t p_HeroSize) {

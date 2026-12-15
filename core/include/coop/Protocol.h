@@ -29,7 +29,8 @@ namespace coop {
 // 38: paired victim poses use the victim's own frame and have an explicit end.
 // 39: each pair is numbered, and its end carries the outcome (no separate knock-out or death
 //     message for a paired victim).
-constexpr uint32_t kProtocolVersion = 39;
+// 40: container animations identify the prop and retain the stored world-space pose.
+constexpr uint32_t kProtocolVersion = 40;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -352,13 +353,15 @@ struct BodyChange {
     BodyPhase phase = BodyPhase::NaturalRest;
     Transform xf;
     bool dead = false;
-    uint64_t container = 0; // the scene instance that holds a hidden body
+    uint64_t container = 0; // destination while dumping, occupied slot only when hidden
     bool overEdge = false;  // ledge/rail disposal, through the landing
+    bool closing = false;   // the lid starts closing before the dump animation ends
 
     bool Held() const { return phase == BodyPhase::Dragging || phase == BodyPhase::Dumping; }
     bool Loose() const { return !Held() && phase != BodyPhase::Hidden; }
     bool Moving() const { return Held() || phase == BodyPhase::Released; }
-    bool WorldPose() const { return Loose() || (phase == BodyPhase::Dumping && overEdge); }
+    bool Stored() const { return phase == BodyPhase::Hidden && container; }
+    bool WorldPose() const { return Loose() || Stored() || (phase == BodyPhase::Dumping && (overEdge || container)); }
 };
 
 // The actor transform is for physics placement. The evaluated root's position and

@@ -1,6 +1,7 @@
 #include "HeroMovement.h"
 #include "TestFramework.h"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 
@@ -30,6 +31,67 @@ namespace {
     bool Read(const void* p_From, void* p_To, size_t p_Size) {
         std::memcpy(p_To, p_From, p_Size);
         return true;
+    }
+}
+
+namespace {
+    using HeroMovement::LedgeAction;
+    using LedgeMove = std::array<uint8_t, 0x740>;
+
+    void SelectLedgeTarget(LedgeMove& p_Move, const void* p_Target) {
+        std::memcpy(p_Move.data() + 0x50, &p_Target, sizeof(p_Target));
+        p_Move[0x0D] = p_Move[0x70] = 1;
+    }
+}
+
+TEST(HeroMovement_PartnerHasNoWindowOrLedgePromptOrQueuedInput) {
+    int partner {};
+    for (auto action : { LedgeAction::Push, LedgeAction::Pull, LedgeAction::Kick }) {
+        LedgeMove move {};
+        SelectLedgeTarget(move, &partner);
+        move[0x6C0] = action == LedgeAction::Push ? 1 : 0xAB; // unrelated data on pull and kick
+        auto expected = move;
+        expected[0x0D] = expected[0x70] = 0;
+        if (action == LedgeAction::Push)
+            expected[0x6C0] = 0;
+        HeroMovement::SuppressPartnerAction(move.data(), &partner, action);
+        CHECK(move == expected);
+    }
+}
+
+TEST(HeroMovement_PushRechecksTheTargetWhenConsumingInput) {
+    int partner {}, npc {};
+    LedgeMove move {};
+    SelectLedgeTarget(move, &npc);
+    move[0x6C0] = 1;
+    const auto original = move;
+    HeroMovement::SuppressPartnerAction(move.data(), &partner, LedgeAction::Push);
+    CHECK(move == original);
+
+    SelectLedgeTarget(move, &partner);
+    HeroMovement::SuppressPartnerAction(move.data(), &partner, LedgeAction::Push);
+    CHECK(!move[0x6C0] && !move[0x0D]);
+
+    SelectLedgeTarget(move, &npc);
+    move[0x6C0] = 1;
+    HeroMovement::SuppressPartnerAction(move.data(), &partner, LedgeAction::Push);
+    CHECK(move == original);
+}
+
+TEST(HeroMovement_LedgeFilterLeavesActiveMovesAndFormerPartnersAlone) {
+    int partner {}, newPartner {};
+    for (auto action : { LedgeAction::Push, LedgeAction::Pull, LedgeAction::Kick }) {
+        LedgeMove move {};
+        SelectLedgeTarget(move, &partner);
+        move[0x6C0] = 1;
+        auto expected = move;
+        HeroMovement::SuppressPartnerAction(move.data(), nullptr, action);
+        CHECK(move == expected);
+        HeroMovement::SuppressPartnerAction(move.data(), &newPartner, action);
+        CHECK(move == expected);
+        move[0x0C] = expected[0x0C] = 1;
+        HeroMovement::SuppressPartnerAction(move.data(), &partner, action);
+        CHECK(move == expected);
     }
 }
 

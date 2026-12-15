@@ -771,14 +771,15 @@ void MsgBody::Write(ByteWriter& w) const {
     w.U32(epoch);
     w.U32(sequence);
     w.U32(timeMs);
-    w.U8(update);
+    // Keep a full 256-bone pose and its 64-bit container key inside kMaxMessageSize.
+    // Two update bits, three phase bits, then the death, ledge and lid flags.
+    static_assert(static_cast<uint8_t>(BodyPhase::Count) <= 8 && Snapshot < 4);
+    w.U8(update | (static_cast<uint8_t>(change.phase) << 2) | (change.dead ? 0x20 : 0) |
+         (change.overEdge ? 0x40 : 0) | (change.closing ? 0x80 : 0));
     w.U64(change.id);
-    w.U8(static_cast<uint8_t>(change.phase));
     WriteTransform(w, change.xf);
-    w.Bool(change.dead);
-    w.Bool(change.overEdge);
 
-    if (change.phase == BodyPhase::Hidden)
+    if (change.phase == BodyPhase::Hidden || change.phase == BodyPhase::Dumping)
         w.U64(change.container);
     if (change.WorldPose())
         WritePose(w, pose);
@@ -789,16 +790,19 @@ void MsgBody::Write(ByteWriter& w) const {
 }
 
 bool MsgBody::Read(ByteReader& r) {
-    uint8_t s_Update, s_Phase;
+    uint8_t s_Flags;
 
-    if (!r.U32(epoch) || !r.U32(sequence) || !r.U32(timeMs) || !r.U8(s_Update) || s_Update > Snapshot ||
-        !r.U64(change.id) || !change.id ||
-        !r.U8(s_Phase) || s_Phase >= static_cast<uint8_t>(BodyPhase::Count) || !ReadTransform(r, change.xf) ||
-        !r.Bool(change.dead) || !r.Bool(change.overEdge))
+    if (!r.U32(epoch) || !r.U32(sequence) || !r.U32(timeMs) || !r.U8(s_Flags) ||
+        !r.U64(change.id) || !change.id || !ReadTransform(r, change.xf))
         return false;
 
-    update = static_cast<Update>(s_Update);
-    change.phase = static_cast<BodyPhase>(s_Phase);
+    update = static_cast<Update>(s_Flags & 3);
+    change.phase = static_cast<BodyPhase>((s_Flags >> 2) & 7);
+    if (update > Snapshot || change.phase >= BodyPhase::Count)
+        return r.Fail();
+    change.dead = (s_Flags & 0x20) != 0;
+    change.overEdge = (s_Flags & 0x40) != 0;
+    change.closing = (s_Flags & 0x80) != 0;
     change.container = 0;
     pose = {};
     atGrip = false;
@@ -806,11 +810,17 @@ bool MsgBody::Read(ByteReader& r) {
         return r.Fail();
     if (change.overEdge && (change.phase == BodyPhase::Dragging || change.phase == BodyPhase::NaturalRest))
         return r.Fail();
+    if (change.phase == BodyPhase::Hidden || change.phase == BodyPhase::Dumping) {
+        if (!r.U64(change.container) || (change.overEdge && change.container))
+            return r.Fail();
+    }
+    if (change.closing && (!change.container || change.phase != BodyPhase::Dumping))
+        return r.Fail();
     if (change.WorldPose())
         return ReadPose(r, pose, true) && pose.rotations.size() != 1 && (update != Motion || !pose.rotations.empty());
     if (change.Held() && update == Motion)
         return r.Bool(atGrip) && ReadPose(r, pose) && pose.rotations.size() != 1 && (!atGrip || !pose.rotations.empty());
-    return change.phase != BodyPhase::Hidden || (r.U64(change.container) && (!change.overEdge || !change.container));
+    return true;
 }
 
 void MsgAlerts::Write(ByteWriter& w) const {

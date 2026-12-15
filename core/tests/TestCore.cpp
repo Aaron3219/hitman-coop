@@ -454,6 +454,7 @@ TEST(Protocol_BodyRoundTripAndValidation) {
     stored.pop_back();
     CHECK(!Decode(stored, decoded));
 
+    m.change.container = 0;
     m.change.phase = BodyPhase::Count;
     CHECK(!Decode(Encode(m), decoded));
     m.change.phase = BodyPhase::Released;
@@ -487,6 +488,68 @@ TEST(Protocol_BodyRoundTripAndValidation) {
     m.change.xf.pos.z = 3.f;
     m.change.id = 0;
     CHECK(!Decode(Encode(m), decoded));
+}
+
+TEST(Protocol_ContainerMotionAndStoredPoseFitWithFullSkeleton) {
+    MsgBody m { 8, 41, { 15, BodyPhase::Dumping, {}, false, 0xabcd0123456789efull }, 2902, MsgBody::Motion };
+    m.pose.rootPos = { 28.54f, 3.94f, 4.04f };
+    m.pose.pelvisPos = { 0.98f, -1.52f, 1.02f };
+    m.pose.rotations.assign(kMaxPoseBones, Quat {});
+    m.change.closing = true;
+    MsgBody decoded;
+    const auto motion = Encode(m);
+    CHECK(motion.size() <= kMaxMessageSize);
+    REQUIRE(Decode(motion, decoded));
+    CHECK(decoded.change.container == m.change.container && !decoded.change.Stored());
+    CHECK(decoded.change.closing && decoded.change.WorldPose() && !decoded.atGrip);
+    CHECK(decoded.pose.rotations.size() == kMaxPoseBones);
+    m.change.overEdge = true;
+    CHECK(!Decode(Encode(m), decoded));
+    m.change.overEdge = false;
+    m.change.phase = BodyPhase::Hidden;
+    m.update = MsgBody::Transition;
+    CHECK(!Decode(Encode(m), decoded)); // a closing flag is only meaningful during motion
+    m.change.closing = false;
+    for (const auto update : { MsgBody::Transition, MsgBody::Snapshot }) {
+        m.update = update;
+        auto stored = Encode(m);
+        CHECK(stored.size() <= kMaxMessageSize);
+        REQUIRE(Decode(stored, decoded));
+        CHECK(decoded.change.Stored() && decoded.change.container == m.change.container);
+        CHECK(decoded.pose.rotations.size() == kMaxPoseBones);
+        CHECK(Distance(decoded.pose.rootPos, m.pose.rootPos) < 0.001f);
+        stored.pop_back();
+        CHECK(!Decode(stored, decoded));
+    }
+}
+
+TEST(BodyHandling_ContainerAnchorPreservesTheHipAcrossSnapshots) {
+    BodyFrame frame { { 71, BodyPhase::Hidden, {}, false, 123 } };
+    frame.pose.rootPos = { 28.54f, 3.94f, 4.04f };
+    frame.pose.pelvisPos = { 0.98f, -1.52f, 1.02f };
+    frame.pose.rotations = { Normalize({ 0.f, 0.f, 0.012f, 1.f }), {} };
+    const auto hip = frame.pose.rootPos + Rotate(frame.pose.rotations.front(), frame.pose.pelvisPos);
+    for (int i = 0; i < 2; ++i) {
+        AnchorContainerPose(frame);
+        CHECK(Distance(frame.change.xf.pos, { 29.56f, 2.44f, 4.04f }) < 0.01f);
+        CHECK(Distance(frame.pose.rootPos + Rotate(frame.pose.rotations.front(), frame.pose.pelvisPos), hip) < 0.001f);
+        CHECK(frame.pose.pelvisPos.z == 1.02f);
+    }
+}
+
+TEST(BodyHandling_DestinationIsNotAnOccupiedSlot) {
+    BodyHandling handling;
+    BodyChange sample { 71, BodyPhase::Dumping, {} };
+    REQUIRE(handling.Observe(sample, 0.0));
+    sample.container = 111;
+    REQUIRE(handling.Observe(sample, 0.1));
+    sample.closing = true;
+    CHECK(!handling.Observe(sample, 0.2));
+    REQUIRE(handling.ObserveMissing(true, 0.3));
+    CHECK(!handling.Latest().Stored() && !handling.Latest().closing);
+    REQUIRE(handling.ConfirmHidden(sample));
+    CHECK(handling.Latest().Stored() && !handling.Latest().closing);
+    CHECK(!handling.ConfirmHidden(sample));
 }
 
 TEST(BodyHandling_ShortDragReleasesAndSettles) {

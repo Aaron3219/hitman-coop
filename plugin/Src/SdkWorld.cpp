@@ -278,6 +278,7 @@ void SdkWorld::LetGoOfScene() {
     m_Partner = {};
     m_PartnerAi = {};
     m_PartnerUnseen = {};
+    BodyStorage::SetLedgePartner(nullptr, nullptr);
     m_PartnerActor = nullptr;
     m_RigBody = m_RigAnimator = m_RigSkeleton = nullptr;
     GamePause::Forget();
@@ -1517,7 +1518,10 @@ void SdkWorld::RefreshNpcControl() {
         for (const uint64_t s_Id : m_RecentCandidates.Update(m_Now, m_PairMove.candidate, m_PairReadGrace))
             if (auto* s_Actor = FindNpc(s_Id); m_SessionPuppets.contains(s_Id) && CanDriveNpc(s_Actor) && !CrashGuards::IsPuppet(s_Actor))
                 CrashGuards::SetPuppet(s_Actor, true);
-        RefreshSubdueTarget(SDK()->GetLocalPlayer().m_pInterfaceRef);
+        auto* s_Player = SDK()->GetLocalPlayer().m_pInterfaceRef;
+        if (m_PartnerActor)
+            BodyStorage::SetLedgePartner(s_Player, m_PartnerActor);
+        RefreshSubdueTarget(s_Player);
         UpdateStoryActors();
     }
 }
@@ -2838,8 +2842,8 @@ void SdkWorld::ShowRemoteAvatar(const coop::Transform& p_Xf, const std::optional
         m_PartnerActor->m_bIsPotentialEnforcer = false;
         m_PartnerActor->m_bIsDynamicEnforcer = false;
         m_PartnerActor->m_bActiveSentry = false;
-        // Close combat (Subdue, Snap Neck, Push) and Drag blocked, the bits the game's own
-        // ZActorPickerEffectState sets (m_bBlockCloseCombat, m_bBlockDrag): no prompt on it.
+        // The ordinary actor picker. Window and ledge movements have their own checks
+        // (see SetLedgePartner in RefreshNpcControl).
         m_PartnerActor->m_bUnk38 = true;
         m_PartnerActor->m_bUnk39 = true;
         // Its reasoning off once its AI has set itself up as a calm, living NPC (2 s after it shows).
@@ -3955,12 +3959,21 @@ bool ItemInPhysicsWorld(const ZHM5Item& p_Item) {
     return s_Switch && s_Switch.GetProperty<bool>("m_bValue").Get();
 }
 
+ZEntityRef ItemGeometryRef(const TEntityRef<ZGeomEntity>& p_Geometry) {
+    // On inventory copies the reference can point to a wrapper. Set visibility
+    // on the same spatial entity that ItemModelVisible reads and the game draws.
+    ZEntityRef s_Ref;
+    if (p_Geometry.m_pInterfaceRef)
+        p_Geometry.m_pInterfaceRef->GetID(s_Ref);
+    return s_Ref ? s_Ref : p_Geometry.m_entityRef;
+}
+
 void SetItemGeometryVisible(const ZHM5Item& p_Item, bool p_Visible) {
     if (ZEntityRef s_Visible = p_Item.m_rItemVisible.m_entityRef)
         s_Visible.SetProperty("m_bValue", p_Visible);
 
-    ZEntityRef s_Geometry = p_Item.m_rGeomentity.m_entityRef;
-    ZEntityRef s_Other = p_Item.m_pGeomEntity.m_entityRef;
+    ZEntityRef s_Geometry = ItemGeometryRef(p_Item.m_rGeomentity);
+    ZEntityRef s_Other = ItemGeometryRef(p_Item.m_pGeomEntity);
     if (s_Geometry)
         s_Geometry.SetProperty("m_bVisible", p_Visible);
 
@@ -5642,7 +5655,7 @@ void SdkWorld::NoteBodyHidden(const std::string& p_Json) {
             BodyStorage::Action s_Action;
             const bool s_ActiveEdge = BodyStorage::GetPlayerBody(s_Player.m_pInterfaceRef, HeroMovements(s_Player.m_pInterfaceRef),
                 s_Target, s_Action) && s_Target == s_Actor && s_Action == BodyStorage::Action::OverEdge;
-            if (s_ActiveEdge || (s_Change.overEdge && !s_Actor->m_bBodyHidden))
+            if (s_ActiveEdge || (s_Change.overEdge && !BodyStorage::IsHidden(s_Actor)))
                 return; // a disposal signal alone does not establish that the actor is hidden
         }
         s_Body.actor = s_Actor;
@@ -5650,6 +5663,9 @@ void SdkWorld::NoteBodyHidden(const std::string& p_Json) {
         s_Change.dead = Dead(s_Actor);
     }
 
+    // The target of a dump isn't proof of insertion. CollectStoredBodies checks the inventory.
+    if (s_Change.phase == coop::BodyPhase::Dumping)
+        s_Change.container = 0;
     if (!s_Body.peerHidden && s_Body.handling.ConfirmHidden(s_Change))
         m_BodyDisposals.insert_or_assign(s_Id, s_Body.handling.Latest());
 }
@@ -5670,8 +5686,18 @@ void SdkWorld::CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<
     const auto s_Player = SDK()->GetLocalPlayer();
     ZActor* s_PlayerBody = nullptr;
     BodyStorage::Action s_Action;
+    void* s_Destination = nullptr;
     const bool s_HaveNativeTarget = BodyStorage::GetPlayerBody(s_Player.m_pInterfaceRef, HeroMovements(s_Player.m_pInterfaceRef),
-        s_PlayerBody, s_Action);
+        s_PlayerBody, s_Action, &s_Destination);
+    uint64_t s_ContainerKey = 0;
+    if (s_HaveNativeTarget && s_Destination) {
+        for (const auto& [s_Key, s_Bin] : m_BodyContainers) {
+            if (s_Bin.native == s_Destination) {
+                s_ContainerKey = s_Key;
+                break;
+            }
+        }
+    }
 
     for (const auto& [s_Id, s_Actor] : m_NpcsById) {
         if (!s_Id || !s_Actor || !s_Actor->m_bEnabled || s_Actor == m_LocalVictim)
@@ -5702,10 +5728,23 @@ void SdkWorld::CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<
 
         s_Body.actor = s_Actor;
 
+        if (!s_Body.peerHidden && s_Body.suspendedAt >= 0.0 && m_Now - s_Body.suspendedAt > 0.75) {
+            ResumeBodyPhysics(s_Body);
+            if (const auto s_Frame = m_WorldBodies.find(s_Id); s_Frame != m_WorldBodies.end() && s_Frame->second.change.Held())
+                s_Frame->second.pose = {};
+        }
+
         if (s_Body.peerHidden) {
-            if (!s_Actor->m_bBodyHidden) {
+            if (!BodyStorage::IsHidden(s_Actor)) {
                 const WorldScript::ReplayScope s_Replay;
                 BodyStorage::MarkHidden(s_Actor);
+            }
+            const auto s_Saved = m_WorldBodies.find(s_Id);
+            if (s_Saved != m_WorldBodies.end() && s_Saved->second.change.Stored()) {
+                PresentContainerBody(s_Body, s_Saved->second, false);
+                if (s_Actor->m_bHasAIIcon)
+                    BodyStorage::ClearActorIcon(s_Actor);
+                continue;
             }
             s_Actor->m_bUnk38 = true;
             s_Actor->m_bUnk39 = true;
@@ -5760,7 +5799,7 @@ void SdkWorld::CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<
             s_Last.Held() || (s_HaveTransform && s_HaveLocal && coop::Distance(s_Xf.pos, s_Local.pos) < 4.5f);
         const bool s_Dumping = s_Actor->m_bIsBeingDumped || (s_Actor == s_PlayerBody && s_Action != BodyStorage::Action::Drag);
         const bool s_InHands = (s_Actor->m_bIsBeingDragged || s_Dumping) && s_LocalGrip;
-        const bool s_Hidden = s_Actor->m_bBodyHidden && !s_InHands;
+        const bool s_Hidden = BodyStorage::IsHidden(s_Actor) && !s_InHands;
         auto s_Phase = coop::BodyPhase::Released;
 
         if (s_InHands) {
@@ -5786,7 +5825,9 @@ void SdkWorld::CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<
         const bool s_OverEdge = s_InHands
             ? s_Dumping && (s_NativeEdge || (s_Last.overEdge && s_Action != BodyStorage::Action::Container))
             : s_Last.overEdge;
-        const coop::BodyChange s_Change { s_Id, s_Phase, s_Xf, Dead(s_Actor), 0, s_OverEdge };
+        const uint64_t s_Target = s_Phase == coop::BodyPhase::Dumping && !s_OverEdge ? s_ContainerKey : 0;
+        const coop::BodyChange s_Change { s_Id, s_Phase, s_Xf, Dead(s_Actor), s_Target, s_OverEdge,
+            s_Target && BodyStorage::Closing(s_Destination) };
         const bool s_Changed = (s_HaveTransform || s_Last.Held() || s_Hidden) && s_Body.handling.Observe(s_Change, m_Now);
         if (s_Changed && !s_Last.WorldPose())
             s_Changes.push_back({ s_Last });
@@ -5798,7 +5839,8 @@ void SdkWorld::CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<
         if (m_DownForPartner.contains(s_Id)) {
             // The body can stream out or get a new animator when its outfit changes.
             const auto s_Saved = m_WorldBodies.find(s_Id);
-            if (m_PresenceSynced && s_Saved != m_WorldBodies.end() && !s_Saved->second.pose.rotations.empty()) {
+            if (m_PresenceSynced && s_Saved != m_WorldBodies.end() && !s_Saved->second.change.Held() &&
+                !s_Saved->second.pose.rotations.empty()) {
                 void* s_Animator = PoseHook::BodyAnimator(s_Actor);
                 if (s_Animator != s_Body.posedAnimator)
                     PresentBodyPose(s_Body, s_Animator, nullptr, s_Saved->second.pose);
@@ -5887,7 +5929,7 @@ void SdkWorld::CollectStoredBodies(coop::BodyUpdates& p_Out) {
             if (const auto s_Count = m_IdCountScratch.find(s_Id); s_Count != m_IdCountScratch.end() && s_Count->second > 1)
                 continue;
             const auto s_Known = m_WorldBodies.find(s_Id);
-            if (s_Known != m_WorldBodies.end() && s_Known->second.change.container == s_Key)
+            if (s_Known != m_WorldBodies.end() && s_Known->second.change.Stored() && s_Known->second.change.container == s_Key)
                 continue;
 
             auto& s_Body = m_Bodies[s_Id];
@@ -5905,7 +5947,10 @@ void SdkWorld::CollectStoredBodies(coop::BodyUpdates& p_Out) {
             std::erase_if(p_Out.changes, s_IsBody);
             std::erase_if(p_Out.moving, s_IsBody);
             std::erase_if(p_Out.held, [s_Id](const coop::BodyChange& p_Body) { return p_Body.id == s_Id; });
-            p_Out.changes.push_back({ s_Body.handling.Latest() });
+            // A stale pre-drag resting pose must never become the stored pose.
+            const auto& s_Last = s_Body.latestPose;
+            p_Out.changes.push_back({ s_Body.handling.Latest(),
+                s_Last.change.container == s_Key ? s_Last.pose : coop::Pose {} });
         }
     }
 }
@@ -5952,16 +5997,21 @@ void SdkWorld::CollectWorldBody(Body& p_Body, void* p_Animator, const coop::Body
     const auto& s_Sample = s_HavePose && !s_UsePhysicsPosition ? p_Body.latestPose : s_Observed;
 
     auto& s_Current = m_WorldBodies[p_Change.id];
+    const auto s_SaveSample = [&] {
+        // The sampled origin belongs to the skeleton. Phase and lid state can advance
+        // even on a tick when there wasn't a new animation job.
+        s_Current.change = p_Change;
+        s_Current.change.xf = s_Sample.change.xf;
+        s_Current.pose = s_Sample.pose;
+        p_Body.stillSince = m_Now;
+    };
     const bool s_Started = !s_Current.change.id ||
         ((s_Current.change.Held() || p_Change.Held()) &&
-            (s_Current.change.phase != p_Change.phase || s_Current.change.overEdge != p_Change.overEdge));
+            (s_Current.change.phase != p_Change.phase || s_Current.change.overEdge != p_Change.overEdge ||
+             s_Current.change.container != p_Change.container));
     const bool s_Woke = !s_Current.change.Moving() && coop::LooseBodyMoved(s_Current, s_Sample);
     if (s_Started || s_Woke) {
-        s_Current = s_Sample;
-        s_Current.change.phase = p_Change.phase;
-        s_Current.change.overEdge = p_Change.overEdge;
-        s_Current.change.dead = p_Change.dead;
-        p_Body.stillSince = m_Now;
+        s_SaveSample();
         p_Out.changes.push_back(s_Current);
         return;
     }
@@ -5974,21 +6024,14 @@ void SdkWorld::CollectWorldBody(Body& p_Body, void* p_Animator, const coop::Body
         return;
     }
 
-    if (coop::LooseBodyMoved(s_Current, s_Sample)) {
-        s_Current = s_Sample;
-        s_Current.change.phase = p_Change.phase;
-        s_Current.change.overEdge = p_Change.overEdge;
-        s_Current.change.dead = p_Change.dead;
-        p_Body.stillSince = m_Now;
-    }
+    if (p_Change.container || coop::LooseBodyMoved(s_Current, s_Sample))
+        s_SaveSample();
 
     if (p_Body.stillSince < 0.0)
         p_Body.stillSince = m_Now;
     const double s_StillFor = m_Now - p_Body.stillSince;
     if (!p_Change.Held() && s_StillFor >= 0.7) {
-        s_Current = s_Sample;
-        s_Current.change.dead = p_Change.dead;
-        s_Current.change.overEdge = p_Change.overEdge;
+        s_SaveSample();
         s_Current.change.phase = p_Body.handling.Latest().id ? coop::BodyPhase::Settled : coop::BodyPhase::NaturalRest;
         p_Body.handling.ConfirmSettled(s_Current.change);
         p_Out.changes.push_back(s_Current);
@@ -6034,7 +6077,8 @@ void SdkWorld::ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transf
 void SdkWorld::ShowPeerWorldBody(const coop::BodyFrame& p_Frame) {
     const auto& s_Change = p_Frame.change;
     if (auto s_Pending = m_PendingBodies.find(s_Change.id); s_Pending != m_PendingBodies.end()) {
-        if (s_Pending->second.frame.change.phase == s_Change.phase && s_Pending->second.frame.change.WorldPose())
+        if (s_Pending->second.frame.change.phase == s_Change.phase && s_Pending->second.frame.change.WorldPose() &&
+            s_Pending->second.frame.change.container == s_Change.container)
             s_Pending->second.frame = p_Frame;
         return;
     }
@@ -6042,15 +6086,20 @@ void SdkWorld::ShowPeerWorldBody(const coop::BodyFrame& p_Frame) {
     const auto s_Body = m_Bodies.find(s_Change.id);
     auto s_Saved = m_WorldBodies.find(s_Change.id);
     ZActor* s_Actor = FindNpc(s_Change.id);
-    if (!s_Actor || !s_Actor->m_bEnabled || !ActorDown(s_Actor) || s_Actor->m_bBodyHidden ||
+    if (!s_Actor || !s_Actor->m_bEnabled || !ActorDown(s_Actor) || BodyStorage::IsHidden(s_Actor) ||
         s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped ||
         s_Body == m_Bodies.end() || s_Body->second.actor != s_Actor ||
         s_Saved == m_WorldBodies.end() || s_Saved->second.change.phase != s_Change.phase ||
-        s_Saved->second.change.overEdge != s_Change.overEdge ||
+        s_Saved->second.change.overEdge != s_Change.overEdge || s_Saved->second.change.container != s_Change.container ||
         !m_DownForPartner.contains(s_Change.id))
         return;
 
     s_Saved->second = p_Frame;
+    if (s_Change.container) {
+        PresentContainerBody(s_Body->second, s_Saved->second, false);
+        return;
+    }
+
     PresentBodyPose(s_Body->second, PoseHook::BodyAnimator(s_Actor), nullptr, p_Frame.pose);
 
     if (s_Change.overEdge) {
@@ -6080,6 +6129,58 @@ void SdkWorld::ShowPeerWorldBody(const coop::BodyFrame& p_Frame) {
         if (ActorTransform(s_Actor, s_Local) && coop::Distance(s_Local.pos, s_Change.xf.pos) > 0.35f)
             MoveBodyTo(s_Change.id, s_Actor, s_Change.xf, false);
     }
+}
+
+void SdkWorld::ResumeBodyPhysics(Body& p_Body) {
+    if (p_Body.suspendedAt < 0.0)
+        return;
+    p_Body.suspendedAt = -1.0;
+    ClearPresentedBody(p_Body);
+    auto* s_Actor = p_Body.actor;
+    if (s_Actor && s_Actor->m_bEnabled && ActorDown(s_Actor) && !s_Actor->m_bIsBeingDragged && !s_Actor->m_bIsBeingDumped)
+        Functions::ZHM5BaseCharacter_ActivateRagdoll->Call(s_Actor, false);
+}
+
+void SdkWorld::PresentContainerBody(Body& p_Body, coop::BodyFrame& p_Frame, bool p_Start) {
+    auto* s_Actor = p_Body.actor;
+    if (!s_Actor || !s_Actor->m_bEnabled)
+        return;
+
+    auto& s_Change = p_Frame.change;
+    if (!s_Change.Stored() || p_Start)
+        coop::AnchorContainerPose(p_Frame);
+    if (!s_Change.Stored()) {
+        HoldBody(s_Change.id, s_Actor, s_Change.xf, true);
+        const auto s_Bin = m_BodyContainers.find(s_Change.container);
+        if (s_Bin != m_BodyContainers.end() && !s_Change.closing)
+            BodyStorage::AnimateContainer(s_Bin->second.native, p_Start);
+    }
+
+    if (p_Frame.pose.rotations.empty())
+        return;
+    ZEntityRef s_Ref;
+    s_Actor->GetID(s_Ref);
+    auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>();
+    if (!s_Spatial)
+        return;
+
+    // The local physics proxy otherwise keeps the old orientation and can move the
+    // rendered skeleton outside the doors. The animated actor also caches rotation.
+    if (p_Body.suspendedAt < 0.0 && s_Actor->m_pRagdollHandler &&
+        Functions::ZHM5BaseCharacter_DeactivateRagdoll->Exists() && Functions::ZHM5BaseCharacter_ActivateRagdoll->Exists()) {
+        Functions::ZHM5BaseCharacter_DeactivateRagdoll->Call(s_Actor);
+        p_Body.suspendedAt = m_Now;
+    }
+    if (p_Body.suspendedAt >= 0.0)
+        p_Body.suspendedAt = m_Now;
+    const auto s_Local = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+    if (p_Start || coop::Distance(s_Local.pos, s_Change.xf.pos) > 0.01f || coop::AngleBetween(s_Local.rot, s_Change.xf.rot) > 0.01f)
+        ActorMotion::Place(s_Spatial, s_Actor, ToMatrix(s_Change.xf));
+    if (p_Start && !s_Spatial->m_bVisible)
+        s_Ref.SetProperty("m_bVisible", true);
+    void* s_Animator = PoseHook::BodyAnimator(s_Actor);
+    if (p_Start || !s_Change.Stored() || s_Animator != p_Body.posedAnimator)
+        PresentBodyPose(p_Body, s_Animator, nullptr, p_Frame.pose);
 }
 
 void SdkWorld::PresentBodyPose(Body& p_Body, void* p_Animator, const coop::Transform* p_Attachment, const coop::Pose& p_Pose) {
@@ -6123,8 +6224,11 @@ void SdkWorld::RetryPeerBodies() {
 
 void SdkWorld::ResetBodySync() {
     PoseHook::ClearBodyPoses();
-    for (auto& [s_Id, s_Body] : m_Bodies)
+    for (auto& [s_Id, s_Body] : m_Bodies) {
         s_Body.posedAnimator = nullptr;
+        if (m_InScene && s_Body.suspendedAt >= 0.0 && !s_Body.peerHidden && FindNpc(s_Id) == s_Body.actor)
+            ResumeBodyPhysics(s_Body);
+    }
     std::erase_if(m_PendingBodies, [](const auto& p_Entry) { return p_Entry.second.frame.change.Held(); });
 
     for (const auto& [s_Id, s_Body] : m_MovedBodies)
@@ -6135,11 +6239,11 @@ void SdkWorld::ResetBodySync() {
 bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change, const coop::Pose& p_Pose, bool p_Snapshot) {
     ZActor* s_Actor = FindNpc(p_Change.id);
     const bool s_Hiding = p_Change.phase == coop::BodyPhase::Hidden;
-    const bool s_Store = s_Hiding && p_Change.container && BodyStorage::Available();
+    const bool s_Store = p_Change.Stored() && BodyStorage::Available();
     const auto s_Known = m_WorldBodies.find(p_Change.id);
 
     // The actor list and the knock-out can lag behind the packet. Retry after the next scan.
-    if (s_Hiding && s_Known != m_WorldBodies.end() && s_Known->second.change.container)
+    if (s_Hiding && s_Known != m_WorldBodies.end() && s_Known->second.change.Stored())
         return true;
 
     if (const auto s_Disabled = m_DisabledBodies.find(p_Change.id); s_Hiding && s_Disabled != m_DisabledBodies.end()) {
@@ -6168,8 +6272,10 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change, const coop::Po
         return !s_Hiding;
 
     auto& s_Body = m_Bodies[p_Change.id];
-    if ((!s_Store && s_Body.peerHidden) || (!s_Hiding && s_Actor->m_bBodyHidden))
+    if ((!s_Store && s_Body.peerHidden) || (!s_Hiding && BodyStorage::IsHidden(s_Actor)))
         return true;
+    if (!p_Change.container && s_Body.actor == s_Actor)
+        ResumeBodyPhysics(s_Body);
 
     // A previous holder's late release cannot reclaim a body picked up here. If both
     // games independently saw a natural fall, the host's fall takes precedence.
@@ -6220,14 +6326,27 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change, const coop::Po
 
         s_Body.actor = s_Actor;
         s_Body.handling = {};
-        HideBodyForPartner(p_Change.id, s_Actor);
-        m_WorldBodies.insert_or_assign(p_Change.id, coop::BodyFrame { p_Change });
+        if (s_Store) {
+            ForgetMovedBody(p_Change.id);
+            ClearBodyUnseen(p_Change.id);
+            s_Body.peerHidden = true;
+            auto& s_Saved = m_WorldBodies[p_Change.id];
+            if (!p_Pose.rotations.empty() || s_Saved.change.container != p_Change.container)
+                s_Saved.pose = p_Pose;
+            s_Saved.change = p_Change;
+            PresentContainerBody(s_Body, s_Saved, true);
+            BodyStorage::ClearActorIcon(s_Actor);
+        }
+        else {
+            HideBodyForPartner(p_Change.id, s_Actor);
+            m_WorldBodies.insert_or_assign(p_Change.id, coop::BodyFrame { p_Change });
+        }
         return true;
     }
 
     coop::Transform s_Ours;
 
-    if (!s_Actor->m_bEnabled || (CanMoveBodies() && !s_Actor->m_pRagdollHandler) || !ActorTransform(s_Actor, s_Ours))
+    if (!s_Actor->m_bEnabled || (!p_Change.container && CanMoveBodies() && !s_Actor->m_pRagdollHandler) || !ActorTransform(s_Actor, s_Ours))
         return false;
 
     if (s_Body.actor != s_Actor)
@@ -6241,12 +6360,15 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change, const coop::Po
     m_DownForPartner.insert(p_Change.id);
 
     auto& s_Saved = m_WorldBodies[p_Change.id];
-    if (p_Change.WorldPose() && p_Pose.rotations.empty() && !s_Saved.pose.rotations.empty()) {
+    if (p_Change.WorldPose() && p_Pose.rotations.empty() && !s_Saved.pose.rotations.empty() &&
+        s_Saved.change.container == p_Change.container) {
         if (p_Change.overEdge && !p_Change.Moving()) {
             s_Saved.pose.rootPos = s_Saved.pose.rootPos + (p_Change.xf.pos - s_Saved.change.xf.pos);
             s_Saved.change.xf = p_Change.xf;
         }
         s_Saved.change.phase = p_Change.phase;
+        s_Saved.change.container = p_Change.container;
+        s_Saved.change.closing = p_Change.closing;
         s_Saved.change.dead = p_Change.dead;
         s_Saved.change.overEdge = p_Change.overEdge;
     }
@@ -6255,6 +6377,11 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change, const coop::Po
 
     if (p_Change.Held() && !p_Change.WorldPose()) {
         HoldBody(p_Change.id, s_Actor, p_Change.xf, p_Change.phase == coop::BodyPhase::Dumping);
+        return true;
+    }
+
+    if (p_Change.container) {
+        PresentContainerBody(s_Body, s_Saved, true);
         return true;
     }
 
@@ -6922,7 +7049,39 @@ void SdkWorld::OnStandInItemCreated(uint32_t p_Ticket, TEntityRef<IItemBase> p_I
 }
 
 std::string SdkWorld::StandInItemTest(const std::string& p_Arg) {
-    if (p_Arg == "status") {
+    if (p_Arg == "placed") {
+        // A real, loose scene item for the bot's itemid command. Match by instance,
+        // since several props can share one repository ID.
+        coop::Transform s_Local;
+        if (!m_InScene || !GetLocalAvatar(s_Local))
+            return "standinitem: no 47";
+        const bool s_RepositoryReady = LoadItemRepository();
+        std::string s_Result = "standinitem: no placed item nearby";
+        float s_Nearest = 40.f;
+        ForEachItem([&](uint64_t p_Id, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
+            if (!m_SceneItemKeys.contains(p_Id) || m_CopyByItem.contains(p_Ref.m_pObj) ||
+                !p_Item->m_pItemConfigDescriptor || (p_Item->m_pOwner && p_Item->m_pOwner != p_Item->m_rSpawner))
+                return;
+            const auto* s_Model = ItemModel(*p_Item);
+            const auto& s_Pickup = p_Item->m_rItemPickupEnabled.m_entityRef;
+            if (!ItemModelVisible(s_Model) || !s_Pickup || !s_Pickup.GetProperty<bool>("m_bValue").Get())
+                return;
+            const auto s_Pos = ToTransform(s_Model->GetObjectToWorldMatrix()).pos;
+            const float s_Distance = coop::Distance(s_Pos, s_Local.pos);
+            if (s_Distance >= s_Nearest)
+                return;
+            const auto s_Repo = ItemRepository(p_Item);
+            if (StandInItems::VisualRepositoryId(s_Repo).empty() ||
+                (s_RepositoryReady && IsQuestItem(p_Item->m_pItemConfigDescriptor->m_ItemID)))
+                return;
+            s_Nearest = s_Distance;
+            s_Result = "standinitem: placed " + std::to_string(p_Id) + " repo " + s_Repo;
+        });
+        return s_Result;
+    }
+
+    unsigned long long s_Placed = 0;
+    if (p_Arg == "status" || std::sscanf(p_Arg.c_str(), "status %llu", &s_Placed) == 1) {
         std::string s_Status = "standinitem: models";
         const auto s_Describe = [&](const ZEntityRef& p_Ref, const std::string& p_Label) {
             const auto* s_Item = p_Ref.QueryInterface<ZHM5Item>();
@@ -6942,6 +7101,11 @@ std::string SdkWorld::StandInItemTest(const std::string& p_Arg) {
         }
         for (const auto& [s_Id, s_Copy] : m_Copies)
             s_Describe(s_Copy.item, "world " + std::to_string(s_Id));
+        if (s_Placed)
+            ForEachItem([&](uint64_t p_Id, ZHM5Item*, const ZEntityRef& p_Ref) {
+                if (p_Id == s_Placed && !m_CopyByItem.contains(p_Ref.m_pObj))
+                    s_Describe(p_Ref, "placed " + std::to_string(p_Id));
+            });
         return s_Status;
     }
 
@@ -8707,8 +8871,11 @@ void SdkWorld::CollectWorldSnapshot(coop::WorldSnapshot& p_Out) const {
             continue;
         auto s_Body = s_State;
 
-        if (s_Body.change.Held())
+        if (s_Body.change.Held()) {
             s_Body.change.phase = coop::BodyPhase::Released;
+            s_Body.change.container = 0;
+            s_Body.change.closing = false;
+        }
 
         p_Out.bodies.push_back(s_Body);
     }

@@ -16,6 +16,7 @@ public:
 
         m_ConfirmedHidden = true;
         p_Body.phase = BodyPhase::Hidden;
+        p_Body.closing = false;
         if (p_Body.container)
             p_Body.overEdge = false;
         m_Latest = p_Body;
@@ -27,7 +28,8 @@ public:
             return false;
 
         if (p_Body.Held()) {
-            const bool s_Started = m_Latest.phase != p_Body.phase || m_Latest.overEdge != p_Body.overEdge;
+            const bool s_Started = m_Latest.phase != p_Body.phase || m_Latest.overEdge != p_Body.overEdge ||
+                m_Latest.container != p_Body.container;
             m_Latest = p_Body;
             return s_Started;
         }
@@ -73,6 +75,9 @@ public:
 
         auto s_Change = m_Latest;
         s_Change.phase = s_Stored ? BodyPhase::Hidden : BodyPhase::Released;
+        // A disappearing actor alone cannot confirm which inventory accepted it.
+        s_Change.container = 0;
+        s_Change.closing = false;
         return Observe(s_Change, p_Now);
     }
 
@@ -86,6 +91,19 @@ private:
     bool m_WasDumped = false;
     bool m_ConfirmedHidden = false;
 };
+
+// The dump animation leaves the actor's origin at the start of the clip. Put the
+// local proxy under the hips so the bounds, interaction and HUD follow the model.
+// Keep the vertical offset and the exact world-space transform of the pelvis.
+inline void AnchorContainerPose(BodyFrame& p_Frame) {
+    auto& s_Pose = p_Frame.pose;
+    if (!p_Frame.change.container || s_Pose.rotations.size() < 2)
+        return;
+    const auto s_Rotation = s_Pose.rotations.front();
+    s_Pose.rootPos = s_Pose.rootPos + Rotate(s_Rotation, { s_Pose.pelvisPos.x, s_Pose.pelvisPos.y, 0.f });
+    s_Pose.pelvisPos.x = s_Pose.pelvisPos.y = 0.f;
+    p_Frame.change.xf = { s_Pose.rootPos, s_Rotation };
+}
 
 // Compare to the last published pose, so slow movement accumulates while small
 // solver fluctuations can come to rest.

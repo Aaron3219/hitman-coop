@@ -6,6 +6,7 @@
 #include "SteamLink.h"
 #include "CrashTrace.h"
 #include "BlackBox.h"
+#include "BodyStorage.h"
 #include "GameTweaks.h"
 #include "WorldScript.h"
 #include "CrashGuards.h"
@@ -310,6 +311,7 @@ void HitmanCoop::SaveBugReport(const std::string& p_Diagnostics) {
 HitmanCoop::~HitmanCoop() {
     ActorLifecycle::Uninstall();
     SceneClearHook::Uninstall();
+    BodyStorage::UninstallLedgeHooks();
     PoseHook::Uninstall();
     CrashGuards::Uninstall();
     MissionPresence::Uninstall();

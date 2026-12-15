@@ -2,12 +2,14 @@
 
 #include "BlackBox.h"
 #include "HeroMovement.h"
+#include "Log.h"
 #include "WoundedFlag.h"
 
 #include "CrashGuards.h"
 
 #include <Windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -36,9 +38,18 @@ struct ContainerRef {
 
 using Insert = void (*)(void*, TEntityRef<ZActor>*);
 using Attach = void (*)(ZActor*, const ContainerRef*);
+using StartUpdate = void (*)(void*);
+using ActivateTrack = bool (*)(void*, bool);
+using QueueCommand = void (*)(void*, const uint32_t*);
+using ApplyCommands = void (*)(void*);
 
 Insert g_Insert = nullptr;
 Attach g_Attach = nullptr;
+Insert g_Complete = nullptr;
+StartUpdate g_StartUpdate = nullptr;
+ActivateTrack g_ActivateTrack = nullptr;
+QueueCommand g_QueueCommand = nullptr;
+ApplyCommands g_ApplyCommands = nullptr;
 
 uintptr_t CallTarget(uintptr_t p_Opcode) {
     int32_t s_Displacement = 0;
@@ -66,7 +77,73 @@ bool Resolve() {
 
     g_Insert = reinterpret_cast<Insert>(s_Insert.front());
     g_Attach = reinterpret_cast<Attach>(s_Attach);
+    const auto s_Notify = CrashGuards::FindAll(
+        "48 8B 43 48 48 8D 54 24 30 48 8B 8B ?? ?? ?? ?? 48 89 44 24 30 48 8B 43 50 48 89 44 24 38 E8 ?? ?? ?? ?? "
+        "48 8B 4B 50 F6 81 79 11 00 00 01");
+    const auto s_Target = CrashGuards::FindAll(
+        "48 89 5C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 81 EC D0 00 00 00 80 3D ?? ?? ?? ?? 00 4C 8B EA");
+    if (s_Notify.size() == 1 && s_Target.size() == 1 && CallTarget(s_Notify.front() + 30) == s_Target.front())
+        g_Complete = reinterpret_cast<Insert>(s_Target.front());
+
+    // Resolve the complete opening sequence together. Registering the controller alone
+    // leaves it advancing from time zero every tick because its track is inactive.
+    const auto s_Open = CrashGuards::FindAll(
+        "F7 43 18 FB FF FF FF 0F 85 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B 73 48 C7 43 18 03 00 00 00 "
+        "0F B6 86 50 01 00 00 D0 E8 A8 01 75 0E 33 D2 48 8B CE E8 ?? ?? ?? ?? 48 8B 73 48 48 8D 8E 58 01 00 00 "
+        "C7 84 24 ?? ?? ?? ?? 05 00 00 00 48 8D 94 24 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B CE E8 ?? ?? ?? ??");
+    const auto s_Register = CrashGuards::FindAll(
+        "48 8B C4 48 89 58 08 48 89 70 10 57 48 83 EC 40 33 FF C6 81 1D 01 00 00 01 48 8B D9");
+    const auto s_Activate = CrashGuards::FindAll(
+        "40 55 57 41 56 48 8B EC 48 83 EC 60 48 83 B9 A0 00 00 00 00 44 0F B6 F2 48 8B F9");
+    // The per-frame update must use the same timeline functions as the opening sequence.
+    const auto s_Advance = CrashGuards::FindAll(
+        "48 89 83 98 00 00 00 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B 47 48 F3 41 0F 5E F0 F3 0F 11 B7 18 01 00 00 "
+        "80 B8 3C 01 00 00 00 74 ?? 0F 57 FF");
+    if (s_Open.size() == 1 && s_Register.size() == 1 && s_Activate.size() == 1 && s_Advance.size() == 1 &&
+        CallTarget(s_Open.front() + 16) == s_Register.front() && CallTarget(s_Open.front() + 50) == s_Activate.front() &&
+        CallTarget(s_Open.front() + 85) == CallTarget(s_Advance.front() + 7) &&
+        CallTarget(s_Open.front() + 93) == CallTarget(s_Advance.front() + 15)) {
+        g_StartUpdate = reinterpret_cast<StartUpdate>(s_Register.front());
+        g_ActivateTrack = reinterpret_cast<ActivateTrack>(s_Activate.front());
+        g_QueueCommand = reinterpret_cast<QueueCommand>(CallTarget(s_Open.front() + 85));
+        g_ApplyCommands = reinterpret_cast<ApplyCommands>(CallTarget(s_Open.front() + 93));
+    }
     return true;
+}
+
+bool CompleteBody(const TEntityRef<ZActor>& p_Body, void* p_Container) noexcept {
+    __try {
+        auto s_Body = p_Body;
+        g_Complete(p_Container, &s_Body);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Never switch to BC_OPENING without an active timeline. Otherwise the prop stays
+// busy indefinitely, even when the local player tries to use it afterwards.
+bool StartContainerTrack(uint8_t* p_Container) noexcept {
+    __try {
+        auto* s_Track = *reinterpret_cast<uint8_t**>(p_Container + 0x48);
+        if (!s_Track)
+            return false;
+        if (!(s_Track[0x150] & 2)) {
+            g_ActivateTrack(s_Track, false);
+            s_Track = *reinterpret_cast<uint8_t**>(p_Container + 0x48);
+            if (!s_Track || !(s_Track[0x150] & 2))
+                return false;
+        }
+        constexpr uint32_t c_ManualTime = 5;
+        g_QueueCommand(s_Track + 0x158, &c_ManualTime);
+        g_ApplyCommands(s_Track);
+        g_StartUpdate(p_Container);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 bool InsertBody(const TEntityRef<ZActor>& p_Body, const ContainerRef& p_Container) noexcept {
@@ -91,13 +168,25 @@ struct VictimMovement {
     uint32_t victimOffset = 0;
 };
 
-VictimMovement FindVictimMovement(const char* p_Pattern, size_t p_Offset, EBaseMovementType p_Type, uint32_t p_VictimOffset = 0x50) {
+VictimMovement FindVictimMovement(const char* p_Pattern, size_t p_Offset, EBaseMovementType p_Type, uint32_t p_VictimOffset = HeroMovement::c_VictimAt) {
     const auto s_Sites = CrashGuards::FindAll(p_Pattern);
     uint32_t s_Field = 0;
     if (s_Sites.size() == 1)
         std::memcpy(&s_Field, reinterpret_cast<const void*>(s_Sites.front() + p_Offset), sizeof(s_Field));
 
     return { s_Field, p_Type, p_VictimOffset };
+}
+
+const VictimMovement& PushVictimMovement() {
+    static const auto s_Move = FindVictimMovement("4C 89 BF E0 06 00 00 81 67 20 DF EF FF FF 44 88 BF C0 06 00 00 EB ?? 49 8B FF "
+        "48 89 BB ?? ?? ?? ??", 29, EBaseMovementType::eMovementPushVictimThroughWindowAndRail);
+    return s_Move;
+}
+
+const VictimMovement& PullVictimMovement() {
+    static const auto s_Move = FindVictimMovement("4C 89 BF 28 07 00 00 44 89 BF 30 07 00 00 81 67 20 D1 EE FF FF EB ?? 49 8B FF "
+        "48 89 BB ?? ?? ?? ??", 29, EBaseMovementType::eMovementPullVictimFromWindow);
+    return s_Move;
 }
 
 const VictimMovement& KickVictimMovement() {
@@ -122,22 +211,90 @@ bool IsCurrentMovement(const ZHitman5* p_Player, const void* p_Move) noexcept {
     return HeroMovement::IsCurrent(p_Player, BodyStorage::CurrentMovementSlot(), p_Move, ReadGuarded);
 }
 
-bool ReadVictim(ZHitman5* p_Player, const VictimMovement& p_Movement, ZActor*& p_Body) noexcept {
-    if (!p_Movement.playerOffset || p_Movement.playerOffset >= 0x1238 || p_Movement.playerOffset % alignof(void*) != 0)
-        return false;
+const uint8_t* OwnedMovement(const ZHitman5* p_Player, const VictimMovement& p_Movement) noexcept {
+    if (!p_Player || !p_Movement.playerOffset || p_Movement.playerOffset >= 0x1238 || p_Movement.playerOffset % alignof(void*) != 0)
+        return nullptr;
 
     __try {
         const auto* s_Move = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(p_Player) + p_Movement.playerOffset);
-        if (!s_Move || *reinterpret_cast<const ZHitman5* const*>(s_Move + 0x38) != p_Player ||
-            *reinterpret_cast<const EBaseMovementType*>(s_Move + 0x28) != p_Movement.type || !IsCurrentMovement(p_Player, s_Move))
+        if (!s_Move || *reinterpret_cast<const ZHitman5* const*>(s_Move + HeroMovement::c_OwnerAt) != p_Player ||
+            *reinterpret_cast<const EBaseMovementType*>(s_Move + HeroMovement::c_TypeAt) != p_Movement.type)
+            return nullptr;
+        return s_Move;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool ReadVictim(ZHitman5* p_Player, const VictimMovement& p_Movement, ZActor*& p_Body, void** p_Container = nullptr) noexcept {
+    __try {
+        const auto* s_Move = OwnedMovement(p_Player, p_Movement);
+        if (!s_Move || !IsCurrentMovement(p_Player, s_Move))
             return false;
 
         p_Body = *reinterpret_cast<ZActor* const*>(s_Move + p_Movement.victimOffset);
+        if (p_Container && p_Movement.type == EBaseMovementType::eMovementDumpBody)
+            *p_Container = *reinterpret_cast<void* const*>(s_Move + 0x6D0);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// Slot 13 evaluates the prompt and input before any of these movements becomes current.
+// Push can pick again in slot 5 when an input is pending. Filter both selections.
+using HeroMovement::LedgeAction;
+using LedgeCheck = void (*)(uint8_t*);
+struct LedgeHook {
+    void** slot = nullptr;
+    LedgeCheck original = nullptr;
+    LedgeCheck replacement = nullptr;
+};
+std::array<LedgeHook, 4> g_LedgeHooks {};
+std::atomic<const ZActor*> g_LedgePartner = nullptr;
+
+template <size_t Index, LedgeAction Action>
+void EvaluateLedge(uint8_t* p_Move) {
+    g_LedgeHooks[Index].original(p_Move);
+    HeroMovement::SuppressPartnerAction(p_Move, g_LedgePartner.load(), Action);
+}
+
+bool ReplaceCheck(void** p_Slot, LedgeCheck p_Expected, LedgeCheck p_New) {
+    DWORD s_Old = 0;
+    if (!VirtualProtect(p_Slot, sizeof(void*), PAGE_READWRITE, &s_Old))
+        return false;
+    auto* s_Expected = reinterpret_cast<void*>(p_Expected);
+    const auto s_Previous = InterlockedCompareExchangePointer(p_Slot, reinterpret_cast<void*>(p_New), s_Expected);
+    VirtualProtect(p_Slot, sizeof(void*), s_Old, &s_Old);
+    return s_Previous == s_Expected;
+}
+
+template <size_t Index, LedgeAction Action, size_t N>
+bool HookLedgeCheck(const ZHitman5* p_Player, const VictimMovement& p_Movement, size_t p_Index, const uint8_t (&p_Start)[N]) {
+    auto& s_Hook = g_LedgeHooks[Index];
+    if (s_Hook.slot)
+        return true;
+
+    // Check the concrete movement, its owner and the method before touching a shared
+    // table. Leave an unknown build or another mod's replacement alone.
+    const auto* s_Move = OwnedMovement(p_Player, p_Movement);
+    void** s_Table = nullptr;
+    LedgeCheck s_Original = nullptr;
+    uint8_t s_Start[N];
+    if (!s_Move || p_Movement.victimOffset != HeroMovement::c_VictimAt ||
+        !ReadGuarded(s_Move, &s_Table, sizeof(s_Table)) || !s_Table ||
+        !ReadGuarded(s_Table + p_Index, &s_Original, sizeof(s_Original)) || !s_Original ||
+        !ReadGuarded(reinterpret_cast<const void*>(s_Original), s_Start, N) || std::memcmp(s_Start, p_Start, N) != 0)
+        return false;
+
+    s_Hook.original = s_Original;
+    s_Hook.replacement = EvaluateLedge<Index, Action>;
+    if (!ReplaceCheck(s_Table + p_Index, s_Original, s_Hook.replacement))
+        return false;
+    s_Hook.slot = s_Table + p_Index;
+    return true;
 }
 
 VictimMovement ResolveTakeDown() {
@@ -271,7 +428,7 @@ void RemoveIcon(ActorIcon p_SetIcon, ZActor* p_Actor) noexcept {
 bool Hide(SetBodyHidden p_Hide, ZActor* p_Actor) noexcept {
     __try {
         p_Hide(p_Actor, true);
-        return p_Actor->m_bBodyHidden;
+        return BodyStorage::IsHidden(p_Actor);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -386,12 +543,39 @@ bool BodyStorage::Store(const TEntityRef<ZActor>& p_Body, const ZEntityRef& p_Re
         s_After.actors[s_Before.count].m_entityRef != p_Body.m_entityRef)
         return false;
 
-    p_BecameFull = s_After.count == s_After.capacity;
+    // Completion notifies the actor manager and the container's listeners, including ContainerFull.
+    const bool s_Notified = g_Complete && CompleteBody(p_Body, p_Container);
+    p_BecameFull = !s_Notified && s_After.count == s_After.capacity;
     return true;
 }
 
-bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body, Action& p_Action) {
+bool BodyStorage::Closing(const void* p_Container) {
+    const auto* s_Bytes = static_cast<const uint8_t*>(p_Container);
+    return s_Bytes && *reinterpret_cast<const ZHM5BodyContainer_EBCState*>(s_Bytes + 0x18) == ZHM5BodyContainer_EBCState::BC_CLOSING;
+}
+
+void BodyStorage::AnimateContainer(void* p_Container, bool p_Start) {
+    using State = ZHM5BodyContainer_EBCState;
+    Contents s_Contents;
+    if (!g_StartUpdate || !Read(p_Container, s_Contents) || s_Contents.count >= s_Contents.capacity)
+        return;
+    auto* s_Bytes = static_cast<uint8_t*>(p_Container);
+    if (*reinterpret_cast<ZHM5BodyContainer_eBCCloseMode*>(s_Bytes + 0x78) != ZHM5BodyContainer_eBCCloseMode::BC_AUTOCLOSE)
+        return;
+
+    auto& s_State = *reinterpret_cast<State*>(s_Bytes + 0x18);
+    if (p_Start && (s_State == State::BC_CLOSED || s_State == State::BC_CLOSING) && StartContainerTrack(s_Bytes))
+        s_State = State::BC_OPENING;
+    // The native timer only knows about the local player. Keep it alive while the
+    // peer is still animating. It counts down on its own if packets stop.
+    if (s_State == State::BC_OPEN)
+        *reinterpret_cast<float*>(s_Bytes + 0x114) = 0.04f;
+}
+
+bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body, Action& p_Action, void** p_Container) {
     p_Body = nullptr;
+    if (p_Container)
+        *p_Container = nullptr;
     p_Action = Action::Drag;
     if (!p_Player)
         return false;
@@ -413,7 +597,7 @@ bool BodyStorage::GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, 
     for (const auto& s_Dump : s_Dumps)
         if ((p_ActiveMovements & (uint64_t { 1 } << static_cast<unsigned>(s_Dump.type))) != 0) {
             p_Action = s_Dump.type == Move::eMovementDumpBody ? Action::Container : Action::OverEdge;
-            return ReadVictim(p_Player, s_Dump, p_Body) && p_Body;
+            return ReadVictim(p_Player, s_Dump, p_Body, p_Container) && p_Body;
         }
 
     static const auto s_Read = []() -> PlayerBody {
@@ -493,6 +677,38 @@ int32_t BodyStorage::CurrentMovementType(const ZHitman5* p_Player) {
     return HeroMovement::Type(p_Player, CurrentMovementSlot(), ReadGuarded);
 }
 
+void BodyStorage::SetLedgePartner(ZHitman5* p_Player, ZActor* p_Partner) {
+    if (!p_Partner) {
+        g_LedgePartner = nullptr;
+        return;
+    }
+    if (!p_Player || g_LedgePartner.load() == p_Partner)
+        return;
+
+    constexpr uint8_t c_Push[] { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57,
+        0x48, 0x81, 0xEC, 0xB0, 0, 0, 0, 0xC6, 0x41, 0x70, 0 };
+    constexpr uint8_t c_Refresh[] { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x80, 0xB9, 0xC0, 0x06, 0, 0, 0, 0x48, 0x8B, 0xD9 };
+    constexpr uint8_t c_Pull[] { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x70,
+        0xC6, 0x41, 0x0D, 0, 0x48, 0x8D, 0xB1, 0xE0, 0x06, 0, 0 };
+    constexpr uint8_t c_Kick[] { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x30, 0xC6, 0x41, 0x70, 0,
+        0x48, 0x8B, 0xD9, 0xC6, 0x41, 0x0D, 0 };
+    const bool s_Push = HookLedgeCheck<0, LedgeAction::Push>(p_Player, PushVictimMovement(), 13, c_Push);
+    const bool s_Refresh = HookLedgeCheck<1, LedgeAction::Push>(p_Player, PushVictimMovement(), 5, c_Refresh);
+    const bool s_Pull = HookLedgeCheck<2, LedgeAction::Pull>(p_Player, PullVictimMovement(), 13, c_Pull);
+    const bool s_Kick = HookLedgeCheck<3, LedgeAction::Kick>(p_Player, KickVictimMovement(), 13, c_Kick);
+    g_LedgePartner = p_Partner;
+    CoopLog::Fmt(s_Push && s_Refresh && s_Pull && s_Kick ? coop::LogLevel::Info : coop::LogLevel::Warn, "partner",
+        "window and ledge restrictions: push %d, refresh %d, pull %d, kick %d", s_Push, s_Refresh, s_Pull, s_Kick);
+}
+
+void BodyStorage::UninstallLedgeHooks() {
+    g_LedgePartner = nullptr;
+    for (auto& s_Hook : g_LedgeHooks) {
+        if (s_Hook.slot && ReplaceCheck(s_Hook.slot, s_Hook.replacement, s_Hook.original))
+            s_Hook.slot = nullptr;
+    }
+}
+
 ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMovements) {
     if (!p_Player || !p_ActiveMovements)
         return nullptr;
@@ -508,12 +724,10 @@ ZActor* BodyStorage::GetPairedVictim(ZHitman5* p_Player, uint64_t p_ActiveMoveme
         ResolveTakeDown(),
         FindVictimMovement("4C 89 BF 34 04 00 00 44 88 BF 3C 04 00 00 C7 87 40 04 00 00 00 FF 00 FF 81 67 20 F9 EB FF FF "
             "EB ?? 49 8B FF 48 89 BB ?? ?? ?? ??", 39, Move::eMovementFiberWireKill),
-        FindVictimMovement("4C 89 BF 28 07 00 00 44 89 BF 30 07 00 00 81 67 20 D1 EE FF FF EB ?? 49 8B FF "
-            "48 89 BB ?? ?? ?? ??", 29, Move::eMovementPullVictimFromWindow),
+        PullVictimMovement(),
         FindVictimMovement("44 89 BF 10 07 00 00 81 67 20 DF EF FF FF 44 88 BF 54 07 00 00 EB ?? 49 8B FF "
             "48 89 BB ?? ?? ?? ??", 29, Move::eMovementGrabVictim),
-        FindVictimMovement("4C 89 BF E0 06 00 00 81 67 20 DF EF FF FF 44 88 BF C0 06 00 00 EB ?? 49 8B FF "
-            "48 89 BB ?? ?? ?? ??", 29, Move::eMovementPushVictimThroughWindowAndRail),
+        PushVictimMovement(),
         FindVictimMovement("44 88 7F 70 C6 87 6B 02 00 00 01 44 89 BF C1 06 00 00 EB ?? 49 8B FF "
             "48 89 BB ?? ?? ?? ??", 26, Move::eMovementContextKill),
         KickVictimMovement(),
@@ -562,6 +776,11 @@ ZActor* BodyStorage::GetSubdueTarget(const ZHitman5* p_Player) {
     return p_Player && s_Fields.selector ? ReadSubdueTarget(p_Player, s_Fields) : nullptr;
 }
 
+bool BodyStorage::IsHidden(const ZActor* p_Body) {
+    // SetBodyHidden tests byte 0x117C, mask 0x20. Both supported SDKs name bit 37 m_bUnk37.
+    return p_Body && p_Body->m_bUnk37;
+}
+
 void BodyStorage::MarkHidden(ZActor* p_Body) {
     if (!p_Body)
         return;
@@ -579,7 +798,7 @@ void BodyStorage::MarkHidden(ZActor* p_Body) {
         return nullptr;
     }();
     if (!s_Hide || !Hide(s_Hide, p_Body))
-        p_Body->m_bBodyHidden = true;
+        p_Body->m_bUnk37 = true;
     ClearActorIcon(p_Body);
 }
 
