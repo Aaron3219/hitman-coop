@@ -257,6 +257,20 @@ logged `not sent yet` and sent once they are, if it still plays (a line's voice 
 A line's key is its place in the scene; inside IOI's generated conversation templates (root named
 `Conversation`, ids new in every content build) members count by name (`plugin/Src/SceneKeys.h`),
 so two games on different content builds (Steam and Epic, or two patch levels) still agree.
+The blueprint constructor supplies the names while loading. Only numeric member mappings survive
+in the voice catalog, since the factory can have a null blueprint by the time the scene is scanned.
+To check a build solo, start a fresh mission and look for `keys | dialogue placements keyed by name`.
+The first count measures actual placement keys in this scene. The load and resource counts cover
+the whole process, including resources reused across restarts. On Steam 3.300.1 Dartmoor had 857
+dialogue placements. Zero named placements there indicates a regression.
+
+The same constructor also captures mission pin connections and forwardings. The `script` log
+reports wired factories, how many lacked a live blueprint, mismatched factories skipped, and
+reachable outcome targets. Compare both peers on the same mission. For NPCs more than a metre
+apart the receiving game's `check` line distinguishes protected interactions, missing entities,
+immediate placement rejection, and movement since a confirmed placement. A local Talk To
+activation requests ownership through the session while the current driver keeps control.
+
 Both halves can be run by one player:
 
 1. The side that starts the line: host a mission with the bot joined (it gets in sync on its

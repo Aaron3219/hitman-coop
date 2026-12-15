@@ -2241,8 +2241,8 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
         const auto& s_Npcs = Npcs();
         const auto s_Npc = std::ranges::find(s_Npcs, s_Id, &NpcState::id);
         const bool s_RunningScene = s_Change.owner == MyOwner() && s_Npc != s_Npcs.end() && (s_Npc->flags & NpcFlag_StoryScene);
-        if (!InContact(s_Id) && !s_RunningScene)
-            m_World.SetNpcTransform(s_Id, s_Change.xf);
+        if (!InContact(s_Id) && !s_RunningScene && m_World.SetNpcTransform(s_Id, s_Change.xf) != NpcPlacement::Applied)
+            Log(LogLevel::Debug, "npc", "handoff placement blocked for %016llx", static_cast<unsigned long long>(s_Id));
         if (s_Change.owner == MyOwner()) {
             m_NpcSent.emplace(s_Id, SentNpc { s_Change.xf, -100.0, 0, {}, m_NpcTick });
         }
@@ -2294,7 +2294,7 @@ void Session::ReconcilePuppets() {
             m_World.ClearNpcPose(s_Npc.id);
             if (const auto s_Puppet = m_Puppets.find(s_Npc.id); s_Puppet != m_Puppets.end()) {
                 s_Puppet->second.posed = false;
-                s_Puppet->second.hasPlaced = false;
+                s_Puppet->second.lastPlacement.reset();
             }
         }
 
@@ -2702,9 +2702,18 @@ void Session::UpdatePuppets(double p_Now) {
         const bool s_Near = !s_HaveLocal || Distance(s_Local.pos, s_Motion.xf.pos) < m_Config.puppetNearRange;
 
         if (s_Near || (m_PuppetFrame + static_cast<uint32_t>(s_Id)) % 2 == 0) {
-            m_World.SetNpcTransform(s_Id, s_Motion.xf, s_Motion.root);
-            s_Puppet.placed = s_Motion.xf;
-            s_Puppet.hasPlaced = true;
+            const auto s_Result = m_World.SetNpcTransform(s_Id, s_Motion.xf, s_Motion.root);
+            s_Puppet.lastPlacement = s_Result;
+            if (s_Result == NpcPlacement::Applied)
+                s_Puppet.placed = s_Motion.xf;
+            else {
+                auto& s_Count = s_Result == NpcPlacement::Protected ? m_LogCount.protectedMoves :
+                    s_Result == NpcPlacement::Missing ? m_LogCount.missingMoves : m_LogCount.rejectedMoves;
+                if (++s_Count == 1)
+                    Log(LogLevel::Debug, "npc", "placement blocked for %016llx: %s", static_cast<unsigned long long>(s_Id),
+                        s_Result == NpcPlacement::Protected ? "local interaction or down" :
+                        s_Result == NpcPlacement::Missing ? "no spatial entity" : "position differed immediately after placement");
+            }
         }
 
         if (p_Now - s_Puppet.lastPose < c_PoseHold && s_Puppet.pose.SampleAt(s_SenderTime, m_NpcPoseScratch)) {
@@ -2856,6 +2865,25 @@ void Session::FinishNpcCheck(double p_Now) {
         else
             s_Why = std::string("we run it; there ") + ((s_Theirs.flags & NpcCheck_Puppet) ? "a puppet" : "not a puppet, their AI runs it");
 
+        if (s_Mine.flags & NpcFlag_StoryScene)
+            s_Why += m_World.IsLocalStoryTalkActive(s_Theirs.id) ? ", local talk" : ", local scene";
+        if (const auto s_Puppet = m_Puppets.find(s_Theirs.id); s_Puppet != m_Puppets.end() && m_Puppeted.contains(s_Theirs.id)) {
+            const auto& s_Copy = s_Puppet->second;
+            if (s_Copy.lastPlacement == NpcPlacement::Applied) {
+                char s_Detail[80];
+                std::snprintf(s_Detail, sizeof(s_Detail), ", moved %.1f m since placement, last target %.1f m from peer",
+                    Distance(s_Mine.xf.pos, s_Copy.placed.pos), Distance(s_Theirs.pos, s_Copy.placed.pos));
+                s_Why += s_Detail;
+            }
+            else if (s_Copy.lastPlacement == NpcPlacement::Rejected)
+                s_Why += ", placement rejected";
+            else if (s_Copy.lastPlacement == NpcPlacement::Protected)
+                s_Why += ", placement protected";
+            else if (s_Copy.lastPlacement == NpcPlacement::Missing)
+                s_Why += ", spatial missing";
+            else
+                s_Why += ", awaiting placement";
+        }
         s_Worst.push_back({ s_D, s_Theirs.id, s_Why });
     }
 
@@ -2865,7 +2893,7 @@ void Session::FinishNpcCheck(double p_Now) {
     std::sort(s_Worst.begin(), s_Worst.end(), [](const Off& a, const Off& b) { return a.distance > b.distance; });
 
     for (size_t i = 0; i < std::min<size_t>(s_Worst.size(), 6); ++i) {
-        char s_Line[160];
+        char s_Line[224];
         std::snprintf(s_Line, sizeof(s_Line), "%s%016llx %.1f m (%s)", i ? "; " : "", static_cast<unsigned long long>(s_Worst[i].id),
             s_Worst[i].distance, s_Worst[i].why.c_str());
         r.worst += s_Line;
@@ -2891,13 +2919,16 @@ void Session::MeasurePuppetDrift() {
     for (const auto& s_Npc : Npcs()) {
         const auto s_It = m_Puppets.find(s_Npc.id);
 
-        if (s_It == m_Puppets.end() || !s_It->second.hasPlaced || !m_Puppeted.count(s_Npc.id))
+        if (s_It == m_Puppets.end() || s_It->second.lastPlacement != NpcPlacement::Applied || !m_Puppeted.count(s_Npc.id))
             continue;
 
         const float s_Drift = Distance(s_Npc.xf.pos, s_It->second.placed.pos);
         m_LogCount.driftSum += s_Drift;
         ++m_LogCount.driftCount;
-        m_LogCount.driftMax = std::max(m_LogCount.driftMax, s_Drift);
+        if (s_Drift > m_LogCount.driftMax) {
+            m_LogCount.driftMax = s_Drift;
+            m_LogCount.driftId = s_Npc.id;
+        }
 
     }
 }
@@ -2964,7 +2995,7 @@ void Session::LogStats(double p_Now) {
         " | sent %.1f snapshots/s (%.0f npcs/s), %.1f poses/s (%.1f whole, %.0f bones each), %zu posed"
         " | got %.1f snapshots/s (%.0f npcs/s), %.1f poses/s, %u waiting for a whole one, %zu puppets posed"
         " | %u changed hands, puppets +%u -%u (%u absent at owner, %u hit by our 47) | puppet drift avg %.2f m, max %.2f m"
-        " | playback delay npcs %.0f ms, partner %.0f ms",
+        " | playback delay npcs %.0f ms, partner %.0f ms | worst drift %016llx, placements protected %u missing %u rejected %u",
         IsSynced() ? "together" : "connected, not together", s_Stats.rttMs, m_MinRtt < 1e8 ? m_MinRtt : 0.0, s_Stats.pingMs, s_Stats.lossPercent,
         s_Stats.jitterMs, s_OutKbps, s_InKbps, s_Stats.reliablePending, static_cast<unsigned long long>(s_Stats.unreliableDeferred),
         static_cast<unsigned long long>(s_Stats.unreliableDropped), static_cast<unsigned long long>(s_Stats.unreliableLate),
@@ -2975,7 +3006,8 @@ void Session::LogStats(double p_Now) {
         c.snapshotsIn / s_Span, c.npcsIn / s_Span, c.posesIn / s_Span, c.posesWaiting, s_Posed,
         c.ownerChanges, c.puppetsOn, c.puppetsOff, c.staleReleased, c.claims,
         c.driftCount ? c.driftSum / c.driftCount : 0.0, c.driftMax,
-        (m_RemoteAvatar.Delay() + std::max(0.0, m_Config.npcInterval - m_Config.avatarInterval)) * 1000.0, m_RemoteAvatar.Delay() * 1000.0);
+        (m_RemoteAvatar.Delay() + std::max(0.0, m_Config.npcInterval - m_Config.avatarInterval)) * 1000.0, m_RemoteAvatar.Delay() * 1000.0,
+        static_cast<unsigned long long>(c.driftId), c.protectedMoves, c.missingMoves, c.rejectedMoves);
 }
 
 } // namespace coop

@@ -92,3 +92,32 @@ TEST(SceneKeys_AConversationMemberWithoutANameKeepsItsId) {
     CHECK(Part(s_Members, 9) == 9);
     CHECK(Part(s_Members, 8) == SceneKeys::NamedMember("Named"));
 }
+
+TEST(SceneKeys_ConversationSurvivesReleaseOfTheBlueprintData) {
+    SceneKeys::Conversations s_Catalog;
+    const auto s_Load = [&](uint64_t p_Resource, Template p_Data) {
+        s_Catalog.Capture(p_Resource, p_Data.root, p_Data.members, [](const Member& p) { return p.id; },
+            [](const Member& p) { return p.name; });
+    };
+    // At scene scan time the factory still supplies resource and member ids, but no blueprint.
+    s_Load(11, c_Patch4);
+    s_Load(12, c_Patch3);
+    const auto s_First = s_Catalog.Find(11);
+    const auto s_Second = s_Catalog.Find(12);
+    CHECK(s_First && s_Second);
+    if (!s_First || !s_Second)
+        return;
+    CHECK(s_First->Part(0x90b39e03bb664ccd) == SceneKeys::NamedMember(c_ButlerLine));
+    CHECK(s_First->Part(0x90b39e03bb664ccd) == s_Second->Part(0xb8064fcccb0f64bf));
+    CHECK(s_First->Part(7) == 7);
+    CHECK(!s_Catalog.Find(13));
+
+    // Reloading a resource replaces its mapping without invalidating a walk already in progress.
+    s_Load(11, c_Patch3);
+    CHECK(s_Catalog.Find(11)->Part(0x90b39e03bb664ccd) == 0x90b39e03bb664ccd);
+    CHECK(s_First->Part(0x90b39e03bb664ccd) == SceneKeys::NamedMember(c_ButlerLine));
+    s_Load(11, { 0, { { 1, "DialogLine" } } });
+    CHECK(!s_Catalog.Find(11));
+    s_Load(12, { -1, {} });
+    CHECK(!s_Catalog.Find(12));
+}

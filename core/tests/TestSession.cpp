@@ -828,6 +828,27 @@ TEST(Session_DriftDoesNotEnableADuplicateNpcDriver) {
     CHECK(Distance(d.hostWorld.npcs.at(0x1001).xf.pos, d.clientWorld.npcs.at(0x1001).xf.pos) < 1.f);
 }
 
+TEST(Session_RejectedPlacementsAreNotReportedAsMovementAfterPlacement) {
+    Duo d(44);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = d.clientWorld.player.pos = FakeWorld::Center(0x1000);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(1.0, false);
+    constexpr uint64_t c_Id = 0x1001;
+    REQUIRE(d.clientWorld.puppets.contains(c_Id));
+    d.clientWorld.unplaceable.insert(c_Id);
+    d.hostWorld.npcs.at(c_Id).xf.pos.x += 20.f;
+    d.Step(12.0, false);
+    CHECK(HasLogLine(d.clientWorld, "placement blocked for 0000000000001001"));
+    CHECK(HasLogLine(d.clientWorld, "placement rejected"));
+    CHECK(!HasLogLine(d.clientWorld, "max 20.00 m"));
+    d.clientWorld.unplaceable.clear();
+    d.Step(1.0, false);
+    CHECK(Distance(d.hostWorld.npcs.at(c_Id).xf.pos, d.clientWorld.npcs.at(c_Id).xf.pos) < 0.1f);
+}
+
 TEST(Session_StoryNpcKeepsTheGameRunningItsScene) {
     Duo d(45);
     d.HostLoads(c_Miami, 3);
@@ -889,6 +910,14 @@ TEST(Session_StoryTalkCanRunNearTheGuestAndTakesPriorityWhenAccepted) {
     d.Step(2.0, false);
     CHECK(d.hostWorld.puppets.contains(c_TalkNpc));
     CHECK(!d.clientWorld.puppets.contains(c_TalkNpc));
+
+    // Both scripts can activate Talk To. The non-owner must still follow the driver.
+    d.hostWorld.activeTalks.insert(c_TalkNpc);
+    d.clientWorld.npcs.at(c_TalkNpc).xf.pos.x += 7.f;
+    d.Step(2.0, false);
+    CHECK(d.hostWorld.puppets.contains(c_TalkNpc));
+    CHECK(!d.clientWorld.puppets.contains(c_TalkNpc));
+    CHECK(Distance(d.hostWorld.npcs.at(c_TalkNpc).xf.pos, d.clientWorld.npcs.at(c_TalkNpc).xf.pos) < 0.1f);
 }
 
 // Players crossing back and forth by an NPC: it changes hands at most once in ownerHoldTime (each

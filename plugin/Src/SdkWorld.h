@@ -18,8 +18,10 @@
 #include "Log.h"
 #include "PartnerPuppet.h"
 #include "PoseHook.h"
+#include "SceneKeys.h"
 #include "WorldScript.h"
 #include "MissionPresence.h"
+#include "MissionGraph.h"
 
 #include "Glacier/EntityFactory.h"
 #include "Glacier/Enums.h"
@@ -61,8 +63,8 @@ public:
     void ReleaseRemoteVictim() override;
     void ListNpcs(std::vector<coop::NpcState>& p_Out) const override;
     bool IsStoryTalkTarget(uint64_t p_Id) const override { return m_StoryTalkTargets.contains(p_Id); }
-    bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return m_LocalTalkActors.contains(FindNpc(p_Id)); }
-    void SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override;
+    bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return m_ActiveStoryTalks.contains(p_Id); }
+    coop::NpcPlacement SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override;
     void SetNpcPuppet(uint64_t p_Id, bool p_Puppet) override;
     bool IsLocallyPaused() const override;
     void SetPartnerPaused(bool p_Paused) override;
@@ -339,9 +341,8 @@ public:
     bool m_DoorsFound = false;
     double m_DoorsSearchAt = 0.0;
     void FindDoors();
-    // Once per scene scan: how the running game shows the conversation templates around the dialogue
-    // lines (for the name-keyed conversation lines, SceneKeys::KeyedByName).
-    void LogConversationTemplates() const;
+    // Called on the resource loader thread before the factory discards the blueprint.
+    void CaptureBlueprint(uint64_t p_Resource, const STemplateEntityBlueprint& p_Data);
     void CollectDoorChanges(std::vector<coop::ItemChange>& p_Out);
     void ApplyPeerDoor(const coop::ItemChange& p_Change);
     struct ScenePlacement {
@@ -351,6 +352,7 @@ public:
         uint64_t parentBlueprint = 0;
         uint64_t member = 0;
         bool localPlayerOnly = false;
+        bool keyedByName = false;
     };
     void ForEachSceneEntity(const std::function<void(uint64_t, const ZEntityRef&, const ScenePlacement&)>& p_Do) const;
     // The same in parts: the scene's loaded parts (its bricks, and its root when that isn't one)
@@ -575,7 +577,7 @@ public:
     std::unordered_map<uint64_t, StoryActivity> m_StoryActivity;
     std::unordered_set<uint64_t> m_StoryActors;
     std::unordered_set<uint64_t> m_StoryTalkTargets;
-    std::unordered_set<const ZActor*> m_LocalTalkActors;
+    std::unordered_set<uint64_t> m_ActiveStoryTalks;
     double m_NextStoryActorScan = 0.0;
     void UpdateStoryActors();
     uint64_t m_SelectedStory = 0;
@@ -761,6 +763,8 @@ public:
     static SMatrix ToMatrix(const coop::Transform& p_Xf);
 
 private:
+    SceneKeys::Conversations m_Conversations;
+    MissionGraph::WiringCatalog m_Wiring;
     // Everything the mod holds of the scene, the stand-in included (it is only forgotten here).
     void LetGoOfScene();
     // The clear BeginSceneClear armed, until FinishSceneClear: shared with the callback inside it.

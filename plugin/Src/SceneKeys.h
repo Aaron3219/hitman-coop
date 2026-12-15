@@ -1,7 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 
 // An entity's key: its place in the scene, worked out the same way in both players' games.
 namespace SceneKeys {
@@ -66,4 +70,56 @@ uint64_t TemplateMemberPart(uint64_t p_Id, int64_t p_RootIndex, const Members& p
         return p_Id;
     return MemberPart(p_Id, p_Members, p_IdOf, p_NameOf);
 }
+
+// The game can release the blueprint before the first scene walk. Keep only the numeric
+// parts needed for keys, indexed by resource (factories can survive a mission restart).
+class Conversations {
+public:
+    struct Members {
+        std::unordered_map<uint64_t, uint64_t> parts;
+
+        uint64_t Part(uint64_t p_Id) const {
+            const auto s_It = parts.find(p_Id);
+            return s_It == parts.end() ? p_Id : s_It->second;
+        }
+    };
+
+    template <class Range, class IdOf, class NameOf>
+    void Capture(uint64_t p_Resource, int64_t p_Root, const Range& p_Members, IdOf p_IdOf, NameOf p_NameOf) {
+        std::shared_ptr<Members> s_Map;
+        if (p_Root >= 0 && static_cast<size_t>(p_Root) < static_cast<size_t>(p_Members.size()) &&
+            KeyedByName(p_NameOf(p_Members[static_cast<size_t>(p_Root)]))) {
+            s_Map = std::make_shared<Members>();
+            for (const auto& s_Member : p_Members) {
+                const std::string_view s_Name = p_NameOf(s_Member);
+                if (!s_Name.empty())
+                    s_Map->parts.emplace(p_IdOf(s_Member), NamedMember(s_Name));
+            }
+        }
+
+        // Resource loading can overlap a scene walk. Publish complete, immutable maps.
+        std::lock_guard s_Lock(m_Mutex);
+        ++m_Loads;
+        if (s_Map)
+            m_ByResource.insert_or_assign(p_Resource, std::move(s_Map));
+        else
+            m_ByResource.erase(p_Resource);
+    }
+
+    std::shared_ptr<const Members> Find(uint64_t p_Resource) const {
+        std::lock_guard s_Lock(m_Mutex);
+        const auto s_It = m_ByResource.find(p_Resource);
+        return s_It == m_ByResource.end() ? nullptr : s_It->second;
+    }
+
+    std::pair<size_t, size_t> Counts() const {
+        std::lock_guard s_Lock(m_Mutex);
+        return { m_Loads, m_ByResource.size() };
+    }
+
+private:
+    mutable std::mutex m_Mutex;
+    size_t m_Loads = 0;
+    std::unordered_map<uint64_t, std::shared_ptr<const Members>> m_ByResource;
+};
 }

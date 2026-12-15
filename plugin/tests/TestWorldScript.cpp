@@ -9,6 +9,52 @@
 
 using namespace WorldScript;
 
+TEST(Script_WiringSurvivesBlueprintReleaseAndFactoryReordering) {
+    struct Member {
+        uint64_t entityId;
+        std::string entityName;
+        struct Parent { int externalSceneIndex = -1, entityIndex = -1; } logicalParent;
+    };
+    struct Link {
+        int fromID, toID;
+        std::string fromPinName, toPinName;
+    };
+    struct Blueprint {
+        int rootEntityIndex = 0;
+        std::vector<Member> subEntities;
+        std::vector<Link> pinConnections, inputPinForwardings, outputPinForwardings;
+    };
+    MissionGraph::WiringCatalog s_Catalog;
+    {
+        Blueprint s_Source;
+        s_Source.subEntities = { { 7, "FX_Footsteps" }, { 9, "Flag", { -1, 0 } } };
+        s_Source.pinConnections = { { 0, 1, "OnCompleted", "SetTrue" }, { -1, 3, "Bad", "Bad" } };
+        s_Source.inputPinForwardings = { { 0, 1, "Activate", "SetTrue" } };
+        s_Source.outputPinForwardings = { { 1, 0, "OnStart", "Started" } };
+        s_Catalog.Capture(123, s_Source);
+    }
+    const auto s_Data = s_Catalog.Find(123);
+    REQUIRE(s_Data);
+    REQUIRE(s_Data->pinConnections.size() == 1);
+    REQUIRE(s_Data->inputPinForwardings.size() == 1);
+    REQUIRE(s_Data->outputPinForwardings.size() == 1);
+    REQUIRE(s_Data->subEntities.size() == 2);
+    CHECK(s_Data->pinConnections.front().fromPinName == "OnCompleted");
+    CHECK(s_Data->pinConnections.front().toPinName == "SetTrue");
+    CHECK(s_Data->inputPinForwardings.front().fromPinName == "Activate");
+    CHECK(s_Data->outputPinForwardings.front().toID == s_Data->rootEntityIndex);
+    CHECK(s_Data->subEntities[1].footprint);
+    const auto s_Order = s_Data->FactoryIndices(2, [](int i) { return i == 0 ? 9ull : 7ull; });
+    REQUIRE(s_Order.size() == 2);
+    CHECK(s_Order[0] == 1 && s_Order[1] == 0);
+    CHECK(s_Data->FactoryIndices(1, [](int) { return 7ull; }).empty());
+    CHECK(s_Data->FactoryIndices(2, [](int) { return 7ull; }).empty());
+    CHECK(s_Data->FactoryIndices(2, [](int i) { return i == 0 ? 7ull : 8ull; }).empty());
+    s_Catalog.Capture(123, Blueprint {});
+    CHECK(!s_Catalog.Find(123));
+    CHECK(s_Data->pinConnections.front().toID == 1);
+}
+
 TEST(Script_CameraTargetsReplayTheCompletionInput) {
     int s_Scan, s_Hack;
     SetWatched({

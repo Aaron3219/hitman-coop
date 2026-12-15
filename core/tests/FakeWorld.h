@@ -138,10 +138,9 @@ public:
     bool IsStoryTalkTarget(uint64_t p_Id) const override { return talkTargets.contains(p_Id); }
     bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return activeTalks.contains(p_Id); }
 
-    void SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override {
-        // A puppet whose placing doesn't take (as one whose legs walk it off between placings).
+    coop::NpcPlacement SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override {
         if (unplaceable.count(p_Id))
-            return;
+            return coop::NpcPlacement::Rejected;
 
         if (auto s_It = npcs.find(p_Id); s_It != npcs.end()) {
             s_It->second.xf = p_Xf;
@@ -151,7 +150,9 @@ public:
                 npcRoots.erase(p_Id);
             npcPhase[p_Id] = PhaseFromPosition(p_Id, p_Xf.pos);
             ++npcCorrections;
+            return coop::NpcPlacement::Applied;
         }
+        return coop::NpcPlacement::Missing;
     }
 
     std::unordered_map<uint64_t, coop::Quat> npcRoots;

@@ -342,6 +342,8 @@ void HitmanCoop::Init() {
     Logger::Info("[HitmanCoop] Character motion sync: {}.", m_ActorMotionStatus);
 
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &HitmanCoop::OnLoadScene);
+    if (Hooks::ZTemplateEntityBlueprintFactory_ZTemplateEntityBlueprintFactory)
+        Hooks::ZTemplateEntityBlueprintFactory_ZTemplateEntityBlueprintFactory->AddDetour(this, &HitmanCoop::OnBlueprint);
     Hooks::ZEntitySceneContext_ClearScene->AddDetour(this, &HitmanCoop::OnClearScene);
     if (Hooks::ZEntityManager_DeleteEntity)
         Hooks::ZEntityManager_DeleteEntity->AddDetour(this, &HitmanCoop::OnDeleteEntity);
@@ -2488,6 +2490,13 @@ void HitmanCoop::PublishStatus() {
 
     if (m_Relay && m_Session && m_Session->Active())
         m_RelayStatus = *m_Relay;
+}
+
+DEFINE_PLUGIN_DETOUR(HitmanCoop, ZTemplateEntityBlueprintFactory*, OnBlueprint, ZTemplateEntityBlueprintFactory*,
+    STemplateEntityBlueprint* p_Data, ZResourcePending& p_Pending) {
+    if (p_Data && p_Pending.m_pResource.m_nResourceIndex.val >= 0 && Globals::ResourceContainer && *Globals::ResourceContainer)
+        m_World.CaptureBlueprint(p_Pending.m_pResource.GetResourceInfo().rid.GetID(), *p_Data);
+    return HookResult<ZTemplateEntityBlueprintFactory*>(HookAction::Continue());
 }
 
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSceneInitParameters& p_Parameters) {
