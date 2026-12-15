@@ -271,6 +271,9 @@ apart the receiving game's `check` line distinguishes protected interactions, mi
 immediate placement rejection, and movement since a confirmed placement. A local Talk To
 activation requests ownership through the session while the current driver keeps control.
 
+See [Story sync validation](docs/story-sync.md) for measured coverage, remaining issues
+and the two-player regression run.
+
 Both halves can be run by one player:
 
 1. The side that starts the line: host a mission with the bot joined (it gets in sync on its

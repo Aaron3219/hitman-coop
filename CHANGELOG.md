@@ -5,13 +5,21 @@ Both players always need the same version.
 
 ## Unreleased
 
+- Both players need network protocol 44. Steam and Epic players can now match
+  story lines by name even when their copies of the game use different IDs.
+  Lines still playing after a reconnect can reach the other player.
+
+- Mission scripts recover connections while the level loads. Starting a
+  conversation requests control of the NPC through the session. Some scenes
+  may still repeat or progress at different times on the two PCs.
+
 - Wardrobe and chest playback compares the NPC's hip, chest and head positions
   on both PCs and corrects a shared offset during playback and after storage.
 
 - Neither agent can push, pull or kick the other through a window or over
   a ledge. Those prompts remain available for NPCs.
 
-- Both players need network protocol 41. Wardrobes and chests receive the
+- Wardrobes and chests receive the
   NPC's animation in world space, including the final pose on reconnect.
   The watching player keeps the occupant in the container's inventory and
   the game clears the marker at the old location.
