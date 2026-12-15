@@ -94,7 +94,8 @@ bool BodyPose(void* p_Animator, const void* p_RigAnimator, int32_t p_GripBone, c
 // Local ragdolls are sampled independently of 47, including while they are being let go.
 void WatchLooseBodies(std::vector<void*>& p_Animators);
 bool TakeLooseBodyPose(void* p_Animator, const coop::Vec3& p_Near, uint64_t& p_LastCapture, std::vector<Bone>& p_Out);
-void SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release = false);
+// A pose already expressed in the rendered model's space needs no world pin.
+void SetBodyPose(void* p_Animator, const std::optional<coop::Transform>& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release = false);
 void ClearBodyPose(void* p_Animator);
 void ClearBodyPoses();
 // Capture the visible root cheaply for actors outside the full-pose budget.

@@ -5,6 +5,9 @@ Both players always need the same version.
 
 ## Unreleased
 
+- Wardrobe and chest playback keeps the NPC's hip movement and positions the
+  skeleton relative to the visible model, including after an outfit change.
+
 - Neither agent can push, pull or kick the other through a window or over
   a ledge. Those prompts remain available for NPCs.
 

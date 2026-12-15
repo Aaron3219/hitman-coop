@@ -92,17 +92,21 @@ private:
     bool m_ConfirmedHidden = false;
 };
 
-// The dump animation leaves the actor's origin at the start of the clip. Put the
-// local proxy under the hips so the bounds, interaction and HUD follow the model.
-// Keep the vertical offset and the exact world-space transform of the pelvis.
-inline void AnchorContainerPose(BodyFrame& p_Frame) {
-    auto& s_Pose = p_Frame.pose;
+// Move just the interaction proxy under the hips. The clip origin can remain at
+// the door throughout the animation. Preserve it and the pelvis curve for playback.
+inline Transform ContainerAnchor(const BodyFrame& p_Frame) {
+    const auto& s_Pose = p_Frame.pose;
     if (!p_Frame.change.container || s_Pose.rotations.size() < 2)
-        return;
+        return p_Frame.change.xf;
     const auto s_Rotation = s_Pose.rotations.front();
-    s_Pose.rootPos = s_Pose.rootPos + Rotate(s_Rotation, { s_Pose.pelvisPos.x, s_Pose.pelvisPos.y, 0.f });
-    s_Pose.pelvisPos.x = s_Pose.pelvisPos.y = 0.f;
-    p_Frame.change.xf = { s_Pose.rootPos, s_Rotation };
+    return { s_Pose.rootPos + Rotate(s_Rotation, { s_Pose.pelvisPos.x, s_Pose.pelvisPos.y, 0.f }), s_Rotation };
+}
+
+// Bone 0 is absolute on the wire. Express it in the linked mesh's space once.
+// Bone 1 stays relative to bone 0, even when the mesh is still at the drag position.
+inline Transform ContainerModelRoot(const Pose& p_Pose, const Transform& p_Model) {
+    const auto s_Inverse = Conjugate(p_Model.rot);
+    return { Rotate(s_Inverse, p_Pose.rootPos - p_Model.pos), Normalize(Multiply(s_Inverse, p_Pose.rotations.front())) };
 }
 
 // Compare to the last published pose, so slow movement accumulates while small

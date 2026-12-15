@@ -528,13 +528,45 @@ TEST(BodyHandling_ContainerAnchorPreservesTheHipAcrossSnapshots) {
     frame.pose.rootPos = { 28.54f, 3.94f, 4.04f };
     frame.pose.pelvisPos = { 0.98f, -1.52f, 1.02f };
     frame.pose.rotations = { Normalize({ 0.f, 0.f, 0.012f, 1.f }), {} };
-    const auto hip = frame.pose.rootPos + Rotate(frame.pose.rotations.front(), frame.pose.pelvisPos);
     for (int i = 0; i < 2; ++i) {
-        AnchorContainerPose(frame);
-        CHECK(Distance(frame.change.xf.pos, { 29.56f, 2.44f, 4.04f }) < 0.01f);
-        CHECK(Distance(frame.pose.rootPos + Rotate(frame.pose.rotations.front(), frame.pose.pelvisPos), hip) < 0.001f);
-        CHECK(frame.pose.pelvisPos.z == 1.02f);
+        const auto anchor = ContainerAnchor(frame);
+        CHECK(Distance(anchor.pos, { 29.56f, 2.44f, 4.04f }) < 0.01f);
+        CHECK(Distance(frame.pose.rootPos, { 28.54f, 3.94f, 4.04f }) < 0.001f);
+        CHECK(Distance(frame.pose.pelvisPos, { 0.98f, -1.52f, 1.02f }) < 0.001f);
     }
+}
+
+TEST(BodyHandling_WardrobeMotionAndFinalPoseFollowTheMeshThroughAnOutfitChange) {
+    BodyFrame frame { { 71, BodyPhase::Dumping, {}, false, 123 } };
+    frame.pose.rootPos = { 28.54f, 3.94f, 4.04f };
+    frame.pose.rotations = { Normalize({ 0.f, 0.f, 0.012f, 1.f }), {} };
+    // Samples from the Dartmoor wardrobe. The animation root stays by the door.
+    for (auto pelvis : { Vec3 { 0.63f, -0.18f, 1.15f }, Vec3 { 0.75f, -0.97f, 1.18f }, Vec3 { 0.98f, -1.52f, 1.02f } }) {
+        frame.pose.pelvisPos = pelvis;
+        if (pelvis.y < -1.5f)
+            frame.change.phase = BodyPhase::Hidden;
+        const auto anchor = ContainerAnchor(frame);
+        const Transform previous { { 29.36f, 4.06f, 4.14f }, Normalize({ 0.f, 0.f, 0.74f, 0.67f }) };
+        const Transform replacement { { 29.2f, 2.54f, 3.68f }, { 0.f, 0.f, 1.f, 0.f } };
+        for (auto model : { previous, anchor, replacement }) {
+            const auto local = ContainerModelRoot(frame.pose, model);
+            const auto hip = model.pos + Rotate(model.rot, local.pos + Rotate(local.rot, pelvis));
+            CHECK(Distance(hip, anchor.pos + Vec3 { 0.f, 0.f, pelvis.z }) < 0.001f);
+            CHECK(AngleBetween(Multiply(model.rot, local.rot), frame.pose.rotations.front()) < 0.001f);
+        }
+    }
+}
+
+TEST(BodyHandling_ChestUsesTheFullTiltedAnimationAndKeepsTheProxyWithoutAPose) {
+    BodyFrame frame { { 17, BodyPhase::Dumping, { { 10.f, 5.f, 2.f } }, false, 42 } };
+    CHECK(Distance(ContainerAnchor(frame).pos, frame.change.xf.pos) < 0.001f);
+    frame.pose.rootPos = { 9.f, 4.f, 2.f };
+    frame.pose.rotations = { Normalize({ 0.3f, -0.1f, 0.4f, 0.8f }), {} };
+    frame.pose.pelvisPos = { -0.4f, 1.2f, 0.41f };
+    const Transform model { { 10.f, 4.5f, 2.1f }, Normalize({ -0.2f, 0.4f, -0.6f, 0.5f }) };
+    const auto local = ContainerModelRoot(frame.pose, model);
+    const auto hip = model.pos + Rotate(model.rot, local.pos + Rotate(local.rot, frame.pose.pelvisPos));
+    CHECK(Distance(hip, frame.pose.rootPos + Rotate(frame.pose.rotations.front(), frame.pose.pelvisPos)) < 0.001f);
 }
 
 TEST(BodyHandling_DestinationIsNotAnOccupiedSlot) {

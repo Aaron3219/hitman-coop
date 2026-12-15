@@ -48,6 +48,7 @@
 #include <Glacier/EntityFactory.h>
 #include <Glacier/SExternalReferences.h>
 #include <Glacier/ZActor.h>
+#include <Glacier/ZLinkedEntity.h>
 #include <Glacier/ZAction.h>
 #include <Glacier/ZItem.h>
 #include <Glacier/ZInventory.h>
@@ -6141,22 +6142,21 @@ void SdkWorld::ResumeBodyPhysics(Body& p_Body) {
         Functions::ZHM5BaseCharacter_ActivateRagdoll->Call(s_Actor, false);
 }
 
-void SdkWorld::PresentContainerBody(Body& p_Body, coop::BodyFrame& p_Frame, bool p_Start) {
+void SdkWorld::PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame, bool p_Start) {
     auto* s_Actor = p_Body.actor;
     if (!s_Actor || !s_Actor->m_bEnabled)
         return;
 
-    auto& s_Change = p_Frame.change;
-    if (!s_Change.Stored() || p_Start)
-        coop::AnchorContainerPose(p_Frame);
+    const auto& s_Change = p_Frame.change;
+    const auto s_Anchor = coop::ContainerAnchor(p_Frame);
     if (!s_Change.Stored()) {
-        HoldBody(s_Change.id, s_Actor, s_Change.xf, true);
+        HoldBody(s_Change.id, s_Actor, s_Anchor, true);
         const auto s_Bin = m_BodyContainers.find(s_Change.container);
         if (s_Bin != m_BodyContainers.end() && !s_Change.closing)
             BodyStorage::AnimateContainer(s_Bin->second.native, p_Start);
     }
 
-    if (p_Frame.pose.rotations.empty())
+    if (p_Frame.pose.rotations.size() < 2)
         return;
     ZEntityRef s_Ref;
     s_Actor->GetID(s_Ref);
@@ -6174,13 +6174,37 @@ void SdkWorld::PresentContainerBody(Body& p_Body, coop::BodyFrame& p_Frame, bool
     if (p_Body.suspendedAt >= 0.0)
         p_Body.suspendedAt = m_Now;
     const auto s_Local = ToTransform(s_Spatial->GetObjectToWorldMatrix());
-    if (p_Start || coop::Distance(s_Local.pos, s_Change.xf.pos) > 0.01f || coop::AngleBetween(s_Local.rot, s_Change.xf.rot) > 0.01f)
-        ActorMotion::Place(s_Spatial, s_Actor, ToMatrix(s_Change.xf));
+    if (p_Start || coop::Distance(s_Local.pos, s_Anchor.pos) > 0.01f || coop::AngleBetween(s_Local.rot, s_Anchor.rot) > 0.01f)
+        ActorMotion::Place(s_Spatial, s_Actor, ToMatrix(s_Anchor));
     if (p_Start && !s_Spatial->m_bVisible)
         s_Ref.SetProperty("m_bVisible", true);
     void* s_Animator = PoseHook::BodyAnimator(s_Actor);
-    if (p_Start || !s_Change.Stored() || s_Animator != p_Body.posedAnimator)
-        PresentBodyPose(p_Body, s_Animator, nullptr, p_Frame.pose);
+    if (s_Animator != p_Body.posedAnimator) {
+        ClearPresentedBody(p_Body);
+        p_Body.posedAnimator = s_Animator;
+    }
+    if (!s_Animator)
+        return;
+
+    // The animation job can still supply the old ragdoll frame. Use the actual
+    // linked geometry after placement, including when a disguise swaps the mesh.
+    const auto* s_Geometry = s_Actor->m_pGeomLinkedEntityInterface.m_pInterfaceRef;
+    const auto s_Model = ToTransform((s_Geometry ? s_Geometry : s_Spatial)->GetObjectToWorldMatrix());
+    if (!p_Start && s_Change.Stored() && p_Body.posedModel &&
+        coop::Distance(s_Model.pos, p_Body.posedModel->pos) < 0.001f &&
+        coop::AngleBetween(s_Model.rot, p_Body.posedModel->rot) < 0.001f)
+        return;
+
+    const auto s_Root = coop::ContainerModelRoot(p_Frame.pose, s_Model);
+    PoseToBones(p_Frame.pose, m_BodyPoseScratch);
+    m_BodyPoseScratch.front() = { { s_Root.rot.x, s_Root.rot.y, s_Root.rot.z, s_Root.rot.w },
+        { s_Root.pos.x, s_Root.pos.y, s_Root.pos.z, 0.f } };
+    PoseHook::SetBodyPose(s_Animator, std::nullopt, m_BodyPoseScratch);
+    p_Body.posedModel = s_Model;
+    if (p_Start && s_Change.Stored())
+        CoopLog::Fmt(coop::LogLevel::Debug, "body", "%016llx stored: proxy %.2f %.2f %.2f, model %.2f %.2f %.2f, local root %.2f %.2f %.2f",
+            static_cast<unsigned long long>(s_Change.id), s_Anchor.pos.x, s_Anchor.pos.y, s_Anchor.pos.z,
+            s_Model.pos.x, s_Model.pos.y, s_Model.pos.z, s_Root.pos.x, s_Root.pos.y, s_Root.pos.z);
 }
 
 void SdkWorld::PresentBodyPose(Body& p_Body, void* p_Animator, const coop::Transform* p_Attachment, const coop::Pose& p_Pose) {
@@ -6202,6 +6226,7 @@ void SdkWorld::ClearPresentedBody(Body& p_Body) {
     if (p_Body.posedAnimator)
         PoseHook::ClearBodyPose(p_Body.posedAnimator);
     p_Body.posedAnimator = nullptr;
+    p_Body.posedModel.reset();
 }
 
 void SdkWorld::RetryPeerBodies() {

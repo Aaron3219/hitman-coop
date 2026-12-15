@@ -54,7 +54,7 @@ std::vector<int32_t> g_BodyParents;
 std::atomic<int> g_BodyWorldLayout { 0 };
 struct BodyPlayback {
     std::vector<PoseHook::Bone> bones;
-    PoseHook::Pin pin;
+    std::optional<PoseHook::Pin> pin;
     uint64_t releasedAt = 0;
 };
 constexpr uint64_t c_ReleaseBlendMs = 180;
@@ -577,7 +577,7 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
     // The local ragdoll still supplies the physics and its own bounds. Replace the evaluated
     // skeleton in the frame it is rendered in, including the offset from its local ragdoll.
     auto s_Root = s_Body.bones.front();
-    if (!ApplyPin(s_Root, s_Body.pin, p_World, g_BodyWorldLayout, true))
+    if (s_Body.pin && !ApplyPin(s_Root, *s_Body.pin, p_World, g_BodyWorldLayout, true))
         return;
 
     for (uint32_t i = 0; i < s_Count; ++i) {
@@ -850,7 +850,7 @@ bool PoseHook::TakeLooseBodyPose(void* p_Animator, const coop::Vec3& p_Near, uin
     return true;
 }
 
-void PoseHook::SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release) {
+void PoseHook::SetBodyPose(void* p_Animator, const std::optional<coop::Transform>& p_Frame, const std::vector<Bone>& p_Pose, bool p_Release) {
     if (!p_Animator || p_Pose.size() < 2)
         return;
 
@@ -867,7 +867,7 @@ void PoseHook::SetBodyPose(void* p_Animator, const coop::Transform& p_Frame, con
         BodyBucket(p_Animator).fetch_add(1, std::memory_order_relaxed);
     auto& s_Body = s_Entry->second;
     s_Body.bones = p_Pose;
-    s_Body.pin = MakePin(p_Animator, p_Frame);
+    s_Body.pin = p_Frame ? std::optional(MakePin(p_Animator, *p_Frame)) : std::nullopt;
     s_Body.releasedAt = p_Release ? s_Now : 0;
 }
 

@@ -364,6 +364,7 @@ public:
         uint64_t capturedAt = 0;
         double stillSince = -1.0;
         void* posedAnimator = nullptr;
+        std::optional<coop::Transform> posedModel;
         bool authored = false;
         bool pairedFall = false;
         // What it wears: 47 taking its clothes changes it (the partner is told, see BodyOutfit).
@@ -391,7 +392,7 @@ public:
     void CollectStoredBodies(coop::BodyUpdates& p_Out);
     void CollectWorldBody(Body& p_Body, void* p_Animator, const coop::BodyChange& p_Change, coop::BodyUpdates& p_Out);
     void PresentBodyPose(Body& p_Body, void* p_Animator, const coop::Transform* p_Attachment, const coop::Pose& p_Pose);
-    void PresentContainerBody(Body& p_Body, coop::BodyFrame& p_Frame, bool p_Start);
+    void PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame, bool p_Start);
     static void ResumeBodyPhysics(Body& p_Body);
     static void ClearPresentedBody(Body& p_Body);
     struct PendingBody {
