@@ -240,6 +240,54 @@ commands (see `RunBot` in `core/nettest/NetTest.cpp`): `kill`, `ko`, `at x y z`,
 `orbit`, `npcwalk`, `npcstill`, `npcdrop`, `npcback`, `npcs`, `quit`... It prints the session's
 own log lines (`log: ...`). `HitmanCoop-NetTest.exe host [--seconds N]` is a fake host.
 
+### Voice lines, alone
+
+Each voice cue is logged under the category `voice` at log level debug: on the side that played
+the line, whether it was sent, with which speaker and how that speaker's binding resolved (`role,
+not cast`, `role, actor only in m_rActorProvider`, ...); on the other side, whether it was received,
+skipped (and why), dropped after 1.5 s (and what it waited for), or what the replayed `Start` did
+(the line's voice handle before and after), then whether the replay started (`plays here`) or not
+(`no start seen here`), and when this game's own scene started the same line too (`also started by
+this game's scene`: the line is this game's again; or `not started twice` when the replay still
+plays it). A replayed line's start and end reach the receiving game's scene as the partner's
+(narration endings set mission flags, one-liners reset their state), and what they set off there is
+not sent back. A line started while the two games aren't in sync (joining, reconnecting) is
+logged `not sent yet` and sent once they are, if it still plays (a line's voice handle goes back to
+-1 when it ends; narration until its AudioDone). Distances are the speaking NPC's from our 47.
+A line's key is its place in the scene; inside IOI's generated conversation templates (root named
+`Conversation`, ids new in every content build) members count by name (`plugin/Src/SceneKeys.h`),
+so two games on different content builds (Steam and Epic, or two patch levels) still agree.
+The blueprint constructor supplies the names while loading. Only numeric member mappings survive
+in the voice catalog, since the factory can have a null blueprint by the time the scene is scanned.
+To check a build solo, start a fresh mission and look for `keys | dialogue placements keyed by name`.
+The first count measures actual placement keys in this scene. The load and resource counts cover
+the whole process, including resources reused across restarts. On Steam 3.300.1 Dartmoor had 857
+dialogue placements. Zero named placements there indicates a regression.
+
+The same constructor also captures mission pin connections and forwardings. The `script` log
+reports wired factories, how many lacked a live blueprint, mismatched factories skipped, and
+reachable outcome targets. Compare both peers on the same mission. For NPCs more than a metre
+apart the receiving game's `check` line distinguishes protected interactions, missing entities,
+immediate placement rejection, and movement since a confirmed placement. A local Talk To
+activation requests ownership through the session while the current driver keeps control.
+
+See [Story sync validation](docs/story-sync.md) for measured coverage, remaining issues
+and the two-player regression run.
+
+Both halves can be run by one player:
+
+1. The side that starts the line: host a mission with the bot joined (it gets in sync on its
+   own), start the line, then read `voice | our line <key> sent, speaker <id> (...)` in the log;
+   the bot prints the same cue as `Host world event Coop_Voice:...`. Note the key and speaker.
+2. The side that only hears it: restart the mission (keys and NPC ids stay the same), go near the
+   speaker without starting the scene, and send the test channel `script voice <key> [speaker]`
+   (both in hex, as the log prints them): the cue goes through the same queue as the partner's.
+   `script lines [n]` lists the nearest lines with their keys, handles and speakers. No bot needed.
+
+The bot's `worldevent <name> [text]` sends any mission event as the partner's game does
+(`worldevent Coop_Voice <key> <pin> 0 0 <speaker>`, all decimal; the pin is 2236299602 for a
+line's `OnStart`, 2244332869 for narration's `OnUnlocked`), only while in sync.
+
 ## Notes on the developer packages
 
 - The SDK headers include `<directx/d3d12.h>` from DirectX-Headers, which the packages don't

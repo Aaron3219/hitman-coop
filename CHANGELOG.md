@@ -5,7 +5,15 @@ Both players always need the same version.
 
 ## Unreleased
 
-- Both players need network protocol 44. Dragging transmits the original
+- Both players need network protocol 45. Steam and Epic players can now match
+  story lines by name even when their copies of the game use different IDs.
+  Lines still playing after a reconnect can reach the other player.
+
+- Mission scripts recover connections while the level loads. Starting a
+  conversation requests control of the NPC through the session. Some scenes
+  may still repeat or progress at different times on the two PCs.
+
+- Dragging transmits the original
   joint rotations and the measured offset and orientation of the held limb
   relative to the partner's hands. The observer adjusts the partner's arms
   to grasp the shin or forearm without changing the dragged character's pose.

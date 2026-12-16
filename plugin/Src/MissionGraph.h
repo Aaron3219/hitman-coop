@@ -1,11 +1,15 @@
 #pragma once
 
 #include <array>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "WorldScript.h"
 
@@ -26,6 +30,96 @@ inline bool InFootprintGroup(const auto& p_Entities, const auto& p_Parent) {
     const std::string_view s_Group = p_Entities[p_Parent.entityIndex].entityName;
     return s_Group == "FX_Footsteps" || s_Group == "FX_Footsteps_01" || s_Group == "FX_Footprints";
 }
+
+// A factory can outlive its TBLU. Own only the data the mission walk needs, never
+// the game's strings, object references, or constant pin payloads.
+struct Wiring {
+    struct Member {
+        uint64_t entityId;
+        bool footprint;
+    };
+    struct Link {
+        int fromID, toID;
+        std::string fromPinName, toPinName;
+    };
+    int rootEntityIndex = -1;
+    std::vector<Member> subEntities;
+    std::vector<Link> pinConnections, inputPinForwardings, outputPinForwardings;
+
+    // Pin endpoints are indices into the original TBLU. Match live slots by member id
+    // before dereferencing any of them, including in nested action forwarding.
+    std::vector<int> FactoryIndices(int64_t p_Count, auto p_IdAt) const {
+        if (p_Count != static_cast<int64_t>(subEntities.size()))
+            return {};
+        std::vector<int> s_Result(subEntities.size());
+        for (int i = 0; i < p_Count; ++i) {
+            if (p_IdAt(i) == subEntities[i].entityId) {
+                s_Result[i] = i;
+                continue;
+            }
+            std::unordered_map<uint64_t, int> s_Slots;
+            for (int j = 0; j < p_Count; ++j)
+                if (!s_Slots.emplace(p_IdAt(j), j).second)
+                    return {};
+            for (int j = 0; j < p_Count; ++j) {
+                const auto s_It = s_Slots.find(subEntities[j].entityId);
+                if (s_It == s_Slots.end())
+                    return {};
+                s_Result[j] = s_It->second;
+                s_Slots.erase(s_It);
+            }
+            break;
+        }
+        return s_Result;
+    }
+
+    static std::shared_ptr<const Wiring> Copy(const auto& p_Data) {
+        if (!p_Data.pinConnections.size() && !p_Data.inputPinForwardings.size() && !p_Data.outputPinForwardings.size())
+            return {};
+        auto s_Data = std::make_shared<Wiring>();
+        s_Data->rootEntityIndex = p_Data.rootEntityIndex;
+        const auto& s_Members = p_Data.subEntities;
+        s_Data->subEntities.reserve(s_Members.size());
+        for (const auto& s_Member : s_Members)
+            s_Data->subEntities.push_back({ s_Member.entityId, InFootprintGroup(s_Members, s_Member.logicalParent) });
+        const auto s_Copy = [&](const auto& p_Links, std::vector<Link>& p_Out) {
+            p_Out.reserve(p_Links.size());
+            for (const auto& s_Link : p_Links) {
+                if (s_Link.fromID < 0 || s_Link.toID < 0 || static_cast<size_t>(s_Link.fromID) >= s_Data->subEntities.size() ||
+                    static_cast<size_t>(s_Link.toID) >= s_Data->subEntities.size())
+                    continue;
+                p_Out.push_back({ s_Link.fromID, s_Link.toID, std::string(std::string_view(s_Link.fromPinName)),
+                    std::string(std::string_view(s_Link.toPinName)) });
+            }
+        };
+        s_Copy(p_Data.pinConnections, s_Data->pinConnections);
+        s_Copy(p_Data.inputPinForwardings, s_Data->inputPinForwardings);
+        s_Copy(p_Data.outputPinForwardings, s_Data->outputPinForwardings);
+        return s_Data;
+    }
+};
+
+class WiringCatalog {
+public:
+    void Capture(uint64_t p_Resource, const auto& p_Data) {
+        auto s_Wiring = Wiring::Copy(p_Data);
+        std::lock_guard s_Lock(m_Mutex);
+        if (s_Wiring)
+            m_Wiring.insert_or_assign(p_Resource, std::move(s_Wiring));
+        else
+            m_Wiring.erase(p_Resource);
+    }
+
+    std::shared_ptr<const Wiring> Find(uint64_t p_Resource) const {
+        std::lock_guard s_Lock(m_Mutex);
+        const auto s_It = m_Wiring.find(p_Resource);
+        return s_It == m_Wiring.end() ? nullptr : s_It->second;
+    }
+
+private:
+    mutable std::mutex m_Mutex;
+    std::unordered_map<uint64_t, std::shared_ptr<const Wiring>> m_Wiring;
+};
 
 constexpr bool FollowsOutcome(Flow p_From, Flow p_To, bool p_PrivateFrom, bool p_PrivateTo, bool p_Completed) {
     return p_To != Flow::LocalPresentation && !p_PrivateTo &&

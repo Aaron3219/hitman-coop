@@ -387,6 +387,8 @@ int Run(bool p_Host, const std::string& p_Address, uint16_t p_Port) {
 //   npcdrop        remove them from the bot's scene so the host can run its local copies
 //   npcback        send them again
 //   npcs           say how many it runs, and the last sync check
+//   worldevent <name> [text]  an event of the host's mission (Coop_Voice, Coop_Pin...), sent only
+//                  in sync, as the mod sends them; the host's are printed as "Host world event"
 //   quit   leave the session
 int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     std::string s_Error;
@@ -443,6 +445,7 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     double s_NextReport = 0.0;
     int s_OutfitChanges = 0;
     size_t s_EventsSeen = 0;
+    size_t s_WorldEventsSeen = 0;
     std::vector<NpcState> s_HostNpcs;
     std::unordered_set<uint64_t> s_KilledHere;
     std::unordered_set<uint64_t> s_KnockedHere;
@@ -660,6 +663,16 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
             const std::string s_Text = s_Space == std::string::npos ? std::string() : s_Rest.substr(s_Space + 1);
             s_Session.SendMissionEvent(s_Name, s_Text);
             Log("Sent event %s '%s'.", s_Name.c_str(), s_Text.c_str());
+        }
+        else if (p_Command.rfind("worldevent ", 0) == 0) {
+            // worldevent <name> [text]: tied to the host's current mission, so the host takes it only in sync.
+            const std::string s_Rest = p_Command.substr(11);
+            const size_t s_Space = s_Rest.find(' ');
+            const std::string s_Name = s_Rest.substr(0, s_Space);
+            const std::string s_Text = s_Space == std::string::npos ? std::string() : s_Rest.substr(s_Space + 1);
+            const bool s_Synced = s_Session.Status().synced;
+            s_Session.SendWorldEvent(s_Name, s_Text);
+            Log(s_Synced ? "Sent world event %s '%s'." : "Not in sync: world event %s '%s' not sent.", s_Name.c_str(), s_Text.c_str());
         }
         else if (p_Command == "away") {
             // Tabbed out, in green.
@@ -1033,6 +1046,9 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
 
         for (; s_EventsSeen < s_World.peerEvents.size(); ++s_EventsSeen)
             Log("Host event %s", s_World.peerEvents[s_EventsSeen].substr(0, 300).c_str());
+
+        for (; s_WorldEventsSeen < s_World.peerWorldEvents.size(); ++s_WorldEventsSeen)
+            Log("Host world event %s", s_World.peerWorldEvents[s_WorldEventsSeen].substr(0, 300).c_str());
 
         if (const bool s_Busy = s_Session.Status().peerBusy; s_Busy != s_LastBusy) {
             s_LastBusy = s_Busy;

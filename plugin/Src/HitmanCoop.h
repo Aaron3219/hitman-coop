@@ -101,6 +101,8 @@ private:
     std::string UnsupportedText() const;
 
     DECLARE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext*, SSceneInitParameters&);
+    DECLARE_PLUGIN_DETOUR(HitmanCoop, ZTemplateEntityBlueprintFactory*, OnBlueprint, ZTemplateEntityBlueprintFactory*,
+        STemplateEntityBlueprint*, ZResourcePending&);
     DECLARE_PLUGIN_DETOUR(HitmanCoop, void, OnClearScene, ZEntitySceneContext*, bool p_FullyUnloadScene);
     DECLARE_PLUGIN_DETOUR(HitmanCoop, void, OnDeleteEntity, ZEntityManager*, const ZEntityRef&, const SExternalReferences&);
     DECLARE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data);

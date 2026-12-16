@@ -19,6 +19,8 @@
 
 namespace coop {
 
+enum class NpcPlacement { Applied, Protected, Missing, Rejected };
+
 struct WorldSnapshot {
     std::vector<ItemChange> items;
     std::vector<BodyFrame> bodies;
@@ -91,7 +93,7 @@ public:
     virtual void ListNpcs(std::vector<NpcState>& p_Out) const = 0;
     virtual bool IsStoryTalkTarget(uint64_t /*p_Id*/) const { return false; }
     virtual bool IsLocalStoryTalkActive(uint64_t /*p_Id*/) const { return false; }
-    virtual void SetNpcTransform(uint64_t p_Id, const Transform& p_Xf, std::optional<Quat> p_Root = {}) = 0;
+    virtual NpcPlacement SetNpcTransform(uint64_t p_Id, const Transform& p_Xf, std::optional<Quat> p_Root = {}) = 0;
     virtual void KillNpc(uint64_t p_Id) = 0;
     // False while the actor is unavailable or the engine has yet to apply the result.
     virtual bool ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<Transform>& /*p_Placement*/) {
@@ -402,7 +404,7 @@ private:
         if (!m_World.LogEnabled(p_Level))
             return;
 
-        char s_Text[768];
+        char s_Text[1536]; // sync check includes placement details for up to six NPCs
         std::snprintf(s_Text, sizeof(s_Text), p_Format, p_Args...);
         m_World.Log(p_Level, p_Category, s_Text);
     }
@@ -418,6 +420,8 @@ private:
         double driftSum = 0.0;
         uint32_t driftCount = 0;
         float driftMax = 0.f;
+        uint64_t driftId = 0;
+        uint32_t protectedMoves = 0, missingMoves = 0, rejectedMoves = 0;
     };
     LogCounters m_LogCount;
     double m_NextStatsLog = 0.0;
@@ -702,7 +706,7 @@ private:
         bool hasMotionTime = false;
         bool present = false;    // the owner has sent placement, and has not removed it
         Transform placed;         // where we last put it (for the log's drift figure)
-        bool hasPlaced = false;
+        std::optional<NpcPlacement> lastPlacement;
         bool posed = false;
     };
     std::unordered_map<uint64_t, double> m_OwnerChangedAt; // host: when each NPC last changed hands

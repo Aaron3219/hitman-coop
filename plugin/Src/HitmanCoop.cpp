@@ -343,6 +343,8 @@ void HitmanCoop::Init() {
     Logger::Info("[HitmanCoop] Character motion sync: {}.", m_ActorMotionStatus);
 
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &HitmanCoop::OnLoadScene);
+    if (Hooks::ZTemplateEntityBlueprintFactory_ZTemplateEntityBlueprintFactory)
+        Hooks::ZTemplateEntityBlueprintFactory_ZTemplateEntityBlueprintFactory->AddDetour(this, &HitmanCoop::OnBlueprint);
     Hooks::ZEntitySceneContext_ClearScene->AddDetour(this, &HitmanCoop::OnClearScene);
     if (Hooks::ZEntityManager_DeleteEntity)
         Hooks::ZEntityManager_DeleteEntity->AddDetour(this, &HitmanCoop::OnDeleteEntity);
@@ -2491,6 +2493,13 @@ void HitmanCoop::PublishStatus() {
         m_RelayStatus = *m_Relay;
 }
 
+DEFINE_PLUGIN_DETOUR(HitmanCoop, ZTemplateEntityBlueprintFactory*, OnBlueprint, ZTemplateEntityBlueprintFactory*,
+    STemplateEntityBlueprint* p_Data, ZResourcePending& p_Pending) {
+    if (p_Data && p_Pending.m_pResource.m_nResourceIndex.val >= 0 && Globals::ResourceContainer && *Globals::ResourceContainer)
+        m_World.CaptureBlueprint(p_Pending.m_pResource.GetResourceInfo().rid.GetID(), *p_Data);
+    return HookResult<ZTemplateEntityBlueprintFactory*>(HookAction::Continue());
+}
+
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSceneInitParameters& p_Parameters) {
     std::lock_guard s_Lock(m_SessionMutex);
     // The last clear's outcome first: a stand-in it kept is guarded before this scene activates anything.
@@ -2624,8 +2633,13 @@ static void NoteScriptPin(const ZEntityRef& p_Entity, uint32_t p_PinId, const ZO
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data) {
     if (p_PinId == WorldScript::PinId("OnFalse") && MissionPresence::SuppressFalse(p_Entity.m_pObj))
         return HookResult<bool>(HookAction::Return(), false);
-    if (WorldScript::BlocksPeerVoiceOutput(p_Entity.m_pObj, p_PinId))
-        return HookResult<bool>(HookAction::Return(), false);
+    // A partner's line replayed here starts and ends in this game's scene too (mission flags,
+    // conditions and one-liner states hang off it), as the partner's: what it sets off is not told back.
+    if (const auto s_Dispatched = WorldScript::DispatchPeerVoiceOutput(p_Entity.m_pObj, p_PinId, [&] {
+            NoteScriptPin(p_Entity, p_PinId, p_Data, false);
+            return p_Hook->CallOriginal(p_Entity, p_PinId, p_Data);
+        }))
+        return HookResult<bool>(HookAction::Return(), *s_Dispatched);
     NoteScriptPin(p_Entity, p_PinId, p_Data, false);
     return HookResult<bool>(HookAction::Continue());
 }
@@ -2634,6 +2648,13 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalInputPin, ZEntityRef p_Entity, ui
     if (WorldScript::BlocksReplay(p_Entity.m_pObj, p_PinId))
         return HookResult<bool>(HookAction::Return(), false);
 
+    if (WorldScript::RepeatsPeerVoice(p_Entity.m_pObj, p_PinId)) {
+        CoopLog::Fmt(coop::LogLevel::Debug, "voice", "this game's scene started line %016llx, already playing from the partner's cue: "
+            "not started twice", static_cast<unsigned long long>(WorldScript::KeyOf(p_Entity.m_pObj)));
+        return HookResult<bool>(HookAction::Return(), false);
+    }
+
+    WorldScript::ChainPeerVoice(p_Entity.m_pObj, p_PinId);
     if (!WorldScript::Replaying() && p_PinId == WorldScript::PinId("Start"))
         WorldScript::StopPeerVoice(p_Entity.m_pObj);
     NoteScriptPin(p_Entity, p_PinId, p_Data, true);

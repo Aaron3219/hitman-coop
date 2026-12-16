@@ -3,7 +3,57 @@
 #include "TestFramework.h"
 #include "WorldScript.h"
 
+#include <chrono>
+#include <functional>
+#include <thread>
+
 using namespace WorldScript;
+
+TEST(Script_WiringSurvivesBlueprintReleaseAndFactoryReordering) {
+    struct Member {
+        uint64_t entityId;
+        std::string entityName;
+        struct Parent { int externalSceneIndex = -1, entityIndex = -1; } logicalParent;
+    };
+    struct Link {
+        int fromID, toID;
+        std::string fromPinName, toPinName;
+    };
+    struct Blueprint {
+        int rootEntityIndex = 0;
+        std::vector<Member> subEntities;
+        std::vector<Link> pinConnections, inputPinForwardings, outputPinForwardings;
+    };
+    MissionGraph::WiringCatalog s_Catalog;
+    {
+        Blueprint s_Source;
+        s_Source.subEntities = { { 7, "FX_Footsteps" }, { 9, "Flag", { -1, 0 } } };
+        s_Source.pinConnections = { { 0, 1, "OnCompleted", "SetTrue" }, { -1, 3, "Bad", "Bad" } };
+        s_Source.inputPinForwardings = { { 0, 1, "Activate", "SetTrue" } };
+        s_Source.outputPinForwardings = { { 1, 0, "OnStart", "Started" } };
+        s_Catalog.Capture(123, s_Source);
+    }
+    const auto s_Data = s_Catalog.Find(123);
+    REQUIRE(s_Data);
+    REQUIRE(s_Data->pinConnections.size() == 1);
+    REQUIRE(s_Data->inputPinForwardings.size() == 1);
+    REQUIRE(s_Data->outputPinForwardings.size() == 1);
+    REQUIRE(s_Data->subEntities.size() == 2);
+    CHECK(s_Data->pinConnections.front().fromPinName == "OnCompleted");
+    CHECK(s_Data->pinConnections.front().toPinName == "SetTrue");
+    CHECK(s_Data->inputPinForwardings.front().fromPinName == "Activate");
+    CHECK(s_Data->outputPinForwardings.front().toID == s_Data->rootEntityIndex);
+    CHECK(s_Data->subEntities[1].footprint);
+    const auto s_Order = s_Data->FactoryIndices(2, [](int i) { return i == 0 ? 9ull : 7ull; });
+    REQUIRE(s_Order.size() == 2);
+    CHECK(s_Order[0] == 1 && s_Order[1] == 0);
+    CHECK(s_Data->FactoryIndices(1, [](int) { return 7ull; }).empty());
+    CHECK(s_Data->FactoryIndices(2, [](int) { return 7ull; }).empty());
+    CHECK(s_Data->FactoryIndices(2, [](int i) { return i == 0 ? 7ull : 8ull; }).empty());
+    s_Catalog.Capture(123, Blueprint {});
+    CHECK(!s_Catalog.Find(123));
+    CHECK(s_Data->pinConnections.front().toID == 1);
+}
 
 TEST(Script_CameraTargetsReplayTheCompletionInput) {
     int s_Scan, s_Hack;
@@ -236,7 +286,9 @@ TEST(Script_EachLineAndNarrationHasItsOwnLiveCue) {
     Clear();
 }
 
-TEST(Script_PeerPlaybackDoesNotAdvanceTheLocalDialogueGraph) {
+// A partner's line replayed here: its start and end are the partner's (the output hook dispatches
+// them to this game's scene inside a ReplayScope), until the line ends.
+TEST(Script_APartnersLinesStartAndEndAreThePartners) {
     int s_Peer, s_Local, s_Narrator;
     SetWatched({
         { .object = &s_Peer, .key = 1, .shared = true, .source = Source::Conversation },
@@ -244,16 +296,173 @@ TEST(Script_PeerPlaybackDoesNotAdvanceTheLocalDialogueGraph) {
         { .object = &s_Narrator, .key = 3, .shared = true, .source = Source::Narrator }
     });
     StartPeerVoice(&s_Peer, false);
-    CHECK(BlocksPeerVoiceOutput(&s_Peer, PinId("OnStart")));
-    CHECK(!BlocksPeerVoiceOutput(&s_Local, PinId("OnCompleted")));
-    CHECK(!BlocksPeerVoiceOutput(&s_Peer, PinId("AudioDone")));
-    CHECK(BlocksPeerVoiceOutput(&s_Peer, PinId("OnCompleted")));
-    CHECK(!BlocksPeerVoiceOutput(&s_Peer, PinId("OnStart")));
+    CHECK(PeerVoiceOutput(&s_Peer, PinId("OnStart")) == LineOutput::Partners);
+    CHECK(PeerVoiceOutput(&s_Local, PinId("OnCompleted")) == LineOutput::Ours);
+    CHECK(PeerVoiceOutput(&s_Peer, PinId("AudioDone")) == LineOutput::Ours);
+    CHECK(PeerVoiceOutput(&s_Peer, PinId("OnCompleted")) == LineOutput::Partners);
+    CHECK(PeerVoiceOutput(&s_Peer, PinId("OnStart")) == LineOutput::Ours);
 
     StartPeerVoice(&s_Narrator, true);
-    CHECK(BlocksPeerVoiceOutput(&s_Narrator, PinId("OnUnlocked")));
-    CHECK(BlocksPeerVoiceOutput(&s_Narrator, PinId("AudioDone")));
-    CHECK(!BlocksPeerVoiceOutput(&s_Narrator, PinId("AudioDone")));
+    CHECK(PeerVoiceOutput(&s_Narrator, PinId("OnUnlocked")) == LineOutput::Partners);
+    CHECK(PeerVoiceOutput(&s_Narrator, PinId("AudioDone")) == LineOutput::Partners);
+    CHECK(PeerVoiceOutput(&s_Narrator, PinId("AudioDone")) == LineOutput::Ours);
+    Clear();
+}
+
+// The game's own scene starting a line that already plays here from the partner's cue (both
+// games run the scene, or this game's scene moved on from the partner's previous line): the line
+// is not started twice, and its end still reaches this game's scene, which runs it too (the
+// line's start and end are both games' scenes' from then on, LineOutput::Shared).
+TEST(Script_ALinePlayingFromThePartnersCueIsNotStartedAgain) {
+    int s_Line, s_Narrator;
+    SetWatched({
+        { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Narrator, .key = 2, .shared = true, .source = Source::Narrator }
+    });
+
+    // The cue's own Start goes through: the replay hasn't taken yet.
+    StartPeerVoice(&s_Line, false);
+    CHECK(!RepeatsPeerVoice(&s_Line, PinId("Start")));
+    TagPeerVoice(&s_Line, 3);
+    CHECK(RepeatsPeerVoice(&s_Line, PinId("Start")));
+    CHECK(!RepeatsPeerVoice(&s_Line, PinId("Stop")));
+    CHECK(!RepeatsPeerVoice(&s_Line, PinId("Trigger")));
+    {
+        const ReplayScope s_Scope;
+        CHECK(RepeatsPeerVoice(&s_Line, PinId("Start")));
+    }
+    // Its Start was this game's own scene's, dropped: from now on the line is both games' scenes'.
+    CHECK(PeerVoiceActive(&s_Line));
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnStart")) == LineOutput::Shared);
+    CHECK(RepeatsPeerVoice(&s_Line, PinId("Start")));
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnCompleted")) == LineOutput::Shared);
+    CHECK(!RepeatsPeerVoice(&s_Line, PinId("Start")));
+
+    // A replay the game refused (no handle) leaves the line to this game's own Start.
+    StartPeerVoice(&s_Line, false);
+    TagPeerVoice(&s_Line, -1);
+    CHECK(!RepeatsPeerVoice(&s_Line, PinId("Start")));
+    StopPeerVoice(&s_Line);
+
+    // Narration has no handle: it is playing once its start was seen.
+    StartPeerVoice(&s_Narrator, true);
+    CHECK(!RepeatsPeerVoice(&s_Narrator, PinId("Trigger")));
+    CHECK(PeerVoiceOutput(&s_Narrator, PinId("OnUnlocked")) == LineOutput::Partners);
+    CHECK(RepeatsPeerVoice(&s_Narrator, PinId("Trigger")));
+    CHECK(!RepeatsPeerVoice(&s_Narrator, PinId("Start")));
+    CHECK(PeerVoiceOutput(&s_Narrator, PinId("AudioDone")) == LineOutput::Shared);
+    CHECK(!RepeatsPeerVoice(&s_Narrator, PinId("Trigger")));
+    Clear();
+}
+
+namespace {
+int32_t g_RepeatHandle = -1;
+int32_t ReadRepeatHandle(void*) { return g_RepeatHandle; }
+}
+
+// A line whose handle is no longer the replay's has ended or was started again here: this game's
+// own Start then goes through.
+TEST(Script_ALineNoLongerHoldingTheReplaysHandleCanBeStartedAgain) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    SetLineHandleReader(&ReadRepeatHandle);
+    g_RepeatHandle = 3;
+    StartPeerVoice(&s_Line, false);
+    TagPeerVoice(&s_Line, 3);
+    CHECK(RepeatsPeerVoice(&s_Line, PinId("Start")));
+    g_RepeatHandle = -1;
+    CHECK(!RepeatsPeerVoice(&s_Line, PinId("Start")));
+    SetLineHandleReader(nullptr);
+    Clear();
+}
+
+TEST(Script_APeerLineSaysWhetherItsStartAndEndWereSeen) {
+    int s_Line, s_Narrator, s_Other;
+    SetWatched({
+        { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Narrator, .key = 2, .shared = true, .source = Source::Narrator }
+    });
+    CHECK(PeerVoiceState(&s_Line) == PeerVoicePhase::None);
+    CHECK(PeerVoiceState(&s_Other) == PeerVoicePhase::None);
+
+    StartPeerVoice(&s_Line, false);
+    CHECK(PeerVoiceState(&s_Line) == PeerVoicePhase::Waiting);
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnUnlocked")) == LineOutput::Ours);
+    CHECK(PeerVoiceState(&s_Line) == PeerVoicePhase::Waiting);
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnStart")) == LineOutput::Partners);
+    CHECK(PeerVoiceState(&s_Line) == PeerVoicePhase::Started);
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnAborted")) == LineOutput::Partners);
+    CHECK(PeerVoiceState(&s_Line) == PeerVoicePhase::None);
+
+    StartPeerVoice(&s_Narrator, true);
+    CHECK(PeerVoiceOutput(&s_Narrator, PinId("OnUnlocked")) == LineOutput::Partners);
+    CHECK(PeerVoiceState(&s_Narrator) == PeerVoicePhase::Started);
+    StopPeerVoice(&s_Narrator);
+    CHECK(PeerVoiceState(&s_Narrator) == PeerVoicePhase::None);
+    Clear();
+}
+
+// Both games run some scenes on their own (an interaction both replay): the partner's cue for a
+// line can land just before this game's scene starts the same line. This game's start then owns
+// the line again, so its scene gets the line's end and goes on.
+TEST(Script_ThisGamesOwnStartTakesOverAPartnersReplayedLine) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+
+    StartPeerVoice(&s_Line, false);
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnStart")) == LineOutput::Partners);
+    CHECK(!TellsLineStart(&s_Line, 7));
+    CHECK(!PeerVoiceActive(&s_Line));
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnCompleted")) == LineOutput::Ours);
+
+    CHECK(TellsLineStart(&s_Line, 7));
+    Clear();
+}
+
+namespace {
+int32_t g_LineHandle = -1;
+int32_t ReadTestHandle(void*) { return g_LineHandle; }
+}
+
+// This game's own start gives the line a new voice handle before its outputs fire: the line's
+// outputs reach this game's scene from that moment, not a frame later.
+TEST(Script_ALineWithANewHandleIsThisGamesOwnAtOnce) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    SetLineHandleReader(&ReadTestHandle);
+
+    g_LineHandle = -1;
+    StartPeerVoice(&s_Line, false);
+    g_LineHandle = 3;
+    TagPeerVoice(&s_Line, 3);
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnStart")) == LineOutput::Partners);
+
+    g_LineHandle = 4;
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnStart")) == LineOutput::Ours);
+    CHECK(!PeerVoiceActive(&s_Line));
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnCompleted")) == LineOutput::Ours);
+    // The poll that sees the new handle a frame later doesn't tell the partner about it.
+    CHECK(!TellsLineStart(&s_Line, 4));
+    CHECK(TellsLineStart(&s_Line, 4));
+
+    // A replay whose handle couldn't be read is held by its window alone.
+    StartPeerVoice(&s_Line, false);
+    TagPeerVoice(&s_Line, -1);
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnStart")) == LineOutput::Partners);
+    StopPeerVoice(&s_Line);
+
+    SetLineHandleReader(nullptr);
+    Clear();
+}
+
+// A replay that never started is the partner's no longer: a start after its window is this game's.
+TEST(Script_AStartAfterAnUnstartedReplaysWindowIsTold) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    StartPeerVoice(&s_Line, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+    CHECK(TellsLineStart(&s_Line, 7));
+    CHECK(TellsLineStart(&s_Line, 7));
     Clear();
 }
 
@@ -431,5 +640,380 @@ TEST(Script_StoryDoesNotReturnToTheStaffAfterTheEscort) {
     CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Input);
     CommitReplay(s_Flag);
     CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Skip);
+    Clear();
+}
+
+// A partner's line ends in this game's scene too. Mission state hangs off line ends: in Dartmoor,
+// Diana's narration's AudioDone sets "47 has ID'd Alexa" and similar flags, and an actor one-liner's
+// OnCompleted/OnAborted return its template to Wait/Idle. The output hook dispatches a partner's
+// line's start and end inside a ReplayScope (HitmanCoop.cpp, OnSignalOutputPin): they reach this
+// game's scene, and what they set off here counts as the partner's, so none of it is told back.
+TEST(Script_ProgressHungOffAPartnersLineRunsInTheReceiversGame) {
+    int s_Line, s_Flag;
+    SetWatched({
+        { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Flag, .key = 2, .shared = true, .source = Source::ProgressFlag }
+    });
+
+    // Receiver: the cue for that line is replayed and committed (SdkWorld.cpp, ApplyPeerScriptPin).
+    const Fired s_Cue { 1, PinId("OnStart") };
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    REQUIRE(PrepareReplay(s_Cue, s_Name, s_Target) == Replay::Input && s_Target == PinId("Start"));
+    StartPeerVoice(&s_Line, false);
+    TagPeerVoice(&s_Line, 5);
+    CommitReplay(s_Cue);
+
+    // The line plays out (or is culled, which fires both pins inside Start): each output is the
+    // partner's, dispatched with what it sets off in a ReplayScope.
+    for (const uint32_t s_Pin : { PinId("OnStart"), PinId("OnCompleted") }) {
+        REQUIRE(PeerVoiceOutput(&s_Line, s_Pin) == LineOutput::Partners);
+        const ReplayScope s_Scope;
+        OnPin(&s_Line, s_Pin, Value_None, 0, nullptr, false);
+        OnPin(&s_Flag, PinId("OnTrue"), Value_None, 0, nullptr, false);
+    }
+    std::vector<Fired> s_Echo;
+    CHECK_MSG(!Take(s_Echo), "what a partner's line set off in the receiver's game was told back to the partner");
+    // The partner's own message for the flag it set is then the same flag.
+    CHECK(PrepareReplay({ 2, PinId("OnTrue") }, s_Name, s_Target) == Replay::Skip);
+
+    // The line ended: the same line started by the receiver's own scene is the receiver's.
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnStart")) == LineOutput::Ours);
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnCompleted")) == LineOutput::Ours);
+    Clear();
+}
+
+// ZActor::Speak only queues a line (HITMAN3.exe+0x155f91..0x156031); OnStart fires when playback
+// begins, which can be well after the replayed Start. A replay the game took (it has a voice
+// handle) stays the partner's until it ends, however long the speaker takes: its late start is
+// not sent back to the partner as this game's, and its end is still the partner's.
+TEST(Script_APartnersLineThatStartsLateStaysThePartners) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    const Fired s_Cue { 1, PinId("OnStart") };
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    REQUIRE(PrepareReplay(s_Cue, s_Name, s_Target) == Replay::Input);
+    StartPeerVoice(&s_Line, false);
+    TagPeerVoice(&s_Line, 5);
+    CommitReplay(s_Cue);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+
+    CHECK(PeerVoiceActive(&s_Line));
+    const bool s_Partners = PeerVoiceOutput(&s_Line, PinId("OnStart")) == LineOutput::Partners;
+    if (s_Partners) {
+        const ReplayScope s_Scope;
+        OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    }
+    else {
+        OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    }
+    std::vector<Fired> s_Echo;
+    CHECK_MSG(!Take(s_Echo), "the partner's line, started late, was queued to be sent back to the partner as ours");
+    CHECK(s_Partners);
+    CHECK(PeerVoiceOutput(&s_Line, PinId("OnCompleted")) == LineOutput::Partners);
+    Clear();
+}
+
+// A line that a partner's line starts in this game (its end reaches this scene inside a
+// ReplayScope, and the scene starts the next line) is the partner's too: the partner starts that
+// line itself, so its start is not told back, and its own end is dispatched as the partner's.
+// Otherwise a conversation could bounce between the games, each replaying the other's next line.
+TEST(Script_ALineStartedByAPartnersLineIsThePartners) {
+    int s_First, s_Next, s_Own, s_Narrator;
+    SetWatched({
+        { .object = &s_First, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Next, .key = 2, .shared = true, .source = Source::Conversation },
+        { .object = &s_Own, .key = 3, .shared = true, .source = Source::Conversation },
+        { .object = &s_Narrator, .key = 4, .shared = true, .source = Source::Narrator }
+    });
+    StartPeerVoice(&s_First, false);
+    TagPeerVoice(&s_First, 3);
+    REQUIRE(PeerVoiceOutput(&s_First, PinId("OnCompleted")) == LineOutput::Partners);
+    {
+        const ReplayScope s_Scope;
+        ChainPeerVoice(&s_Next, PinId("Stop"));
+        CHECK(!PeerVoiceActive(&s_Next));
+        ChainPeerVoice(&s_Next, PinId("Start"));
+        ChainPeerVoice(&s_Narrator, PinId("Trigger"));
+    }
+    // Outside a replay, a Start is this game's own.
+    ChainPeerVoice(&s_Own, PinId("Start"));
+    CHECK(!PeerVoiceActive(&s_Own));
+    CHECK(TellsLineStart(&s_Own, 9));
+
+    // The handle polling sees the line's new handle a frame later: not told, and still the partner's.
+    CHECK(!TellsLineStart(&s_Next, 8));
+    CHECK(!TellsLineStart(&s_Next, 8));
+    CHECK(PeerVoiceActive(&s_Next));
+    REQUIRE(PeerVoiceOutput(&s_Next, PinId("OnStart")) == LineOutput::Partners);
+    {
+        const ReplayScope s_Scope;
+        OnPin(&s_Next, PinId("OnStart"), Value_None, 0, nullptr, false);
+    }
+    std::vector<Fired> s_Echo;
+    CHECK_MSG(!Take(s_Echo), "a line the partner's line started here was sent back to the partner");
+    CHECK(PeerVoiceOutput(&s_Next, PinId("OnCompleted")) == LineOutput::Partners);
+    CHECK(TellsLineStart(&s_Next, 10));
+
+    CHECK(PeerVoiceOutput(&s_Narrator, PinId("OnUnlocked")) == LineOutput::Partners);
+    CHECK(PeerVoiceOutput(&s_Narrator, PinId("AudioDone")) == LineOutput::Partners);
+
+    // The partner's own cue, armed just before its replayed Start, is left as it is: refused (no
+    // handle), the line's next own start takes it over instead of being adopted as chained.
+    StartPeerVoice(&s_Own, false);
+    {
+        const ReplayScope s_Scope;
+        ChainPeerVoice(&s_Own, PinId("Start"));
+    }
+    TagPeerVoice(&s_Own, -1);
+    CHECK(!TellsLineStart(&s_Own, 9));
+    CHECK(!PeerVoiceActive(&s_Own));
+    Clear();
+}
+
+namespace {
+struct FakeDispatch {
+    int calls = 0;
+    bool replaying = false;
+    bool operator()() {
+        ++calls;
+        replaying = Replaying();
+        return true;
+    }
+};
+}
+
+// The output hook's decision: a partner's line's start and end are dispatched to this game's
+// scene (not swallowed), inside a ReplayScope; this game's own, and a line both games' scenes run,
+// are left to the hook's usual path.
+TEST(Script_APartnersLineEndIsDispatchedInsideAReplay) {
+    int s_Line, s_Both;
+    SetWatched({
+        { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Both, .key = 2, .shared = true, .source = Source::Conversation }
+    });
+    FakeDispatch s_Game;
+    CHECK(!DispatchPeerVoiceOutput(&s_Line, PinId("OnCompleted"), std::ref(s_Game)));
+    CHECK(s_Game.calls == 0);
+
+    StartPeerVoice(&s_Line, false);
+    TagPeerVoice(&s_Line, 3);
+    for (const uint32_t s_Pin : { PinId("OnStart"), PinId("OnCompleted") }) {
+        const auto s_Result = DispatchPeerVoiceOutput(&s_Line, s_Pin, std::ref(s_Game));
+        CHECK_MSG(s_Result.has_value() && *s_Result, "a partner's line's start or end was swallowed or left out of the game's dispatch");
+        CHECK(s_Game.replaying);
+    }
+    CHECK(s_Game.calls == 2);
+    CHECK(!Replaying());
+
+    // This game's own scene started it too (its Start dropped as a repeat): its end is that
+    // scene's as well, so steps for this game's player (camera, hero sequence) are not blocked.
+    StartPeerVoice(&s_Both, false);
+    TagPeerVoice(&s_Both, 4);
+    REQUIRE(RepeatsPeerVoice(&s_Both, PinId("Start")));
+    CHECK(PeerVoiceOutput(&s_Both, PinId("OnStart")) == LineOutput::Shared);
+    CHECK(!DispatchPeerVoiceOutput(&s_Both, PinId("OnCompleted"), std::ref(s_Game)));
+    CHECK(s_Game.calls == 2);
+    CHECK(!PeerVoiceActive(&s_Both));
+
+    // A partner's replayed action starting it again is no reason to call it this game's own.
+    StartPeerVoice(&s_Both, false);
+    TagPeerVoice(&s_Both, 5);
+    {
+        const ReplayScope s_Scope;
+        REQUIRE(RepeatsPeerVoice(&s_Both, PinId("Start")));
+    }
+    CHECK(PeerVoiceOutput(&s_Both, PinId("OnCompleted")) == LineOutput::Partners);
+    Clear();
+}
+
+// The two games reach a line within moments of each other: only then is this game's own Start a
+// repeat of the partner's. A replay with no voice handle known here is the partner's only until
+// its start is due; a late start is then this game's.
+TEST(Script_TheRepeatGuardAndAnUnknownHandlesReplayEnd) {
+    int s_Tagged, s_Unknown;
+    SetWatched({
+        { .object = &s_Tagged, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Unknown, .key = 2, .shared = true, .source = Source::Conversation }
+    });
+    SetLineHandleReader(&ReadRepeatHandle);
+    g_RepeatHandle = 4;
+    StartPeerVoice(&s_Tagged, false);
+    TagPeerVoice(&s_Tagged, 4);
+    StartPeerVoice(&s_Unknown, false);
+    TagPeerVoice(&s_Unknown, -1);
+    {
+        const ReplayScope s_Scope;
+        CHECK(RepeatsPeerVoice(&s_Tagged, PinId("Start")));
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+
+    // Later, this game's own Start is new; one a partner's replayed action set off while the cue's
+    // playback still holds the line is still the same start.
+    {
+        const ReplayScope s_Scope;
+        CHECK(RepeatsPeerVoice(&s_Tagged, PinId("Start")));
+    }
+    CHECK(!RepeatsPeerVoice(&s_Tagged, PinId("Start")));
+    SetLineHandleReader(nullptr);
+    CHECK(PeerVoiceActive(&s_Tagged));
+    CHECK(PeerVoiceOutput(&s_Tagged, PinId("OnStart")) == LineOutput::Partners);
+
+    CHECK(!PeerVoiceActive(&s_Unknown));
+    CHECK(PeerVoiceOutput(&s_Unknown, PinId("OnStart")) == LineOutput::Ours);
+    CHECK(TellsLineStart(&s_Unknown, 6));
+    Clear();
+}
+
+// Sender side, around a join or reconnect: OnPin records a line as told when it queues it, then
+// UpdateScriptSync drops the cue while the games are not in sync. The caller hands such a cue back
+// (Unsent): it no longer counts as told, and once the games are in sync again it is told if the
+// line still plays (its voice handle is still set; a line's handle goes back to -1 when it ends),
+// once, even though the handle polling sees the same start again.
+TEST(Script_ALineTheSenderCouldNotTellIsToldWhenSeenAgain) {
+    int s_Line, s_Ended, s_Echo;
+    SetWatched({
+        { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation },
+        { .object = &s_Ended, .key = 2, .shared = true, .source = Source::Conversation },
+        { .object = &s_Echo, .key = 3, .shared = true, .source = Source::Conversation }
+    });
+    SetLineHandleReader(&ReadRepeatHandle);
+    g_RepeatHandle = 2;
+    OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Dropped;
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1 && IsVoice(s_Dropped[0]));
+    CHECK(!Restorable(s_Dropped[0]));
+    Unsent(s_Dropped[0]);
+
+    // In sync again, the line still plays: told once, not again when the polling sees its start.
+    TellHeld();
+    std::vector<Fired> s_Sent;
+    CHECK_MSG(Take(s_Sent) && s_Sent.size() == 1 && s_Sent[0].key == 1 && s_Sent[0].pin == PinId("OnStart"),
+        "a line dropped while the games were not in sync never reaches the partner");
+    OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    TellHeld();
+    std::vector<Fired> s_Twice;
+    CHECK(!Take(s_Twice));
+
+    // A line that ended before the games were in sync again is not told late, but its next start is.
+    OnPin(&s_Ended, PinId("OnStart"), Value_None, 0, nullptr, false);
+    s_Dropped.clear();
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1);
+    Unsent(s_Dropped[0]);
+    g_RepeatHandle = -1;
+    TellHeld();
+    std::vector<Fired> s_Late;
+    CHECK(!Take(s_Late));
+    OnPin(&s_Ended, PinId("OnStart"), Value_None, 0, nullptr, false);
+    CHECK(Take(s_Late) && s_Late.size() == 1);
+
+    // The partner's own cue for the line, applied here meanwhile, still makes our start an echo.
+    g_RepeatHandle = 4;
+    OnPin(&s_Echo, PinId("OnStart"), Value_None, 0, nullptr, false);
+    s_Dropped.clear();
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1);
+    CommitReplay({ 3, PinId("OnStart") });
+    Unsent(s_Dropped[0]);
+    OnPin(&s_Echo, PinId("OnStart"), Value_None, 0, nullptr, false);
+    TellHeld();
+    std::vector<Fired> s_Echoed;
+    CHECK(!Take(s_Echoed));
+    SetLineHandleReader(nullptr);
+    Clear();
+}
+
+// Narration has no voice handle: one dropped while the games were not in sync is told once they
+// are, unless its AudioDone was seen meanwhile.
+TEST(Script_ANarrationTheSenderCouldNotTellIsToldWhilePlaying) {
+    int s_Playing, s_Done;
+    SetWatched({
+        { .object = &s_Playing, .key = 1, .shared = true, .source = Source::Narrator },
+        { .object = &s_Done, .key = 2, .shared = true, .source = Source::Narrator }
+    });
+    OnPin(&s_Playing, PinId("OnUnlocked"), Value_None, 0, nullptr, false);
+    OnPin(&s_Done, PinId("OnUnlocked"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Dropped;
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 2);
+    for (const auto& s_Fired : s_Dropped)
+        Unsent(s_Fired);
+    OnPin(&s_Done, PinId("AudioDone"), Value_None, 0, nullptr, false);
+
+    TellHeld();
+    std::vector<Fired> s_Sent;
+    CHECK(Take(s_Sent) && s_Sent.size() == 1 && s_Sent[0].key == 1 && s_Sent[0].pin == PinId("OnUnlocked"));
+    Clear();
+}
+
+// A narration this game plays already (its own, held while out of sync, or the partner's) is not
+// started again by the partner's cue for it; once its AudioDone was seen it can be.
+TEST(Script_ANarrationPlayingHereIsNotReplayedOverItself) {
+    int s_Narration;
+    SetWatched({ { .object = &s_Narration, .key = 1, .shared = true, .source = Source::Narrator } });
+    OnPin(&s_Narration, PinId("OnUnlocked"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Dropped;
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1);
+    Unsent(s_Dropped[0]);
+
+    std::string s_Name;
+    uint32_t s_Target = 0;
+    CHECK(PrepareReplay({ 1, PinId("OnUnlocked") }, s_Name, s_Target) == Replay::Skip);
+    OnPin(&s_Narration, PinId("AudioDone"), Value_None, 0, nullptr, false);
+    CHECK(PrepareReplay({ 1, PinId("OnUnlocked") }, s_Name, s_Target) == Replay::Input);
+    Clear();
+}
+
+namespace {
+int32_t ReadUnknownHandle(void*) { return c_HandleUnknown; }
+void* g_StillPlaying = nullptr;
+int32_t ReadEndedHandle(void* p_Line) { return p_Line == g_StillPlaying ? 7 : -1; }
+}
+
+// On a game build where the voice handle can't be read, a held line counts as playing for a while.
+TEST(Script_AHeldLineWithAnUnknownHandleIsToldSoon) {
+    int s_Line;
+    SetWatched({ { .object = &s_Line, .key = 1, .shared = true, .source = Source::Conversation } });
+    SetLineHandleReader(&ReadUnknownHandle);
+    OnPin(&s_Line, PinId("OnStart"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Dropped;
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == 1);
+    Unsent(s_Dropped[0]);
+    TellHeld();
+    std::vector<Fired> s_Sent;
+    CHECK(Take(s_Sent) && s_Sent.size() == 1);
+    SetLineHandleReader(nullptr);
+    Clear();
+}
+
+// A long time out of sync fills the held list with lines that ended long ago: they make room, so a
+// line still playing from early on and a narration started last are both told.
+TEST(Script_EndedHeldLinesMakeRoomForNewOnes) {
+    constexpr int c_Lines = 70;
+    int s_Lines[c_Lines];
+    int s_Narration;
+    g_StillPlaying = &s_Lines[0];
+    std::vector<Watched> s_Watched;
+    for (int i = 0; i < c_Lines; ++i)
+        s_Watched.push_back({ .object = &s_Lines[i], .key = static_cast<uint64_t>(i + 1), .shared = true, .source = Source::Conversation });
+    s_Watched.push_back({ .object = &s_Narration, .key = 1000, .shared = true, .source = Source::Narrator });
+    SetWatched(s_Watched);
+    SetLineHandleReader(&ReadEndedHandle);
+
+    for (int i = 0; i < c_Lines; ++i)
+        OnPin(&s_Lines[i], PinId("OnStart"), Value_None, 0, nullptr, false);
+    OnPin(&s_Narration, PinId("OnUnlocked"), Value_None, 0, nullptr, false);
+    std::vector<Fired> s_Dropped;
+    REQUIRE(Take(s_Dropped) && s_Dropped.size() == c_Lines + 1);
+    for (const auto& s_Fired : s_Dropped)
+        Unsent(s_Fired);
+
+    TellHeld();
+    std::vector<Fired> s_Sent;
+    CHECK_MSG(Take(s_Sent) && s_Sent.size() == 2 && s_Sent[0].key == 1 && s_Sent[1].key == 1000,
+        "a line still playing, or a narration started after many lines while out of sync, was not held");
+    g_StillPlaying = nullptr;
+    SetLineHandleReader(nullptr);
     Clear();
 }

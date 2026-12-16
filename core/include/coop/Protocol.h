@@ -34,7 +34,9 @@ namespace coop {
 // 42: drag motion identifies the constrained limb and its world rotation.
 // 43: measured torso joints during native dragging and world-space release.
 // 44: paired hand-space contact and body root for dragging.
-constexpr uint32_t kProtocolVersion = 44;
+// 45: name-based conversation keys, captured mission wiring and shared NPC authority
+//     with the drag format from 44.
+constexpr uint32_t kProtocolVersion = 45;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
