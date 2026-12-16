@@ -31,15 +31,17 @@ namespace coop {
 //     message for a paired victim).
 // 40: container animations identify the prop and retain the stored world-space pose.
 // 41: container poses can carry measured world-space hip, chest and head positions.
-// 42-43: voice and story test builds using the container format from 40.
-// 44: name-based conversation keys, captured mission wiring and shared NPC authority
-//     with the container format from 41.
-constexpr uint32_t kProtocolVersion = 44;
+// 42: drag motion identifies the constrained limb and its world rotation.
+// 43: measured torso joints during native dragging and world-space release.
+// 44: paired hand-space contact and body root for dragging.
+// 45: name-based conversation keys, captured mission wiring and shared NPC authority
+//     with the drag format from 44.
+constexpr uint32_t kProtocolVersion = 45;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;
-constexpr size_t kMaxMessageSize = 1100;
+constexpr size_t kMaxMessageSize = 1140; // full drag pose, torso measurements and hand-space contact
 constexpr size_t kMaxStringLen = 512;
 constexpr size_t kMaxBricks = 64;
 constexpr size_t kMaxEventJson = 900;
@@ -352,6 +354,15 @@ enum class BodyPhase : uint8_t {
     Count,
 };
 
+// Named contacts, never a rig/physics index from the other machine.
+enum class DragLimb : uint8_t { None, LeftHand, RightHand, LeftFoot, RightFoot, Head, Count };
+
+struct DragGrip {
+    DragLimb limb = DragLimb::None;
+    Quat rotation;
+    std::optional<BodyJoints> joints {}; // world space, sampled with the contact
+};
+
 struct BodyChange {
     uint64_t id = 0;
     BodyPhase phase = BodyPhase::NaturalRest;
@@ -360,11 +371,27 @@ struct BodyChange {
     uint64_t container = 0; // destination while dumping, occupied slot only when hidden
     bool overEdge = false;  // ledge/rail disposal, through the landing
     bool closing = false;   // the lid starts closing before the dump animation ends
+    DragGrip grip {};       // dragging motion only, independent of the optional pose
+
+    friend BodyChange Lerp(const BodyChange& a, const BodyChange& b, float t) {
+        auto result = t < 1.f ? a : b;
+        result.xf = coop::Lerp(a.xf, b.xf, t);
+        if (a.grip.limb == b.grip.limb)
+            result.grip.rotation = Nlerp(a.grip.rotation, b.grip.rotation, t);
+        if (t > 0.f && t < 1.f) {
+            if (a.grip.limb == b.grip.limb && a.grip.joints && b.grip.joints)
+                result.grip.joints = Lerp(*a.grip.joints, *b.grip.joints, t);
+            else
+                result.grip.joints.reset();
+        }
+        return result;
+    }
 
     bool Held() const { return phase == BodyPhase::Dragging || phase == BodyPhase::Dumping; }
     bool Loose() const { return !Held() && phase != BodyPhase::Hidden; }
     bool Moving() const { return Held() || phase == BodyPhase::Released; }
     bool Stored() const { return phase == BodyPhase::Hidden && container; }
+    bool CanMeasurePose() const { return container || (!overEdge && (phase == BodyPhase::Released || phase == BodyPhase::Settled)); }
     bool WorldPose() const { return Loose() || Stored() || (phase == BodyPhase::Dumping && (overEdge || container)); }
 };
 
@@ -389,7 +416,7 @@ struct MsgBody {
     BodyChange change;
     uint32_t timeMs = 0;
     enum Update : uint8_t { Transition, Motion, Snapshot } update = Transition;
-    Pose pose; // absolute root for WorldPose(), avatar-relative during other held motion
+    Pose pose; // world root for WorldPose(), hand-local with dragContact, otherwise avatar or grip
     bool atGrip = false; // held motion: relative to the grip when set, or 47's animated root
 
     void Write(ByteWriter& w) const;

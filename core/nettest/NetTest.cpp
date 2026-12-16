@@ -28,6 +28,9 @@
 
 #include "../tests/FakeWorld.h"
 #include "coop/RelaySocket.h"
+#ifdef COOP_DRAG_REPLAY
+#include "DragReplay.h"
+#endif
 
 using namespace coop;
 
@@ -414,6 +417,10 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     Log("Bot joining %s. Keys: K kill nearest NPC, S stand, O orbit, Q quit.", p_Address.c_str());
 
     bool s_Orbit = true;
+#ifdef COOP_DRAG_REPLAY
+    DragReplay replay;
+    s_Orbit = false;
+#endif
     uint64_t s_ItemId = 1;
     bool s_Front = false;
     float s_FrontOffset = 0.f;
@@ -462,6 +469,12 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     size_t s_LogSeen = 0;
 
     auto Command = [&](const std::string& p_Command) {
+#ifdef COOP_DRAG_REPLAY
+        if (p_Command != "quit") {
+            replay.Command(p_Command, s_World, Now(), Log);
+            return;
+        }
+#endif
         if (p_Command == "stand") {
             s_Orbit = false;
             s_Front = false;
@@ -1010,6 +1023,9 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
             }
         }
 
+#ifdef COOP_DRAG_REPLAY
+        replay.Tick(s_World, s_Now);
+#endif
         // Wear what the host wears.
         if (s_World.remoteOutfitChanges != s_OutfitChanges && !s_NoOutfit) {
             s_OutfitChanges = s_World.remoteOutfitChanges;
@@ -1114,6 +1130,35 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef COOP_DRAG_REPLAY
+    if (argc == 3 && std::string(argv[1]) == "--check-paired")
+        return DragReplay().LoadPaired(argv[2]) ? 0 : 6;
+    if (argc == 2 && std::string(argv[1]) == "--check-drag") {
+        DragReplay replay;
+        if (!replay.Load("real30.bin"))
+            return 2;
+        if (!replay.CheckCodec())
+            return 7;
+        FakeWorld world("probe");
+        world.remoteShown = true;
+        world.remoteXf.rot = Normalize({ 0, 0, 1, 1 });
+        replay.Command("stage ab1ad92291ea5877", world, 0, std::printf);
+        replay.Command("play 52 -108 -0.2", world, 1, std::printf);
+        coop::Vec3 last;
+        for (int i = 0; i <= 2700; ++i) {
+            replay.Tick(world, 1 + i * .01);
+            if (world.heldBodies.size() != 1 || world.localBodyPose.rotations.size() != 233)
+                return 3;
+            const auto& c = world.heldBodies.front();
+            if (!c.grip.joints || !c.grip.joints->Valid(c.xf.pos) ||
+                (i && coop::Distance(last, c.xf.pos) > .4f))
+                return 4;
+            last = c.xf.pos;
+        }
+        replay.Command("release", world, 29, std::printf);
+        return world.heldBody ? 5 : 0;
+    }
+#endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     // 1 ms sleeps where Windows honours it (see ShortSleep for where it doesn't).

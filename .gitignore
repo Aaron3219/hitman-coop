@@ -3,6 +3,7 @@
 /_build-3280/
 /_dist/*
 !/_dist/Build-Setup.ps1
+!/_dist/Test-Dragging.ps1
 /core/build*/
 /ref/
 /local/

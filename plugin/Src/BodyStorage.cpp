@@ -1,6 +1,8 @@
 #include "BodyStorage.h"
 
 #include "BlackBox.h"
+#include "Globals.h"
+#include "PoseHook.h"
 #include "HeroMovement.h"
 #include "Log.h"
 #include "WoundedFlag.h"
@@ -401,16 +403,44 @@ bool ReadPlayerBody(PlayerBody p_Read, ZHitman5* p_Player, ZActor*& p_Body) noex
     }
 }
 
-int32_t ReadDragGrip(const ZActor* p_Body, uint32_t p_Offset) noexcept {
+uint32_t ConstraintOffset() {
+    static const uint32_t s_Offset = [] {
+        // The drag handler stores its constraint, physics part index and named bone ID.
+        const auto s_Sites = CrashGuards::FindAll(
+            "48 89 83 ?? ?? ?? ?? 48 85 C0 74 ?? 89 BB ?? ?? ?? ?? 44 89 BB ?? ?? ?? ?? "
+            "48 8B 05 ?? ?? ?? ?? 48 89 83 ?? ?? ?? ?? 83 FE 02");
+        if (s_Sites.size() != 1)
+            return uint32_t { 0 };
+
+        const auto* s_Code = reinterpret_cast<const uint8_t*>(s_Sites.front());
+        uint32_t s_Constraint = 0, s_PartIndex = 0, s_BoneId = 0;
+        std::memcpy(&s_Constraint, s_Code + 3, sizeof(s_Constraint));
+        std::memcpy(&s_PartIndex, s_Code + 14, sizeof(s_PartIndex));
+        std::memcpy(&s_BoneId, s_Code + 21, sizeof(s_BoneId));
+        return s_Constraint >= 0x20 && s_Constraint < 0x180 && s_Constraint % alignof(void*) == 0 &&
+            s_PartIndex == s_Constraint + 8 && s_BoneId == s_Constraint + 12 ? s_Constraint : 0;
+    }();
+    return s_Offset;
+}
+
+using BoneId = BoneId_Enum;
+constexpr BoneId c_GripBones[] { BoneId::GROUND, BoneId::LEFT_HAND, BoneId::RIGHT_HAND,
+    BoneId::LEFT_FOOT, BoneId::RIGHT_FOOT, BoneId::HEAD };
+static_assert(std::size(c_GripBones) == static_cast<size_t>(coop::DragLimb::Count));
+
+int32_t ReadDragGrip(const ZActor* p_Body, uint32_t p_Offset, coop::DragLimb* p_Limb = nullptr) noexcept {
     __try {
         const auto* s_Constraint = reinterpret_cast<const uint8_t*>(p_Body->m_pRagdollHandler);
         if (!s_Constraint || !*reinterpret_cast<void* const*>(s_Constraint + p_Offset))
             return -1;
-
-        const auto s_Limb = *reinterpret_cast<const BoneId_Enum*>(s_Constraint + p_Offset + 12);
-        using Bone = BoneId_Enum;
-        if (s_Limb == Bone::LEFT_HAND || s_Limb == Bone::RIGHT_HAND || s_Limb == Bone::LEFT_FOOT || s_Limb == Bone::RIGHT_FOOT)
+        const auto s_Bone = *reinterpret_cast<const BoneId*>(s_Constraint + p_Offset + 12);
+        for (size_t i = 1; i < std::size(c_GripBones); ++i) {
+            if (s_Bone != c_GripBones[i])
+                continue;
+            if (p_Limb)
+                *p_Limb = static_cast<coop::DragLimb>(i);
             return *reinterpret_cast<const int32_t*>(s_Constraint + p_Offset + 8);
+        }
         return -1;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -502,7 +532,31 @@ bool TranslateParts(const ZRagdollHandler* p_Handler, const RagdollPlacement& p_
 
 }
 
-bool BodyStorage::WorldJoints(const ZActor* p_Actor, coop::BodyJoints& p_Out) noexcept {
+// Immediately before HUD projection, the engine has filled the icon anchor from
+// its AI head cache. That cache doesn't follow the pose applied by PoseHook.
+// Only replace XYZ of the display point. Leave distance, visibility and AI alone.
+void BodyStorage::AlignBodyIcons(float p_Height) {
+    if (!Globals::ActorManager)
+        return;
+    for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
+        auto* s_Actor = s_Entry.m_pInterfaceRef;
+        if (!s_Actor || !s_Actor->m_bEnabled)
+            continue;
+        auto* s_Record = reinterpret_cast<uint8_t*>(s_Actor) + 0x1280;
+        if (!s_Record[0x55] || *reinterpret_cast<const EActorAIDot*>(s_Record) != EActorAIDot::eAAID_Unconscious ||
+            !PoseHook::PlayingBody(s_Actor))
+            continue;
+
+        coop::BodyJoints s_Joints {};
+        if (WorldJoints(s_Actor, s_Joints)) {
+            const float s_Point[] { s_Joints.head.x, s_Joints.head.y, s_Joints.head.z + p_Height };
+            std::memcpy(s_Record + 0x40, s_Point, sizeof(s_Point));
+        }
+    }
+}
+
+namespace {
+bool WorldBone(const ZHM5BaseCharacter* p_Actor, BoneId p_Id, SMatrix43& p_Out, int32_t* p_Index = nullptr) noexcept {
     // Same ID lookup and world matrix query as ZGetHeroBonePositionEntity.
     // Verify both calls (ID to rig index, index to matrix) before invoking it.
     constexpr uint8_t c_Lookup[] { 0xFF, 0x93, 0xE8, 0x02, 0, 0, 0x48, 0x8B, 0xD6, 0x48, 0x8B, 0xCF,
@@ -512,24 +566,125 @@ bool BodyStorage::WorldJoints(const ZActor* p_Actor, coop::BodyJoints& p_Out) no
         const auto* s_Mesh = p_Actor ? p_Actor->m_pGeomLinkedEntityInterface.m_pInterfaceRef : nullptr;
         if (!s_Mesh)
             return false;
-        const auto* s_Method = (*reinterpret_cast<const uint8_t* const* const*>(s_Mesh))[96];
+        const auto* s_Table = *reinterpret_cast<const uint8_t* const* const*>(s_Mesh);
+        const auto* s_Method = s_Table[96];
         if (!s_Method || std::memcmp(s_Method + 27, c_Lookup, sizeof(c_Lookup)) != 0)
             return false;
-        const auto s_Query = reinterpret_cast<Query>(s_Method);
-        const BoneId_Enum s_Ids[] { BoneId_Enum::PELVIS, BoneId_Enum::SPINE_2, BoneId_Enum::HEAD };
-        coop::Vec3* s_Points[] { &p_Out.hip, &p_Out.chest, &p_Out.head };
-        for (int i = 0; i < 3; ++i) {
-            alignas(16) SMatrix43 s_World;
-            if (s_Query(s_Mesh, &s_World, s_Ids[i]) != &s_World)
+        if (p_Index) {
+            // ApplyImpulseOnRagdoll takes this rig's mapped index, not BoneId.
+            // Use the same ID lookup as the verified world matrix method.
+            using Lookup = int32_t (*)(const ZLinkedEntity*, BoneId);
+            *p_Index = reinterpret_cast<Lookup>(s_Table[0x2e8 / sizeof(void*)])(s_Mesh, p_Id);
+            if (*p_Index <= 0 || *p_Index >= static_cast<int32_t>(coop::kMaxPoseBones))
                 return false;
-            *s_Points[i] = { s_World.Trans.x, s_World.Trans.y, s_World.Trans.z };
         }
-        const auto s_At = s_Mesh->GetObjectToWorldMatrix().Trans;
+        const auto s_Query = reinterpret_cast<Query>(s_Method);
+        return s_Query(s_Mesh, &p_Out, p_Id) == &p_Out;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool WorldPoint(const ZHM5BaseCharacter* p_Actor, BoneId p_Id, coop::Vec3& p_Out, int32_t* p_Index = nullptr) noexcept {
+    alignas(16) SMatrix43 s_World;
+    if (!WorldBone(p_Actor, p_Id, s_World, p_Index))
+        return false;
+    p_Out = { s_World.Trans.x, s_World.Trans.y, s_World.Trans.z };
+    return true;
+}
+}
+
+bool BodyStorage::WorldJoints(const ZActor* p_Actor, coop::BodyJoints& p_Out, TorsoRig* p_Rig) noexcept {
+    __try {
+        if (!WorldPoint(p_Actor, BoneId::PELVIS, p_Out.hip, p_Rig ? &p_Rig->hip : nullptr) ||
+            !WorldPoint(p_Actor, BoneId::SPINE_2, p_Out.chest, p_Rig ? &p_Rig->chest : nullptr) ||
+            !WorldPoint(p_Actor, BoneId::HEAD, p_Out.head))
+            return false;
+        const auto s_At = p_Actor->m_pGeomLinkedEntityInterface.m_pInterfaceRef->GetObjectToWorldMatrix().Trans;
         return p_Out.Valid({ s_At.x, s_At.y, s_At.z });
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+namespace {
+bool JointFrame(const ZHM5BaseCharacter* p_Actor, BoneId p_Id, coop::Transform& p_Out) {
+    alignas(16) SMatrix43 s_World;
+    if (!WorldBone(p_Actor, p_Id, s_World))
+        return false;
+    DirectX::XMVECTOR s_Scale, s_Rotation, s_Pos;
+    if (!DirectX::XMMatrixDecompose(&s_Scale, &s_Rotation, &s_Pos, SMatrix(s_World).DX()))
+        return false;
+    DirectX::XMFLOAT4 s_Q;
+    DirectX::XMStoreFloat4(&s_Q, s_Rotation);
+    p_Out = { { s_World.Trans.x, s_World.Trans.y, s_World.Trans.z },
+        coop::Normalize({ s_Q.x, s_Q.y, s_Q.z, s_Q.w }) };
+    return std::isfinite(coop::Dot(p_Out.rot, p_Out.rot)) && std::isfinite(coop::Length(p_Out.pos));
+}
+}
+
+bool BodyStorage::HandFrame(const ZHM5BaseCharacter* p_Actor, coop::Transform& p_Out) {
+    coop::Vec3 s_Left;
+    if (!WorldPoint(p_Actor, BoneId::LEFT_HAND, s_Left) ||
+        !JointFrame(p_Actor, BoneId::RIGHT_HAND, p_Out) || !(coop::Distance(s_Left, p_Out.pos) < 1.25f))
+        return false;
+    p_Out.pos = (p_Out.pos + s_Left) * 0.5f;
+    return true;
+}
+
+bool BodyStorage::ReadArmRig(const ZActor* p_Actor, bool p_Left, ArmRig& p_Rig, coop::Vec3& p_Pinch) {
+    coop::Vec3 unused, thumb, middle;
+    if (!WorldPoint(p_Actor, p_Left ? BoneId::LEFT_UPPER_ARM : BoneId::RIGHT_UPPER_ARM, unused, &p_Rig.shoulder) ||
+        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_FOREARM : BoneId::RIGHT_FOREARM, unused, &p_Rig.elbow) ||
+        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_HAND : BoneId::RIGHT_HAND, unused, &p_Rig.wrist) ||
+        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_FINGER_02 : BoneId::RIGHT_FINGER_02, thumb, &p_Rig.thumb) ||
+        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_FINGER_21 : BoneId::RIGHT_FINGER_21, middle, &p_Rig.middle) ||
+        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_FINGER_1 : BoneId::RIGHT_FINGER_1, unused, &p_Rig.index) ||
+        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_FINGER_4 : BoneId::RIGHT_FINGER_4, unused, &p_Rig.little))
+        return false;
+    p_Pinch = (thumb + middle) * .5f; // previous displayed pose, diagnostics only
+    return true;
+}
+
+std::optional<coop::Vec3> BodyStorage::LimbAxis(const ZActor* p_Body, coop::DragLimb p_Limb,
+    const coop::Pose& p_Pose, coop::Quat p_EndRotation) {
+    if (!p_Body || p_Limb <= coop::DragLimb::None || p_Limb >= coop::DragLimb::Head)
+        return {};
+    int32_t index;
+    coop::Vec3 unused;
+    if (!WorldPoint(p_Body, c_GripBones[static_cast<size_t>(p_Limb)], unused, &index))
+        return {};
+    const auto count = p_Pose.rotations.size();
+    PoseHook::Bone bones[coop::kMaxPoseBones];
+    const auto* mesh = p_Body->m_pGeomLinkedEntityInterface.m_pInterfaceRef;
+    if (count > coop::kMaxPoseBones || static_cast<size_t>(index) >= count ||
+        PoseHook::LinkedBodyPose(mesh, count, bones, index + 1) != static_cast<size_t>(index + 1))
+        return {};
+    // Only the length and local offset come from the rig. Undo the received
+    // wrist/ankle rotation to get the forearm/shin direction in this sample.
+    const auto& v = bones[index].pos;
+    return coop::Rotate(coop::Normalize(coop::Multiply(p_EndRotation, p_Pose.rotations[index])), { -v[0], -v[1], -v[2] });
+}
+
+bool BodyStorage::WorldGrip(const ZActor* p_Body, coop::DragLimb p_Limb, coop::Transform& p_Out) {
+    return p_Limb > coop::DragLimb::None && p_Limb < coop::DragLimb::Count &&
+        JointFrame(p_Body, c_GripBones[static_cast<size_t>(p_Limb)], p_Out);
+}
+
+coop::DragGrip BodyStorage::DragContact(const ZActor* p_Body) {
+    const auto s_Offset = ConstraintOffset();
+    coop::DragGrip s_Grip;
+    coop::Transform s_Contact;
+    if (!s_Offset || !p_Body || ReadDragGrip(p_Body, s_Offset, &s_Grip.limb) < 0 ||
+        !WorldGrip(p_Body, s_Grip.limb, s_Contact))
+        return {};
+    s_Grip.rotation = s_Contact.rot;
+    coop::BodyJoints s_Joints;
+    if (WorldJoints(p_Body, s_Joints))
+        s_Grip.joints = s_Joints;
+    return s_Grip;
 }
 
 bool BodyStorage::Available() {
@@ -657,27 +812,114 @@ bool BodyStorage::TranslateRagdoll(const ZActor* p_Body, const float4& p_From, c
     return s_Layout.aspect && TranslateParts(p_Body->m_pRagdollHandler, s_Layout, p_From, s_Delta);
 }
 
-int32_t BodyStorage::DragGripBone(const ZActor* p_Body) {
-    if (!p_Body)
-        return -1;
+namespace {
+// The drag movement hands the ragdoll a rotation followed by a world point.
+// Only use the physics calls, never start a second local hero movement.
+struct alignas(16) DragFrame {
+    float4 rotation;
+    float4 position;
+};
+static_assert(sizeof(DragFrame) == 32);
 
-    static const uint32_t s_Offset = [] {
-        // The native ragdoll drag setup stores the constraint, its mapped rig index and its named bone ID.
-        const auto s_Sites = CrashGuards::FindAll(
-            "48 89 83 ?? ?? ?? ?? 48 85 C0 74 ?? 89 BB ?? ?? ?? ?? 44 89 BB ?? ?? ?? ?? "
-            "48 8B 05 ?? ?? ?? ?? 48 89 83 ?? ?? ?? ?? 83 FE 02");
-        if (s_Sites.size() != 1)
-            return uint32_t { 0 };
+struct DragApi {
+    bool (*begin)(ZRagdollHandler*, BoneId, int) = nullptr;
+    void (*move)(ZRagdollHandler*, const DragFrame*) = nullptr;
+    void (*end)(ZRagdollHandler*, bool) = nullptr;
+};
 
-        const auto* s_Code = reinterpret_cast<const uint8_t*>(s_Sites.front());
-        uint32_t s_Constraint = 0, s_RigIndex = 0, s_BoneId = 0;
-        std::memcpy(&s_Constraint, s_Code + 3, sizeof(s_Constraint));
-        std::memcpy(&s_RigIndex, s_Code + 14, sizeof(s_RigIndex));
-        std::memcpy(&s_BoneId, s_Code + 21, sizeof(s_BoneId));
-        return s_Constraint >= 0x20 && s_Constraint < 0x180 && s_Constraint % alignof(void*) == 0 &&
-            s_RigIndex == s_Constraint + 8 && s_BoneId == s_Constraint + 12 ? s_Constraint : 0;
+template<size_t N>
+bool DragEntryMatches(uintptr_t p_Entry, const uint8_t (&p_Bytes)[N]) noexcept {
+    uint8_t s_Actual[N];
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(p_Entry), s_Actual, N, nullptr) &&
+        std::memcmp(s_Actual, p_Bytes, N) == 0;
+}
+
+const DragApi& NativeDragApi() {
+    static const auto s_Api = []() -> DragApi {
+        // Check both the hero movement call sites and the handler entries. The
+        // constraint slot and rigid part index must match the sender's reader.
+        if (ConstraintOffset() != 0x80)
+            return {};
+        const auto s_Begin = CrashGuards::FindAll(
+            "48 8B 49 70 45 33 C0 83 FA 07 41 0F 94 C0 48 8B 49 68 E8 ?? ?? ?? ?? 84 C0 74 ?? 48 8B 4B 70");
+        const auto s_Move = CrashGuards::FindAll(
+            "48 8B 4F 70 48 8D 54 24 50 0F 28 8C 24 B0 01 00 00 66 0F 7F 4C 24 60 0F 10 00 "
+            "48 8B 49 68 0F 29 44 24 50 E8 ?? ?? ?? ?? 80 BF 31 01 00 00 00");
+        const auto s_End = CrashGuards::FindAll(
+            "48 8B 4B 70 B2 01 48 8B 49 68 E8 ?? ?? ?? ?? 48 8B 4B 70 E8 ?? ?? ?? ?? 0F 57 C0 48 8D 54 24 20");
+        if (s_Begin.size() != 1 || s_Move.size() != 1 || s_End.size() != 1)
+            return {};
+        const auto s_Start = CallTarget(s_Begin.front() + 18);
+        const auto s_Update = CallTarget(s_Move.front() + 35);
+        const auto s_Stop = CallTarget(s_End.front() + 10);
+        constexpr uint8_t c_Start[] { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C, 0x24, 0x20, 0x56, 0x57,
+            0x41, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x83, 0xB9, 0xA8, 0, 0, 0, 0 };
+        constexpr uint8_t c_Update[] { 0x40, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0, 0, 0, 0x48, 0x83, 0xB9, 0x80, 0, 0, 0, 0 };
+        constexpr uint8_t c_Stop[] { 0x40, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF1, 0x48, 0x89, 0x6C,
+            0x24, 0x38, 0x8B, 0x89, 0x88, 0, 0, 0 };
+        if (!DragEntryMatches(s_Start, c_Start) || !DragEntryMatches(s_Update, c_Update) || !DragEntryMatches(s_Stop, c_Stop))
+            return {};
+        return { reinterpret_cast<decltype(DragApi::begin)>(s_Start), reinterpret_cast<decltype(DragApi::move)>(s_Update),
+            reinterpret_cast<decltype(DragApi::end)>(s_Stop) };
     }();
-    return s_Offset ? ReadDragGrip(p_Body, s_Offset) : -1;
+    return s_Api;
+}
+
+void* DragConstraint(const ZRagdollHandler* p_Handler) {
+    return *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(p_Handler) + 0x80);
+}
+
+bool OwnsGrip(const BodyStorage::NativeDrag& p_Drag, const ZActor* p_Actor) {
+    coop::DragLimb s_Limb {};
+    return p_Actor && p_Drag.constraint && p_Actor->m_pRagdollHandler == p_Drag.handler &&
+        DragConstraint(p_Drag.handler) == p_Drag.constraint && ReadDragGrip(p_Actor, 0x80, &s_Limb) >= 0 &&
+        s_Limb == p_Drag.limb;
+}
+}
+
+void BodyStorage::NativeDrag::Release(ZActor* p_Actor) {
+    if (!constraint)
+        return;
+    const auto s_Owned = *this;
+    *this = {};
+    __try {
+        if (OwnsGrip(s_Owned, p_Actor))
+            NativeDragApi().end(s_Owned.handler, true);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+bool BodyStorage::NativeDrag::Drive(ZActor* p_Actor, coop::DragLimb p_Limb, const coop::Transform& p_Target) {
+    const auto& s_Api = NativeDragApi();
+    if (!s_Api.begin || !p_Actor || p_Limb == coop::DragLimb::None || p_Limb >= coop::DragLimb::Count)
+        return false;
+    if (constraint && limb != p_Limb)
+        Release(p_Actor);
+    __try {
+        auto* s_Handler = p_Actor->m_pRagdollHandler;
+        if (!s_Handler || p_Actor->m_bIsBeingDragged || p_Actor->m_bIsBeingDumped)
+            return false;
+        if (!constraint) {
+            const auto s_Bone = c_GripBones[static_cast<size_t>(p_Limb)];
+            alignas(16) SMatrix43 s_World;
+            if (DragConstraint(s_Handler) || !WorldBone(p_Actor, s_Bone, s_World) ||
+                !s_Api.begin(s_Handler, s_Bone, s_Bone == BoneId::HEAD ? 1 : 0))
+                return false;
+            constraint = DragConstraint(s_Handler);
+            handler = s_Handler;
+            limb = p_Limb;
+        }
+        if (!OwnsGrip(*this, p_Actor))
+            return false;
+        const auto& q = p_Target.rot;
+        const auto& v = p_Target.pos;
+        const DragFrame s_Frame { { q.x, q.y, q.z, q.w }, { v.x, v.y, v.z, 1.f } };
+        s_Api.move(handler, &s_Frame);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 uint32_t BodyStorage::CurrentMovementSlot() {

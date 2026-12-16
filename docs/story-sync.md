@@ -1,8 +1,8 @@
 # Story sync validation
 
-Use the same protocol 44 build on both PCs. It includes the container pose fields
-from main's protocol 41. Earlier voice test builds used a different container
-format, including an experimental build that also used the number 41.
+Use the same protocol 45 build on both PCs. It includes the drag data from
+main's protocol 44. Earlier voice test builds reused protocol numbers 41–44
+with different packet formats and are incompatible with this build.
 
 ## What changed
 
@@ -41,7 +41,7 @@ These are discovery counts. They do not measure agreement between players.
 | Paris | 0/63 | 1,120 | 14 | 1.67 s |
 | Sapienza | 1/312 | 1,240 | 9 | 1.72 s |
 
-## Open checks for protocol 44
+## Open checks for protocol 45
 
 1. **Progress and repeats.** In the paired run, a butler line played again
    about five seconds later. Four more lines restarted in order on the other

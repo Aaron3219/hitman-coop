@@ -4,6 +4,210 @@
 
 namespace coop {
 
+// Reject missing rigs and bodies left on another floor. Don't create a
+// long physics spring across a teleport or a stale avatar sample.
+inline bool ValidDragTarget(DragLimb limb, Transform contact, Vec3 body, Vec3 remoteBody) {
+    return limb > DragLimb::None && limb < DragLimb::Count &&
+        Distance(contact.pos, body) < 3.f && Distance(contact.pos, remoteBody) < 3.f &&
+        std::abs(Dot(contact.rot, contact.rot) - 1.f) < 0.01f;
+}
+
+// Both samples come from the evaluated linked meshes. The origin is between
+// the two hands; the right hand gives a continuous orientation even when
+// the hands touch. Do not solve a new pose or force the ankle to the origin.
+inline Transform InDragFrame(Transform frame, Transform world) {
+    const auto inv = Conjugate(frame.rot);
+    return { Rotate(inv, world.pos - frame.pos), Normalize(Multiply(inv, world.rot)) };
+}
+
+inline Transform FromDragFrame(Transform frame, Transform local) {
+    return { frame.pos + Rotate(frame.rot, local.pos), Normalize(Multiply(frame.rot, local.rot)) };
+}
+
+inline bool CaptureDragPose(Pose& world, Transform hands, Transform limb) {
+    if (world.rotations.size() < 2)
+        return false;
+    const auto contact = InDragFrame(hands, limb);
+    const auto root = InDragFrame(hands, { world.rootPos, world.rotations.front() });
+    if (!(Length(contact.pos) <= 1.5f && Length(root.pos) <= 4.f))
+        return false;
+    world.dragContact = contact;
+    world.rootPos = root.pos;
+    world.rotations.front() = root.rot;
+    return true;
+}
+
+// The root is active, Morpheme child rotations are parent-to-bone.
+inline Quat DragJointRotation(Quat parent, Quat stored) {
+    return Normalize(Multiply(parent, Conjugate(stored)));
+}
+
+// All inputs are from one *uncorrected* avatar sample in world space.
+// Move the two hands as a pair so their spacing, wrist orientation and
+// finger curl survive retargeting. The dragged skeleton is read-only.
+struct DragArm {
+    Transform clavicle;
+    Transform shoulder, elbow, wrist;
+    Vec3 thumb, middle, index, little;
+
+    Vec3 Grip() const { return (thumb + middle) * .5f; }
+};
+
+struct DragArmPose {
+    Quat shoulder, elbow, wrist; // Morpheme parent-to-child rotations
+    Vec3 reached;
+    Quat clavicleWorld;
+};
+
+inline std::optional<DragArmPose> ReachDragGrip(const DragArm& arm, Vec3 shift) {
+    const auto upper = arm.elbow.pos - arm.shoulder.pos;
+    const auto lower = arm.wrist.pos - arm.elbow.pos;
+    const auto target = arm.wrist.pos + shift;
+    const float a = Length(upper), b = Length(lower);
+    if (!(a > .1f && b > .1f && a < .6f && b < .6f && Length(shift) < .3f))
+        return {};
+    const auto turn = [](Vec3 from, Vec3 to) {
+        return Normalize({ from.y * to.z - from.z * to.y, from.z * to.x - from.x * to.z,
+            from.x * to.y - from.y * to.x, Length(from) * Length(to) + Dot(from, to) });
+    };
+    auto origin = arm.shoulder.pos;
+    auto parent = arm.clavicle.rot;
+    // At full reach let the shoulder follow, using the smallest possible
+    // clavicle swing. Never lengthen an arm or move the NPC to make it fit.
+    if (Distance(target, origin) > a + b) {
+        const auto collar = origin - arm.clavicle.pos;
+        const auto line = target - arm.clavicle.pos;
+        const float r = Length(collar), s = Length(line);
+        if (r > .02f && r < .35f && s > .01f) {
+            const auto dir = line * (1.f / s);
+            const auto off = collar - dir * Dot(collar, dir);
+            const float along = std::clamp((s*s + r*r - (a+b)*(a+b)) / (2.f*s), -r, r);
+            if (Length(off) > .0001f) {
+                const auto next = dir * along + off * (std::sqrt(std::max(0.f, r*r - along*along)) / Length(off));
+                const auto swing = turn(collar, next);
+                // Bound the shoulder excursion during pickup and release.
+                const auto limited = Nlerp({}, swing, std::min(1.f, .55f / std::max(.001f, AngleBetween({}, swing))));
+                parent = Normalize(Multiply(limited, parent));
+                origin = arm.clavicle.pos + Rotate(limited, collar);
+            }
+        }
+    }
+    const auto reach = target - origin;
+    const auto original = upper + lower;
+    const float d = Length(reach);
+    if (!(d > .01f && Length(original) > .01f && Dot(original, reach) > 0.f))
+        return {};
+    const auto axis = reach * (1.f / d);
+    // Rotate the original elbow plane along with the reach vector.
+    auto bend = Rotate(turn(original, reach), upper);
+    bend = bend - axis * Dot(bend, axis);
+    const float radius = std::clamp(d, std::abs(a - b) + .00001f, a + b);
+    const float x = (a * a - b * b + radius * radius) / (2.f * radius);
+    const float y = std::sqrt(std::max(0.f, a * a - x * x));
+    if (Length(bend) < .0001f)
+        bend = upper - axis * Dot(upper, axis);
+    if (Length(bend) < .0001f) {
+        const auto across = arm.little - arm.index;
+        bend = across - axis * Dot(across, axis);
+    }
+    if (Length(bend) < .0001f && y > .0002f)
+        return {};
+    bend = axis * x + bend * (y / std::max(.0001f, Length(bend)));
+    const auto fore = axis * radius - bend;
+    if (!(Dot(upper, bend) > 0.f && Dot(lower, fore) > 0.f))
+        return {};
+    const auto shoulder = Normalize(Multiply(turn(upper, bend), arm.shoulder.rot));
+    const auto elbow = Normalize(Multiply(turn(lower, fore), arm.elbow.rot));
+    return DragArmPose {
+        Normalize(Multiply(Conjugate(shoulder), parent)),
+        Normalize(Multiply(Conjugate(elbow), shoulder)),
+        Normalize(Multiply(Conjugate(arm.wrist.rot), elbow)),
+        origin + bend + fore * (b / Length(fore)), parent
+    };
+}
+
+// Seat both palms around the distal part of the shin or forearm. Keep
+// enough room for both hands on the joint side, using their actual breadth.
+inline std::optional<Vec3> DragGripPoint(const DragArm& left, const DragArm& right, Vec3 end, Vec3 toParent) {
+    const float length = Length(toParent);
+    const float a = Distance(left.index, left.little), b = Distance(right.index, right.little);
+    if (!(length > .1f && length < .8f && a > .015f && a < .14f && b > .015f && b < .14f &&
+          Distance(left.Grip(), right.Grip()) < .3f))
+        return {};
+    const float width = .5f * (a + b);
+    const auto axis = toParent * (1.f / length);
+    const float inset = .5f * (width + std::abs(Dot(right.Grip() - left.Grip(), axis)));
+    if (2.f * inset > length)
+        return {};
+    return end + axis * inset;
+}
+
+// Two independent corrections can turn a trailing torso as well as translate
+// it. The head guides the upper torso, never a direct impulse on the neck.
+struct DragImpulses {
+    Vec3 hip, chest;
+};
+
+class DragCorrection {
+public:
+    DragImpulses Step(const DragGrip& grip, const BodyJoints& local, Vec3 localOrigin, Vec3 remoteOrigin, float dt) {
+        if (!grip.joints || grip.limb == DragLimb::None || grip.limb >= DragLimb::Count ||
+            !local.Valid(localOrigin) || !grip.joints->Valid(remoteOrigin) ||
+            !(Distance(local.hip, grip.joints->hip) < 2.5f && Distance(local.head, grip.joints->head) < 2.5f)) {
+            *this = {};
+            return {};
+        }
+
+        const auto hip = grip.joints->hip - local.hip;
+        const auto chest = Lerp(grip.joints->chest - local.chest, grip.joints->head - local.head, 0.25f);
+        // Never differentiate across a pickup, missing sample or frame stall.
+        if (m_Limb != grip.limb || !(dt > 0.f && dt <= 0.1f)) {
+            m_Limb = grip.limb;
+            m_Hip = { hip };
+            m_Chest = { chest };
+            return {};
+        }
+        return { m_Hip.Step(hip, dt, 55.f), m_Chest.Step(chest, dt, 40.f) };
+    }
+
+private:
+    struct Point {
+        Vec3 previous, rate;
+
+        Vec3 Step(Vec3 error, float dt, float limit) {
+            // Dampen relative movement, so two bodies travelling together
+            // don't get braked. Ignore small differences in the physics solvers.
+            const auto delta = error - previous;
+            previous = error;
+            const float distance = Length(error);
+            constexpr float tolerance = 0.035f;
+            if (distance <= tolerance || Length(delta) > 0.5f) {
+                rate = {};
+                return {};
+            }
+            rate = Lerp(rate, delta * (1.f / dt), 1.f - std::exp(-dt / 0.08f));
+            const auto force = error * (240.f * (1.f - tolerance / distance)) + rate * 90.f;
+            const float magnitude = Length(force);
+            if (!(magnitude > 0.f && std::isfinite(magnitude)))
+                return {};
+            return force * (std::min(dt, 1.f / 30.f) * std::min(1.f, limit / magnitude));
+        }
+    };
+    Point m_Hip {}, m_Chest {};
+    DragLimb m_Limb = DragLimb::None;
+};
+
+// If the animator is asleep at a reliable endpoint, move the last world
+// sample with the physics origin. Its relative rotations stay unchanged.
+inline void ShiftWorldPose(Pose& pose, Vec3 delta) {
+    pose.rootPos = pose.rootPos + delta;
+    if (pose.joints) {
+        pose.joints->hip = pose.joints->hip + delta;
+        pose.joints->chest = pose.joints->chest + delta;
+        pose.joints->head = pose.joints->head + delta;
+    }
+}
+
 // Tracks the player's interaction with the body. The caller confirms rest from the evaluated
 // ragdoll, since the actor's position can already be still while the limbs are falling.
 class BodyHandling {

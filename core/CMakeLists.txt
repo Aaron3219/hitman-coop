@@ -60,6 +60,11 @@ set(COOP_RES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/res" CACHE INTERNAL "")
 
 if (COOP_BUILD_NETTEST)
     add_executable(coop_nettest nettest/NetTest.cpp)
+    # Local replay fixture. Keep it out of release builds and installers.
+    add_executable(coop_dragtest EXCLUDE_FROM_ALL nettest/NetTest.cpp)
+    set_target_properties(coop_dragtest PROPERTIES OUTPUT_NAME "DragTest")
+    target_link_libraries(coop_dragtest PRIVATE coop_core winmm)
+    target_compile_definitions(coop_dragtest PRIVATE COOP_DRAG_REPLAY COOP_DEFAULT_RELAY="")
     set_target_properties(coop_nettest PROPERTIES OUTPUT_NAME "HitmanCoop-NetTest")
     target_link_libraries(coop_nettest PRIVATE coop_core winmm)
     target_compile_definitions(coop_nettest PRIVATE COOP_DEFAULT_RELAY="${COOP_DEFAULT_RELAY}")

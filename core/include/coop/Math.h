@@ -85,6 +85,10 @@ struct BodyJoints {
         const float torso = Distance(hip, chest), neck = Distance(chest, head);
         return Distance(hip, origin) < 10.f && torso > 0.05f && torso < 1.f && neck > 0.05f && neck < 1.f;
     }
+
+    friend BodyJoints Lerp(const BodyJoints& a, const BodyJoints& b, float t) {
+        return { Lerp(a.hip, b.hip, t), Lerp(a.chest, b.chest, t), Lerp(a.head, b.head, t) };
+    }
 };
 
 // A character's skeleton pose: every bone's parent-relative rotation, plus the positions of the
@@ -93,7 +97,9 @@ struct Pose {
     std::vector<Quat> rotations;
     Vec3 rootPos;
     Vec3 pelvisPos;
-    std::optional<BodyJoints> joints; // world positions measured on the linked NPC during storage
+    std::optional<BodyJoints> joints; // measured on the linked NPC during storage or release
+    // When present, both this contact and the root are relative to the holder's hands.
+    std::optional<Transform> dragContact;
 };
 
 // The pose must contain a root rotation.
@@ -102,7 +108,7 @@ inline Transform PoseRootInWorld(const Transform& p_Frame, const Pose& p_Pose) {
 }
 
 inline Pose Lerp(const Pose& a, const Pose& b, float t) {
-    if (a.rotations.size() != b.rotations.size())
+    if (a.rotations.size() != b.rotations.size() || a.dragContact.has_value() != b.dragContact.has_value())
         return t < 0.5f ? a : b;
 
     Pose s_Out;
@@ -113,9 +119,10 @@ inline Pose Lerp(const Pose& a, const Pose& b, float t) {
 
     s_Out.rootPos = Lerp(a.rootPos, b.rootPos, t);
     s_Out.pelvisPos = Lerp(a.pelvisPos, b.pelvisPos, t);
+    if (a.dragContact)
+        s_Out.dragContact = Lerp(*a.dragContact, *b.dragContact, t);
     if (a.joints && b.joints)
-        s_Out.joints = BodyJoints { Lerp(a.joints->hip, b.joints->hip, t), Lerp(a.joints->chest, b.joints->chest, t),
-            Lerp(a.joints->head, b.joints->head, t) };
+        s_Out.joints = Lerp(*a.joints, *b.joints, t);
     else if (t <= 0.f || t >= 1.f)
         s_Out.joints = t <= 0.f ? a.joints : b.joints;
     return s_Out;

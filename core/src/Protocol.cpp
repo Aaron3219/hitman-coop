@@ -550,6 +550,30 @@ bool MsgNpcPose::Read(ByteReader& r) {
     return true;
 }
 
+static void WriteOffset(ByteWriter& w, Vec3 point, Vec3 origin) {
+    const auto delta = (point - origin) * 1000.f;
+    for (float value : { delta.x, delta.y, delta.z })
+        w.I16(static_cast<int16_t>(std::lround(value)));
+}
+
+static bool ReadOffset(ByteReader& r, Vec3& point, Vec3 origin) {
+    int16_t x, y, z;
+    if (!r.I16(x) || !r.I16(y) || !r.I16(z))
+        return false;
+    point = origin + Vec3 { x * .001f, y * .001f, z * .001f };
+    return true;
+}
+
+static void WriteJoints(ByteWriter& w, const BodyJoints& joints, Vec3 origin) {
+    for (auto point : { joints.hip, joints.chest, joints.head })
+        WriteOffset(w, point, origin);
+}
+
+static bool ReadJoints(ByteReader& r, BodyJoints& joints, Vec3 origin) {
+    return ReadOffset(r, joints.hip, origin) && ReadOffset(r, joints.chest, origin) &&
+        ReadOffset(r, joints.head, origin) && (joints.Valid(origin) || r.Fail());
+}
+
 static void WritePose(ByteWriter& w, const Pose& pose, const Vec3* origin = nullptr) {
     // Four relative millimetre vectors fit the same 24 bytes as two float vectors.
     const bool measured = origin && pose.joints && pose.rotations.size() >= 2 &&
@@ -557,11 +581,8 @@ static void WritePose(ByteWriter& w, const Pose& pose, const Vec3* origin = null
     if (origin)
         w.Bool(measured);
     if (measured) {
-        for (auto point : { pose.rootPos, pose.joints->hip, pose.joints->chest, pose.joints->head }) {
-            const auto delta = (point - *origin) * 1000.f;
-            for (float value : { delta.x, delta.y, delta.z })
-                w.I16(static_cast<int16_t>(std::lround(value)));
-        }
+        WriteOffset(w, pose.rootPos, *origin);
+        WriteJoints(w, *pose.joints, *origin);
     }
     else for (const Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
         w.F32(s_Pos->x);
@@ -577,19 +598,16 @@ static void WritePose(ByteWriter& w, const Pose& pose, const Vec3* origin = null
 }
 
 static bool ReadPose(ByteReader& r, Pose& pose, bool p_WorldRoot = false, const Vec3* origin = nullptr) {
+    pose.dragContact.reset();
     pose.joints.reset();
     bool measured = false;
     if (origin && !r.Bool(measured))
         return false;
     if (measured) {
         auto& joints = pose.joints.emplace();
-        for (auto* point : { &pose.rootPos, &joints.hip, &joints.chest, &joints.head }) {
-            int16_t x, y, z;
-            if (!r.I16(x) || !r.I16(y) || !r.I16(z))
-                return false;
-            *point = *origin + Vec3 { x * .001f, y * .001f, z * .001f };
-        }
-        if (!joints.Valid(*origin) || Distance(pose.rootPos, *origin) > 10.f || Distance(pose.rootPos, joints.hip) > 10.f)
+        if (!ReadOffset(r, pose.rootPos, *origin) || !ReadJoints(r, joints, *origin))
+            return false;
+        if (Distance(pose.rootPos, *origin) > 10.f || Distance(pose.rootPos, joints.hip) > 10.f)
             return r.Fail();
     }
     else for (Vec3* s_Pos : { &pose.rootPos, &pose.pelvisPos }) {
@@ -814,10 +832,25 @@ void MsgBody::Write(ByteWriter& w) const {
     if (change.phase == BodyPhase::Hidden || change.phase == BodyPhase::Dumping)
         w.U64(change.container);
     if (change.WorldPose())
-        WritePose(w, pose, change.container ? &change.xf.pos : nullptr);
+        WritePose(w, pose, change.CanMeasurePose() ? &change.xf.pos : nullptr);
     else if (change.Held() && update == Motion) {
+        if (change.phase == BodyPhase::Dragging) {
+            w.U8(static_cast<uint8_t>(change.grip.limb));
+            if (change.grip.limb != DragLimb::None) {
+                w.U32(PackQuat(change.grip.rotation));
+                const bool measured = change.grip.joints && change.grip.joints->Valid(change.xf.pos);
+                w.Bool(measured);
+                if (measured)
+                    WriteJoints(w, *change.grip.joints, change.xf.pos);
+            }
+        }
         w.Bool(atGrip);
         WritePose(w, pose);
+        if (change.phase == BodyPhase::Dragging) {
+            w.Bool(pose.dragContact.has_value());
+            if (pose.dragContact)
+                WriteTransform(w, *pose.dragContact);
+        }
     }
 }
 
@@ -836,6 +869,7 @@ bool MsgBody::Read(ByteReader& r) {
     change.overEdge = (s_Flags & 0x40) != 0;
     change.closing = (s_Flags & 0x80) != 0;
     change.container = 0;
+    change.grip = {};
     pose = {};
     atGrip = false;
     if (update == Motion && !change.Moving())
@@ -849,10 +883,35 @@ bool MsgBody::Read(ByteReader& r) {
     if (change.closing && (!change.container || change.phase != BodyPhase::Dumping))
         return r.Fail();
     if (change.WorldPose())
-        return ReadPose(r, pose, true, change.container ? &change.xf.pos : nullptr) &&
+        return ReadPose(r, pose, true, change.CanMeasurePose() ? &change.xf.pos : nullptr) &&
             pose.rotations.size() != 1 && (update != Motion || !pose.rotations.empty());
-    if (change.Held() && update == Motion)
-        return r.Bool(atGrip) && ReadPose(r, pose) && pose.rotations.size() != 1 && (!atGrip || !pose.rotations.empty());
+    if (change.phase == BodyPhase::Dragging && update == Motion) {
+        uint8_t limb;
+        if (!r.U8(limb) || limb >= static_cast<uint8_t>(DragLimb::Count))
+            return r.Fail();
+        if (limb) {
+            uint32_t rotation;
+            bool measured;
+            if (!r.U32(rotation) || !r.Bool(measured))
+                return false;
+            change.grip = { static_cast<DragLimb>(limb), UnpackQuat(rotation) };
+            if (measured && !ReadJoints(r, change.grip.joints.emplace(), change.xf.pos))
+                return false;
+        }
+    }
+    if (change.Held() && update == Motion) {
+        if (!r.Bool(atGrip) || !ReadPose(r, pose) || pose.rotations.size() == 1 || (atGrip && pose.rotations.empty()))
+            return r.Fail();
+        if (change.phase == BodyPhase::Dragging) {
+            bool contact;
+            if (!r.Bool(contact))
+                return false;
+            if (contact && (atGrip || change.grip.limb == DragLimb::None || pose.rotations.empty() ||
+                !ReadTransform(r, pose.dragContact.emplace()) || Length(pose.dragContact->pos) > 1.5f ||
+                Length(pose.rootPos) > 4.f))
+                return r.Fail();
+        }
+    }
     return true;
 }
 

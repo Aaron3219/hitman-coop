@@ -221,7 +221,7 @@ public:
             unclaimedBody.reset();
         }
     }
-    bool GetLocalBodyPose(uint64_t, const coop::Transform&, bool p_HaveGrip, coop::Pose& p_Out, bool& p_AtGrip) override {
+    bool GetLocalBodyPose(uint64_t, const coop::Transform&, bool p_HaveGrip, coop::DragLimb, coop::Pose& p_Out, bool& p_AtGrip) override {
         p_Out = localBodyPose;
         p_AtGrip = p_HaveGrip && localBodyAtGrip;
         return !p_Out.rotations.empty();

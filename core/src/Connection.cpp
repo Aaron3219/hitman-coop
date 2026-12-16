@@ -7,6 +7,7 @@ namespace coop {
 
 static constexpr size_t c_HeaderSize = 2 + 2 + 2 + 4 + 1;
 static constexpr size_t c_MessageHeaderMax = 1 + 1 + 2 + 2;
+static_assert(c_HeaderSize + sizeof(uint64_t) + c_MessageHeaderMax + kMaxMessageSize <= kMaxPacketSize);
 static constexpr uint8_t c_FlagReliable = 1;
 
 Connection::Connection(Endpoint p_Remote, uint64_t p_ConnectionId, uint16_t p_InitialSeq, uint16_t p_InitialReliableId) :
