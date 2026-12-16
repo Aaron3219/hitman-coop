@@ -1,6 +1,5 @@
 #include "PoseHook.h"
 #include "CrashGuards.h"
-#include "RigScan.h"
 #include <unordered_map>
 
 #include <Windows.h>
@@ -48,11 +47,9 @@ std::array<PoseSample, 2> g_BodySamples;
 std::unordered_map<void*, PoseSample> g_LooseBodySamples;
 std::vector<int32_t> g_GripParents;
 std::array<int32_t, 2> g_Hands { -1, -1 };
-const void* g_BodyRigAnimator = nullptr;
-size_t g_BodyRigBones = 0;
-std::vector<int32_t> g_BodyParents;
 std::atomic<int> g_BodyWorldLayout { 0 };
 struct BodyPlayback {
+    bool dragging = false;
     std::vector<PoseHook::Bone> bones;
     std::optional<PoseHook::Pin> pin;
     std::optional<coop::BodyPlacement> requested, evaluated;
@@ -299,7 +296,7 @@ std::optional<coop::Vec3> BoneOffset(const PoseSample& p_Sample, const std::vect
         const int32_t s_Parent = p_Parents[i];
         if (s_Parent < 0 || s_Parent >= i || !std::isfinite(s_Length) || s_Length < 0.1f)
             return std::nullopt;
-        s_At = coop::Rotate(coop::Normalize(s_Rotation), s_At) + coop::Vec3 { s_Bone.pos[0], s_Bone.pos[1], s_Bone.pos[2] };
+        s_At = coop::Rotate(coop::Conjugate(coop::Normalize(s_Rotation)), s_At) + coop::Vec3 { s_Bone.pos[0], s_Bone.pos[1], s_Bone.pos[2] };
         i = s_Parent;
     }
     return coop::Length(s_At) <= 3.f ? std::optional(s_At) : std::nullopt;
@@ -309,25 +306,6 @@ std::optional<coop::Vec3> GripOffset(const PoseSample& p_Avatar) {
     const auto s_Left = BoneOffset(p_Avatar, g_GripParents, g_Hands[0]);
     const auto s_Right = BoneOffset(p_Avatar, g_GripParents, g_Hands[1]);
     return s_Left && s_Right ? std::optional((*s_Left + *s_Right) * 0.5f) : std::nullopt;
-}
-
-void AnchorGrabbedLimb(const PoseSample& p_Body, const void* p_RigAnimator, int32_t p_GripBone, PoseHook::Bone& p_Root) {
-    if (!p_RigAnimator || p_GripBone < 0)
-        return;
-    if (p_RigAnimator != g_BodyRigAnimator || p_Body.bones.size() != g_BodyRigBones) {
-        g_BodyRigAnimator = p_RigAnimator;
-        g_BodyRigBones = p_Body.bones.size();
-        auto s_Rig = RigScan::FindParents(p_RigAnimator, g_BodyRigBones, 0);
-        g_BodyParents = s_Rig.empty() ? std::vector<int32_t> {} : std::move(s_Rig.front().parents);
-    }
-    if (const auto s_Joint = BoneOffset(p_Body, g_BodyParents, p_GripBone)) {
-        const coop::Quat s_Rot { p_Root.rot[0], p_Root.rot[1], p_Root.rot[2], p_Root.rot[3] };
-        const auto s_Offset = coop::Rotate(s_Rot, *s_Joint);
-        // The root moves opposite the joint offset so the grabbed limb stays at the grip.
-        p_Root.pos[0] = -s_Offset.x;
-        p_Root.pos[1] = -s_Offset.y;
-        p_Root.pos[2] = -s_Offset.z;
-    }
 }
 
 void CaptureRoot(void* p_Animator, const PoseHook::Bone& p_Root, const void* p_World, bool p_Final) {
@@ -581,8 +559,21 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
     if (s_Body.pin && !ApplyPin(s_Root, *s_Body.pin, p_World, g_BodyWorldLayout, true))
         return;
 
+    // ApplyPin returns an active model-local rotation. Fold it into the
+    // pelvis so the ragdoll root carries translation only, as on the sender.
+    auto s_Hip = s_Body.bones[1];
+    if (s_Body.dragging) {
+        const coop::Quat root { s_Root.rot[0], s_Root.rot[1], s_Root.rot[2], s_Root.rot[3] };
+        const auto hip = coop::Conjugate(coop::DragJointRotation(root,
+            { s_Hip.rot[0], s_Hip.rot[1], s_Hip.rot[2], s_Hip.rot[3] }));
+        const auto offset = coop::Rotate(root, { s_Hip.pos[0], s_Hip.pos[1], s_Hip.pos[2] });
+        s_Hip = { { hip.x, hip.y, hip.z, hip.w }, { offset.x, offset.y, offset.z, s_Hip.pos[3] } };
+        s_Root.rot[0] = s_Root.rot[1] = s_Root.rot[2] = 0.f;
+        s_Root.rot[3] = 1.f;
+    }
+
     for (uint32_t i = 0; i < s_Count; ++i) {
-        const auto& s_From = i == 0 ? s_Root : s_Body.bones[i];
+        const auto& s_From = i == 0 ? s_Root : i == 1 ? s_Hip : s_Body.bones[i];
         auto& s_To = s_Bones[i];
         if (s_Weight < 1.f) {
             const auto s_Rot = coop::Nlerp({ s_To.rot[0], s_To.rot[1], s_To.rot[2], s_To.rot[3] },
@@ -782,7 +773,6 @@ void PoseHook::WatchBody(void* p_Animator) {
         return;
     std::lock_guard s_Lock(g_BodyMutex);
     g_BodySource = p_Animator;
-    g_BodyRigAnimator = nullptr;
     for (auto& s_Sample : g_BodySamples)
         s_Sample.capturedAt = 0;
 }
@@ -809,7 +799,7 @@ void PoseHook::SetGripRig(const std::vector<int16_t>& p_Parents, std::array<int3
             s_Hand = -1;
 }
 
-bool PoseHook::BodyPose(void* p_Animator, const void* p_RigAnimator, int32_t p_GripBone, const coop::Transform& p_Frame, bool p_HaveGrip,
+bool PoseHook::BodyPose(void* p_Animator, const coop::Transform& p_Frame, bool p_HaveGrip,
     std::vector<Bone>& p_Out, bool& p_AtGrip) {
     std::lock_guard s_Lock(g_BodyMutex);
     if (!p_Animator || g_BodySource != p_Animator)
@@ -825,8 +815,6 @@ bool PoseHook::BodyPose(void* p_Animator, const void* p_RigAnimator, int32_t p_G
                 s_Attachment.pos = s_Attachment.pos + coop::Rotate(s_Attachment.rot, *s_Grip);
             if (PoseInFrame(s_Body, s_Attachment, p_Out)) {
                 p_AtGrip = s_Grip.has_value();
-                if (p_AtGrip)
-                    AnchorGrabbedLimb(s_Body, p_RigAnimator, p_GripBone, p_Out.front());
                 return true;
             }
         }
@@ -862,9 +850,9 @@ bool PoseHook::TakeLooseBodyPose(void* p_Animator, const coop::Vec3& p_Near, uin
     return true;
 }
 
-bool PoseHook::LinkedBodyPose(const void* p_Geometry, size_t p_Count, Bone* p_Out, size_t p_Copy) noexcept {
-    if (!p_Geometry || !p_Out || p_Copy < 2 || p_Copy > p_Count || p_Count >= 1024)
-        return false;
+size_t PoseHook::LinkedBodyPose(const void* p_Geometry, size_t p_Count, Bone* p_Out, size_t p_Copy) noexcept {
+    if (!p_Geometry || !p_Out || p_Copy < 2 || (p_Count && p_Copy > p_Count) || p_Count >= 1024)
+        return 0;
     // ZGetHeroBonePositionEntity uses ZLinkedEntity's indexed bone lookup
     // (slot 126). Verify its ready bit and pose field before reading either.
     constexpr uint8_t c_Lookup[] { 0xF6, 0x81, 0x14, 0x03, 0, 0, 1, 0x74, 0x2B,
@@ -874,17 +862,18 @@ bool PoseHook::LinkedBodyPose(const void* p_Geometry, size_t p_Count, Bone* p_Ou
         const auto* s_Table = *reinterpret_cast<const uint8_t* const* const*>(s_Mesh);
         if (!s_Table || !s_Table[126] || std::memcmp(s_Table[126] + 0x19, c_Lookup, sizeof(c_Lookup)) ||
             !(s_Mesh[0x314] & 1))
-            return false;
+            return 0;
         const auto* s_Pose = *reinterpret_cast<const uint8_t* const*>(s_Mesh + 0x228);
         Bone* s_Bones = nullptr;
         uint32_t s_Count = 0;
-        if (!ReadablePose(s_Pose, s_Bones, s_Count) || s_Count != p_Count)
-            return false;
-        std::memcpy(p_Out, s_Bones, p_Copy * sizeof(Bone));
-        return true;
+        if (!ReadablePose(s_Pose, s_Bones, s_Count) || s_Count < 2 || (p_Count ? s_Count != p_Count : s_Count > p_Copy))
+            return 0;
+        const auto s_Copy = p_Count ? p_Copy : s_Count;
+        std::memcpy(p_Out, s_Bones, s_Copy * sizeof(Bone));
+        return s_Copy;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return 0;
     }
 }
 
@@ -897,7 +886,7 @@ std::optional<coop::BodyPlacement> PoseHook::TakeEvaluatedPlacement(void* p_Anim
 }
 
 void PoseHook::SetBodyPose(void* p_Animator, const std::optional<coop::Transform>& p_Frame, const std::vector<Bone>& p_Pose,
-    bool p_Release, std::optional<coop::BodyPlacement> p_Placement) {
+    bool p_Release, std::optional<coop::BodyPlacement> p_Placement, bool p_Dragging) {
     if (!p_Animator || p_Pose.size() < 2)
         return;
 
@@ -914,6 +903,7 @@ void PoseHook::SetBodyPose(void* p_Animator, const std::optional<coop::Transform
         BodyBucket(p_Animator).fetch_add(1, std::memory_order_relaxed);
     auto& s_Body = s_Entry->second;
     s_Body.bones = p_Pose;
+    s_Body.dragging = p_Dragging;
     s_Body.requested = p_Placement;
     if (!p_Placement)
         s_Body.evaluated.reset();
@@ -931,7 +921,6 @@ void PoseHook::ClearBodyPoses() {
     std::lock_guard s_Lock(g_BodyMutex);
     g_AvatarAnimator = nullptr;
     g_BodySource = nullptr;
-    g_BodyRigAnimator = nullptr;
     for (auto& s_Sample : g_AvatarSamples)
         s_Sample.capturedAt = 0;
     for (auto& s_Sample : g_BodySamples)

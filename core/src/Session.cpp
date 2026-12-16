@@ -1870,7 +1870,7 @@ void Session::UpdateBodies(double p_Now) {
 
         MsgBody s_Frame { m_Epoch, s_Phase->second, s_Held, s_TimeMs, MsgBody::Motion };
         const bool s_UseGrip = s_Held.phase == BodyPhase::Dragging && m_LocalGripSent;
-        if (!m_World.GetLocalBodyPose(s_Held.id, m_LocalAvatarFrame, s_UseGrip, s_Frame.pose, s_Frame.atGrip)) {
+        if (!m_World.GetLocalBodyPose(s_Held.id, m_LocalAvatarFrame, s_UseGrip, s_Held.grip.limb, s_Frame.pose, s_Frame.atGrip)) {
             s_Frame.pose = {};
             s_Frame.atGrip = false;
         }
@@ -1903,9 +1903,9 @@ void Session::ReceiveBody(const MsgBody& p_Body, double p_Now) {
                 break;
             }
 
-            s_Phase.motion.Push(p_Now, p_Body.timeMs, s_Change.xf);
+            s_Phase.motion.Push(p_Now, p_Body.timeMs, s_Change);
             if (!p_Body.pose.rotations.empty()) {
-                s_Phase.poses.Push(p_Now, p_Body.timeMs, { p_Body.pose, p_Body.atGrip });
+                s_Phase.poses.Push(p_Now, p_Body.timeMs, { p_Body.pose, p_Body.atGrip, p_Body.change.grip.limb });
                 s_Phase.lastPose = p_Now;
             }
             break;
@@ -1983,16 +1983,20 @@ void Session::PlayPeerBodies(double p_Now) {
 
             auto s_Change = s_Phase.change;
             if (m_RemotePlaybackTime && p_Now - s_Phase.lastMotion <= 0.75 &&
-                s_Phase.motion.SampleAt(*m_RemotePlaybackTime, s_Change.xf)) {
+                s_Phase.motion.SampleAt(*m_RemotePlaybackTime, s_Change)) {
+                // A short packet gap may hold the grip, but don't push the
+                // torso back to a sample that has stopped advancing.
+                if (p_Now - s_Phase.lastMotion > 0.15)
+                    s_Change.grip.joints.reset();
                 if (p_Now - s_Phase.lastPose > 0.75 || !s_Phase.poses.SampleAt(*m_RemotePlaybackTime, m_BodyAnimationScratch)) {
                     m_World.ShowPeerBody(s_Change, {}, {});
                 }
                 else {
                     const auto& s_Frame = m_BodyAnimationScratch.atGrip ? m_RemoteGripFrame : m_RemotePairedFrame;
-                    if (s_Frame)
+                    if (s_Frame && (!m_BodyAnimationScratch.pose.dragContact || m_BodyAnimationScratch.limb == s_Change.grip.limb))
                         m_World.ShowPeerBody(s_Change, *s_Frame, m_BodyAnimationScratch.pose);
                     else
-                        m_World.ApplyPeerBody(s_Change);
+                        m_World.ShowPeerBody(s_Change, {}, {});
                 }
             }
             break;

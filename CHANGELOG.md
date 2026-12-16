@@ -5,14 +5,21 @@ Both players always need the same version.
 
 ## Unreleased
 
+- Both players need network protocol 44. Dragging transmits the original
+  joint rotations and the measured offset and orientation of the held limb
+  relative to the partner's hands. For a foot grip the displayed leg swings
+  at the hip to meet the partner's fingers, keeping the knee bend and torso height.
+  If the pose is unavailable, damped impulses correct torso drift. Release
+  and landing use the partner's measured pose.
+
 - Wardrobe and chest playback compares the NPC's hip, chest and head positions
   on both PCs and corrects a shared offset during playback and after storage.
 
 - Neither agent can push, pull or kick the other through a window or over
   a ledge. Those prompts remain available for NPCs.
 
-- Both players need network protocol 41. Wardrobes and chests receive the
-  NPC's animation in world space, including the final pose on reconnect.
+- Wardrobes and chests receive the NPC's animation in world space, including
+  the final pose on reconnect.
   The watching player keeps the occupant in the container's inventory and
   the game clears the marker at the old location.
 

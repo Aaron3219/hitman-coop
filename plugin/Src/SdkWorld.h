@@ -13,6 +13,7 @@
 #include "coop/Session.h"
 
 #include "FactoryLifetime.h"
+#include "BodyStorage.h"
 #include "GlowSettings.h"
 #include "LocalPairGates.h"
 #include "Log.h"
@@ -108,7 +109,7 @@ public:
     void ApplyPeerItem(const coop::ItemChange& p_Change) override;
     void ResetItems() override;
     void CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<bool(uint64_t)>& p_OwnsNpc = {}) override;
-    bool GetLocalBodyPose(uint64_t p_Id, const coop::Transform& p_Avatar, bool p_HaveGrip, coop::Pose& p_Pose, bool& p_AtGrip) override;
+    bool GetLocalBodyPose(uint64_t p_Id, const coop::Transform& p_Avatar, bool p_HaveGrip, coop::DragLimb p_Limb, coop::Pose& p_Pose, bool& p_AtGrip) override;
     void ApplyPeerBody(const coop::BodyChange& p_Change, const coop::Pose& p_Pose = {}, bool p_Snapshot = false) override;
     void ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transform& p_Avatar, const coop::Pose& p_Pose) override;
     void ShowPeerWorldBody(const coop::BodyFrame& p_Frame) override;
@@ -371,6 +372,7 @@ public:
         double nextJointReport = 0.0;
         bool authored = false;
         bool pairedFall = false;
+        bool afterDrag = false; // follow a direct release through the reliable landing
         // What it wears: 47 taking its clothes changes it (the partner is told, see BodyOutfit).
         bool outfitKnown = false;
         const void* kit = nullptr;
@@ -395,7 +397,8 @@ public:
     std::unordered_map<uint64_t, BodyContainer> m_BodyContainers;
     void CollectStoredBodies(coop::BodyUpdates& p_Out);
     void CollectWorldBody(Body& p_Body, void* p_Animator, const coop::BodyChange& p_Change, coop::BodyUpdates& p_Out);
-    void PresentBodyPose(Body& p_Body, void* p_Animator, const coop::Transform* p_Attachment, const coop::Pose& p_Pose);
+    void PresentBodyPose(Body& p_Body, void* p_Animator, const coop::Transform* p_Attachment, const coop::Pose& p_Pose,
+        bool p_Dragging = false);
     void PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame, bool p_Start);
     static void ResumeBodyPhysics(Body& p_Body);
     static void ClearPresentedBody(Body& p_Body);
@@ -407,15 +410,14 @@ public:
     };
     std::unordered_map<uint64_t, PendingBody> m_PendingBodies;
     std::vector<PoseHook::Bone> m_BodyPoseScratch;
+    coop::Pose m_DragPoseScratch;
     coop::Pose m_LoosePoseScratch;
     std::vector<void*> m_LooseBodySources;
     // Bodies whose motion is authored by the partner, until our own player takes hold.
     std::unordered_set<uint64_t> m_DownForPartner;
 
-    // A body put where the partner has theirs: dragged on their screen (followed frame by frame),
-    // or left lying somewhere else than ours fell. Pulled there by pushes on its ragdoll (nothing
-    // else moves a body: see PullBody), then checked: one that won't come is hidden as before if it
-    // was being moved out of sight.
+    // A held body follows the rendered hands through the native constraint.
+    // PullBody remains for unsupported rigs and for settling after release.
     struct MovedBody {
         ZActor* actor = nullptr;
         coop::Transform want;
@@ -428,6 +430,14 @@ public:
         bool dumping = false;
         bool overEdge = false;
         bool placedInFall = false;
+        BodyStorage::NativeDrag native;
+        coop::DragCorrection correction;
+        bool dragPresented = false;
+        bool footAligned = false;
+        std::optional<coop::Transform> previousContact;
+        double nextGripCheck = 0.0;
+        double lastContact = -100.0;
+        bool nativeFailed = false;
         std::deque<coop::Vec3> path;
         coop::Vec3 prev {}, vel {};
         bool hasPrev = false;
@@ -456,6 +466,12 @@ public:
     float PullBody(MovedBody& p_Body, float p_Dt);
     void HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf, bool p_Dumping = false, bool p_OverEdge = false);
     void LetGoBody(uint64_t p_Id);
+    bool PresentDragPose(MovedBody& p_Move, Body& p_Body, const coop::Transform& p_Avatar, const coop::Pose& p_Pose,
+        const coop::DragGrip& p_Grip, const coop::Transform& p_Hands);
+    bool DriveNativeDrag(MovedBody& p_Move, Body& p_Body, const coop::BodyChange& p_Change,
+        const coop::Transform& p_Avatar, const coop::Pose& p_Pose);
+    void ReleaseNativeDrag(uint64_t p_Id, MovedBody& p_Move);
+    void ReleaseNativeDrags();
     // Unseen to our AI (the switch the stand-in has): a body that lies elsewhere in the partner's
     // game, or is put away there, raises no alarm here.
     void MakeBodyUnseen(uint64_t p_Id, ZActor* p_Actor);

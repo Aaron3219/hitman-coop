@@ -1,12 +1,15 @@
 #pragma once
+#include "coop/BodyHandling.h"
 
 #include <array>
-#include "coop/Math.h"
+#include "coop/Protocol.h"
 
 #include <Glacier/ZEntity.h>
 
 class ZActor;
+class ZHM5BaseCharacter;
 class ZHitman5;
+class ZRagdollHandler;
 struct float4;
 
 namespace BodyStorage {
@@ -26,14 +29,31 @@ bool Store(const TEntityRef<ZActor>& p_Body, const ZEntityRef& p_Ref, void* p_Co
 void AnimateContainer(void* p_Container, bool p_Start);
 bool Closing(const void* p_Container);
 bool IsHidden(const ZActor* p_Body);
-bool WorldJoints(const ZActor* p_Actor, coop::BodyJoints& p_Out) noexcept;
+struct TorsoRig {
+    int32_t hip = -1;
+    int32_t chest = -1;
+};
+bool WorldJoints(const ZActor* p_Actor, coop::BodyJoints& p_Out, TorsoRig* p_Rig = nullptr) noexcept;
 enum class Action { Drag, Container, OverEdge };
 // The native disposal movement owns the target after dragging gives it up.
 bool GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Body, Action& p_Action, void** p_Container = nullptr);
 // Relocate all the live rigid bodies by the same world delta, preserving the ragdoll's joints.
 bool TranslateRagdoll(const ZActor* p_Body, const float4& p_From, const float4& p_To);
-// Rig index of the limb held by the native drag constraint, or -1.
-int32_t DragGripBone(const ZActor* p_Body);
+bool WorldGrip(const ZActor* p_Body, coop::DragLimb p_Limb, coop::Transform& p_Out);
+coop::DragGrip DragContact(const ZActor* p_Body);
+bool HandFrame(const ZHM5BaseCharacter* p_Actor, coop::Transform& p_Out);
+std::optional<coop::Vec3> FingerGrip(const ZHM5BaseCharacter* p_Actor);
+std::optional<coop::DragLeg> DragLegRig(const ZActor* p_Body, coop::DragLimb p_Limb, size_t p_Count);
+// A borrowed handler and exactly the constraint this replica created. Never
+// release a replacement constraint owned by the local player or NPC AI.
+struct NativeDrag {
+    ZRagdollHandler* handler = nullptr;
+    void* constraint = nullptr;
+    coop::DragLimb limb = coop::DragLimb::None;
+
+    bool Drive(ZActor* p_Actor, coop::DragLimb p_Limb, const coop::Transform& p_Target);
+    void Release(ZActor* p_Actor);
+};
 // The hero's current movement as a mask, "1 << EBaseMovementType" (0: none or unreadable), what
 // GetPairedVictim and GetPlayerBody take (see HeroMovement.h), and its type (-1: none).
 uint64_t CurrentMovementMask(const ZHitman5* p_Player);

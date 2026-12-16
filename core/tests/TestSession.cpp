@@ -2589,6 +2589,39 @@ TEST(Session_ItemChangesReachPeer) {
     CHECK(d.clientWorld.peerItems[1].flags == ItemFlag_Rest && Distance(d.clientWorld.peerItems[1].xf.pos, s_Rest.xf.pos) < 0.01f);
 }
 
+TEST(Session_DragContactTracksPoseAndClearsOnFallback) {
+    Duo d(105);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+
+    BodyChange body { 37, BodyPhase::Dragging, {}, true };
+    body.grip.limb = DragLimb::RightFoot;
+    d.hostWorld.bodyChanges.push_back({ body });
+    d.hostWorld.heldBodies = { body };
+    auto& pose = d.hostWorld.localBodyPose;
+    pose.rotations.resize(kMaxPoseBones);
+    pose.rotations[5] = Normalize({ .1f, .4f, .2f, .9f });
+    pose.rootPos = { .5f, -.3f, .1f };
+    pose.dragContact = Transform { { -.08f, .05f, .02f }, Normalize({ .1f, .2f, .4f, .8f }) };
+    d.Step(.4);
+    REQUIRE(!d.clientWorld.peerBodyFrames.empty());
+    const auto& seen = d.clientWorld.peerBodyFrames.back().pose;
+    REQUIRE(seen.dragContact);
+    REQUIRE(seen.rotations.size() == kMaxPoseBones);
+    CHECK(AngleBetween(seen.rotations[5], pose.rotations[5]) < .01f);
+    CHECK(Distance(seen.dragContact->pos, pose.dragContact->pos) < .001f);
+    CHECK(AngleBetween(seen.dragContact->rot, pose.dragContact->rot) < .01f);
+    CHECK(Distance(seen.rootPos, pose.rootPos) < .001f);
+
+    pose.dragContact.reset();
+    pose.rootPos.x = -1.f;
+    d.Step(.4);
+    CHECK(!d.clientWorld.peerBodyFrames.back().pose.dragContact);
+    CHECK(d.clientWorld.peerBodyFrames.back().pose.rootPos.x == -1.f);
+}
+
 TEST(Session_BodyReleaseWinsOverLateDragPositions) {
     Duo d(105);
     d.HostLoads(c_Miami, 0);
@@ -2598,6 +2631,9 @@ TEST(Session_BodyReleaseWinsOverLateDragPositions) {
 
     BodyChange body { 37, BodyPhase::Dragging, {} };
     d.hostWorld.bodyChanges.push_back({ body });
+    // The native constraint can become available after pickup, without a pose capture.
+    body.grip = { DragLimb::LeftFoot, { 0.f, 1.f, 0.f, 0.f } };
+    body.grip.joints = BodyJoints { { 1.f, 0.f, 0.f }, { 1.f, .4f, 0.f }, { 1.f, .7f, 0.f } };
     body.xf.pos.x = 1.f;
     d.hostWorld.heldBodies = { body };
     d.Step(0.25);
@@ -2605,22 +2641,30 @@ TEST(Session_BodyReleaseWinsOverLateDragPositions) {
     CHECK(d.clientWorld.peerBodies.back().Held());
     REQUIRE(!d.clientWorld.peerBodyFrames.empty());
     CHECK(d.clientWorld.peerBodyFrames.back().change.xf.pos.x == 1.f);
+    CHECK(d.clientWorld.peerBodyFrames.back().change.grip.limb == DragLimb::LeftFoot);
+    CHECK(d.clientWorld.peerBodyFrames.back().change.grip.joints.has_value());
+    CHECK(d.clientWorld.peerBodyFrames.back().pose.rotations.empty());
 
     d.net->config.minLatency = d.net->config.maxLatency = 0.6;
     body.xf.pos.x = 2.f;
     d.hostWorld.heldBodies = { body };
     d.Step(0.2);
+    CHECK(!d.clientWorld.peerBodyFrames.back().change.grip.joints);
 
     d.net->config.minLatency = d.net->config.maxLatency = 0.01;
     d.hostWorld.heldBodies.clear();
     body.phase = BodyPhase::Released;
     body.xf.pos.x = 2.2f;
-    const Pose release { { { 1.f, 0.f, 0.f, 0.f }, {} }, { -0.5f, 0.f, 0.f } };
+    Pose release { { { 1.f, 0.f, 0.f, 0.f }, {} }, { -0.5f, 0.f, 0.f } };
+    release.joints = BodyJoints { { 2.2f, 0.f, 0.f }, { 2.2f, .4f, 0.f }, { 2.2f, .7f, 0.f } };
     d.hostWorld.bodyChanges.push_back({ body, release });
     d.Step(0.25);
     REQUIRE(d.clientWorld.peerBodies.back().phase == BodyPhase::Released);
+    CHECK(d.clientWorld.peerBodies.back().grip.limb == DragLimb::None);
     REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 1);
-    CHECK(d.clientWorld.peerBodyKeyframes.back().pose.rootPos.x == -0.5f);
+    CHECK(std::abs(d.clientWorld.peerBodyKeyframes.back().pose.rootPos.x + .5f) < .001f);
+    REQUIRE(d.clientWorld.peerBodyKeyframes.back().pose.joints);
+    CHECK(Distance(d.clientWorld.peerBodyKeyframes.back().pose.joints->hip, release.joints->hip) < .001f);
     const auto received = d.clientWorld.peerBodies.size();
     const auto frames = d.clientWorld.peerBodyFrames.size();
 
@@ -2824,6 +2868,7 @@ TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
 
     auto& world = d.hostWorld;
     BodyChange body { 64, BodyPhase::Dragging, {} };
+    body.grip.limb = DragLimb::RightHand;
     world.bodyChanges.push_back({ body });
     const double start = d.t;
     double dumpStart = 0.0;
@@ -2862,7 +2907,7 @@ TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
     REQUIRE(watch.remoteAnimatedRoot);
     CHECK(AngleBetween(watch.remoteAnimatedRoot->rot, { 0.f, 0.f, 1.f, 0.f }) < 0.01f);
     CHECK(std::count_if(watch.peerBodyFrames.begin(), watch.peerBodyFrames.end(), [](const auto& frame) {
-        return frame.change.phase == BodyPhase::Dragging && !frame.pose.rotations.empty() &&
+        return frame.change.phase == BodyPhase::Dragging && frame.change.grip.limb == DragLimb::RightHand && !frame.pose.rotations.empty() &&
             std::abs(frame.avatar.pos.x - frame.change.xf.pos.x - 3.15f) < 0.025f &&
             std::abs(frame.avatar.pos.y - 0.65f) < 0.005f && std::abs(frame.avatar.pos.z - 0.2f) < 0.005f;
     }) > 15);
@@ -2872,7 +2917,8 @@ TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
     CHECK(watch.peerBodies.back().phase == BodyPhase::Hidden && watch.peerBodies.back().container == body.container);
     CHECK(std::count_if(watch.peerBodyFrames.begin(), watch.peerBodyFrames.end(), [](const auto& frame) {
         // Mid-dump frames use the animated hero root, including its half-turn.
-        return frame.change.phase == BodyPhase::Dumping && frame.change.xf.pos.z > 0.15f && frame.change.xf.pos.z < 0.75f &&
+        return frame.change.phase == BodyPhase::Dumping && frame.change.grip.limb == DragLimb::None &&
+            frame.change.xf.pos.z > 0.15f && frame.change.xf.pos.z < 0.75f &&
             std::abs(frame.change.xf.pos.z * 0.5f - frame.pose.rootPos.z) < 0.005f &&
             std::abs(frame.avatar.pos.x - frame.change.xf.pos.x - 1.4f) < 0.025f &&
             AngleBetween(frame.avatar.rot, { 0.f, 0.f, 1.f, 0.f }) < 0.015f;

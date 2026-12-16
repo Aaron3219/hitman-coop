@@ -130,7 +130,7 @@ public:
     virtual void ResetItems() {}
     // Transitions carry reliable keyframes. Loose bodies only stream while moving.
     virtual void CollectBodyChanges(BodyUpdates& /*p_Out*/, const std::function<bool(uint64_t)>& /*p_OwnsNpc*/) {}
-    virtual bool GetLocalBodyPose(uint64_t /*p_Id*/, const Transform& /*p_Avatar*/, bool /*p_HaveGrip*/, Pose& /*p_Pose*/,
+    virtual bool GetLocalBodyPose(uint64_t /*p_Id*/, const Transform& /*p_Avatar*/, bool /*p_HaveGrip*/, DragLimb /*p_Limb*/, Pose& /*p_Pose*/,
         bool& /*p_AtGrip*/) { return false; }
     virtual void ApplyPeerBody(const BodyChange& /*p_Change*/, const Pose& /*p_Pose*/ = {}, bool /*p_Snapshot*/ = false) {}
     virtual void ShowPeerBody(const BodyChange& p_Change, const Transform& /*p_Avatar*/, const Pose& /*p_Pose*/) { ApplyPeerBody(p_Change); }
@@ -749,11 +749,12 @@ private:
     struct BodyAnimation {
         Pose pose;
         bool atGrip = false;
+        DragLimb limb = DragLimb::None;
 
         friend BodyAnimation Lerp(const BodyAnimation& a, const BodyAnimation& b, float t) {
-            if (a.atGrip != b.atGrip)
+            if (a.atGrip != b.atGrip || a.limb != b.limb || a.pose.dragContact.has_value() != b.pose.dragContact.has_value())
                 return t < 1.f ? a : b;
-            return { coop::Lerp(a.pose, b.pose, t), a.atGrip };
+            return { coop::Lerp(a.pose, b.pose, t), a.atGrip, a.limb };
         }
     };
     struct PeerBodyPhase {
@@ -765,7 +766,7 @@ private:
         double lastPose = -100.0;
         bool applied = false;
         Pose pose;
-        TimedBuffer<Transform> motion { 0.1, 24 };
+        TimedBuffer<BodyChange> motion { 0.1, 24 };
         TimedBuffer<BodyAnimation> poses { 0.1, 24 };
         TimedBuffer<BodyFrame> loose { 0.1, 24 };
     };

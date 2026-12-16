@@ -490,6 +490,243 @@ TEST(Protocol_BodyRoundTripAndValidation) {
     CHECK(!Decode(Encode(m), decoded));
 }
 
+TEST(Protocol_DragContactFitsAndOnlyTravelsWithDragMotion) {
+    MsgBody m { 8, 41, { 15, BodyPhase::Dragging, {} }, 2902, MsgBody::Motion };
+    m.pose.rotations.assign(kMaxPoseBones, Quat {});
+    m.atGrip = true;
+    MsgBody decoded;
+    for (auto limb : { DragLimb::LeftHand, DragLimb::RightHand, DragLimb::LeftFoot, DragLimb::RightFoot, DragLimb::Head }) {
+        m.change.grip = { limb, Normalize({ 1.f, -1.f, 2.f, 2.f }) };
+        m.change.grip.joints = BodyJoints { { .4f, .1f, 0.f }, { .8f, .1f, 0.f }, { 1.f, .2f, .1f } };
+        auto bytes = Encode(m);
+        CHECK(bytes.size() <= kMaxMessageSize);
+        REQUIRE(Decode(bytes, decoded));
+        CHECK(decoded.change.grip.limb == limb);
+        REQUIRE(decoded.change.grip.joints);
+        CHECK(Distance(decoded.change.grip.joints->head, m.change.grip.joints->head) < .001f);
+        CHECK(AngleBetween(decoded.change.grip.rotation, m.change.grip.rotation) < 0.01f);
+        CHECK(decoded.atGrip && decoded.pose.rotations.size() == kMaxPoseBones);
+        bytes.pop_back();
+        CHECK(!Decode(bytes, decoded));
+    }
+    m.change.grip.limb = DragLimb::Count;
+    CHECK(!Decode(Encode(m), decoded));
+    m.change.grip.limb = DragLimb::RightHand;
+    m.change.phase = BodyPhase::Dumping;
+    REQUIRE(Decode(Encode(m), decoded));
+    CHECK(decoded.change.grip.limb == DragLimb::None && !decoded.change.grip.joints);
+}
+
+TEST(Protocol_DragMeasurementsValidateAndWorldEndpointsKeepTheHip) {
+    MsgBody m { 8, 41, { 15, BodyPhase::Dragging, {} }, 2902, MsgBody::Motion };
+    const BodyJoints joints { { 60.5f, 0.f, 1.f }, { 60.5f, .4f, 1.f }, { 60.5f, .65f, .97f } };
+    m.change.xf.pos = { 60.f, 0.f, 1.f };
+    m.change.grip = { DragLimb::LeftFoot, {}, joints };
+    MsgBody decoded;
+    REQUIRE(Decode(Encode(m), decoded));
+    CHECK(decoded.change.grip.joints && decoded.pose.rotations.empty());
+    m.change.grip.joints->head.x = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE(Decode(Encode(m), decoded));
+    CHECK(!decoded.change.grip.joints);
+
+    m.pose.rotations.resize(kMaxPoseBones);
+    m.pose.rotations.front() = Normalize({ .4f, .2f, -.6f, .2f });
+    m.pose.rootPos = m.change.xf.pos;
+    m.pose.joints = joints;
+    for (auto phase : { BodyPhase::Released, BodyPhase::Settled }) {
+        m.change.phase = phase;
+        m.update = MsgBody::Transition;
+        REQUIRE(Decode(Encode(m), decoded));
+        REQUIRE(decoded.pose.joints);
+        CHECK(!decoded.change.grip.joints);
+        CHECK(Distance(decoded.pose.rootPos + Rotate(decoded.pose.rotations.front(), decoded.pose.pelvisPos), joints.hip) < .001f);
+    }
+}
+
+TEST(BodyHandling_DragUsesRenderedHandsAndInterpolatesOnlyTheSameLimb) {
+    BodyChange a { 12, BodyPhase::Dragging, {} };
+    a.grip.limb = DragLimb::RightFoot;
+    a.grip.joints = BodyJoints { {}, { 0.f, .4f, 0.f }, { 0.f, .6f, 0.f } };
+    auto b = a;
+    b.xf.pos.x = 2.f;
+    b.grip.joints = BodyJoints { { 2.f, 0.f, 0.f }, { 2.f, .4f, 0.f }, { 2.f, .6f, 0.f } };
+    b.grip.rotation = { 0.f, 0.f, 1.f, 0.f };
+    const auto mid = Lerp(a, b, 0.5f);
+    CHECK(mid.xf.pos.x == 1.f);
+    REQUIRE(mid.grip.joints);
+    CHECK(mid.grip.joints->hip.x == 1.f && mid.grip.joints->head.x == 1.f);
+    CHECK(std::abs(AngleBetween(a.grip.rotation, mid.grip.rotation) - 1.5708f) < 0.001f);
+    Transform target { { 1.1f, 1.f, .8f }, mid.grip.rotation };
+    CHECK(ValidDragTarget(mid.grip.limb, target, {}, mid.xf.pos));
+    CHECK(!ValidDragTarget(DragLimb::None, target, {}, {}));
+    CHECK(!ValidDragTarget(mid.grip.limb, target, { 1.f, 1.f, 8.f }, {}));
+    CHECK(!ValidDragTarget(mid.grip.limb, target, {}, { 100.f, 0.f, 0.f }));
+    target.pos.x = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!ValidDragTarget(mid.grip.limb, target, {}, {}));
+    b.grip.limb = DragLimb::LeftHand;
+    CHECK(!Lerp(a, b, 0.9f).grip.joints);
+    CHECK(Lerp(a, b, 0.9f).grip.rotation.w == 1.f);
+    CHECK(Lerp(a, b, 1.f).grip.limb == b.grip.limb);
+}
+
+TEST(BodyHandling_DragJointRotationMatchesMeasuredDartmoorFoot) {
+    // World root and stored pelvis, thigh, calf and foot from one captured
+    // frame. The expected rotation was queried separately on the linked mesh.
+    Quat q { 0.f, 0.f, -.8615336f, .5077007f };
+    const Quat joints[] {
+        { .1259231f, .1093179f, .9858810f, .0152215f },
+        { -.2255546f, .9658610f, -.0719561f, -.1051666f },
+        { .0124539f, .0179890f, .7372369f, .6752800f },
+        { .0719561f, -.1383771f, .0138377f, .9876652f }
+    };
+    for (auto joint : joints)
+        q = DragJointRotation(q, joint);
+    CHECK(AngleBetween(q, { .9665626f, -.0013838f, .1854253f, -.1771226f }) < .007f);
+}
+
+TEST(BodyHandling_PairedDragPreservesKneeAndRealGripOffset) {
+    const Transform hand { { 1.f, -4.f, .75f }, Normalize({ .1f, 0.f, .5f, .2f }) };
+    const Transform limb { { 1.15f, -4.f, .78f }, Normalize({ .5f, .4f, 0.f, .7f }) };
+    Pose p;
+    p.rootPos = { .3f, -4.f, .1f };
+    p.rotations = { Normalize({ .1f, .2f, .3f, .4f }), Normalize({ 0.f, .4f, .7f, 0.f }) };
+    const auto original = p;
+    REQUIRE(CaptureDragPose(p, hand, limb));
+    REQUIRE(p.dragContact);
+    CHECK(Length(p.dragContact->pos) > .14f);
+    CHECK(Distance(PoseRootInWorld(hand, p).pos, original.rootPos) < .001f);
+    CHECK(AngleBetween(PoseRootInWorld(hand, p).rot, original.rotations.front()) < .001f);
+    CHECK(AngleBetween(p.rotations[1], original.rotations[1]) < .001f);
+    const Transform move { { 6, 8, 2 }, Normalize({ 0, 0, 1, 1 }) };
+    const auto other = FromDragFrame(move, hand);
+    const auto observed = FromDragFrame(other, *p.dragContact);
+    CHECK(Distance(observed.pos, FromDragFrame(move, limb).pos) < .001f);
+    CHECK(AngleBetween(observed.rot, FromDragFrame(move, limb).rot) < .001f);
+    CHECK(Distance(PoseRootInWorld(other, p).pos, FromDragFrame(move, { original.rootPos }).pos) < .001f);
+    auto next = p;
+    next.dragContact->pos.x += .2f;
+    const auto mid = Lerp(p, next, .5f);
+    REQUIRE(mid.dragContact);
+    CHECK(std::abs(mid.dragContact->pos.x - p.dragContact->pos.x - .1f) < .0001f);
+    CHECK(!Lerp(original, p, .1f).dragContact);
+    CHECK(!CaptureDragPose(next, hand, { { 10.f, 0.f, 0.f } }));
+}
+
+TEST(BodyHandling_FingerGripPreservesKneeAndGroundHeight) {
+    const DragLeg leg { 3, 5, 6, { .1f, 0, 0 }, { .43f, 0, 0 }, { .42f, 0, 0 } };
+    auto ankle = [&](const Pose& p) {
+        const auto pelvis = DragJointRotation(p.rotations[0], p.rotations[1]);
+        const auto thigh = DragJointRotation(pelvis, p.rotations[leg.thigh]);
+        const auto calf = DragJointRotation(thigh, p.rotations[leg.calf]);
+        const auto hip = p.rootPos + Rotate(p.rotations[0], p.pelvisPos) + Rotate(pelvis, leg.hipOffset);
+        return hip + Rotate(thigh, leg.kneeOffset) + Rotate(calf, leg.ankleOffset);
+    };
+    for (float yaw : { -1.6f, 0.f, .8f, 1.5f }) {
+        Pose p;
+        p.rootPos = { 52, -108, .12f };
+        p.pelvisPos = { -.04f, .05f, .08f };
+        p.rotations.resize(7);
+        p.rotations[0] = { 0, 0, std::sin(yaw), std::cos(yaw) };
+        p.rotations[1] = Normalize({ .1f, .03f, .12f, .9f });
+        p.rotations[3] = Normalize({ -.1f, .3f, 0, 1 });
+        p.rotations[5] = Normalize({ .05f, -.18f, .05f, .98f });
+        const auto original = p;
+        const auto recorded = ankle(p);
+        const auto target = recorded + Vec3 { .02f, -.04f, .08f };
+        REQUIRE(PlaceDraggedFoot(p, leg, recorded, target));
+        CHECK(Distance(ankle(p), target) < .0001f);
+        CHECK(p.rootPos.z == original.rootPos.z);
+        for (size_t i = 0; i < p.rotations.size(); ++i)
+            if (i != leg.thigh)
+                CHECK(AngleBetween(p.rotations[i], original.rotations[i]) < .001f);
+        CHECK(!PlaceDraggedFoot(p, leg, target, target + Vec3 { 0.f, 0.f, 1.f }));
+        CHECK(!PlaceDraggedFoot(p, leg, recorded + Vec3 { 1.f, 0.f, 0.f }, target));
+        CHECK(Distance(ankle(p), target) < .0001f);
+    }
+}
+
+TEST(Protocol_PairedGripWithFullRig) {
+    MsgBody m { 8, 41, { 15, BodyPhase::Dragging, {} }, 2902, MsgBody::Motion };
+    m.pose.rotations.resize(kMaxPoseBones);
+    m.change.grip.limb = DragLimb::LeftFoot;
+    m.change.grip.joints = BodyJoints { {}, { 0, 0, .4f }, { 0, 0, .6f } };
+    m.pose.dragContact = Transform { { .15f, 0.f, .04f }, Normalize({ .2f, .4f, 0.f, .3f }) };
+    auto bytes = Encode(m);
+    CHECK(bytes.size() <= kMaxMessageSize);
+    MsgBody out;
+    REQUIRE(Decode(bytes, out));
+    REQUIRE(out.pose.dragContact && out.change.grip.joints);
+    CHECK(Distance(out.pose.dragContact->pos, m.pose.dragContact->pos) < .001f);
+    CHECK(AngleBetween(out.pose.dragContact->rot, m.pose.dragContact->rot) < .001f);
+    bytes.pop_back();
+    CHECK(!Decode(bytes, out));
+    m.atGrip = true;
+    CHECK(!Decode(Encode(m), out));
+    m.atGrip = false;
+    m.pose.dragContact->pos.z = 5.f;
+    CHECK(!Decode(Encode(m), out));
+    m.pose.dragContact.reset();
+    REQUIRE(Decode(Encode(m), out));
+    CHECK(!out.pose.dragContact);
+}
+
+TEST(BodyHandling_DragCorrectionDampsDriftAndResetsBetweenContacts) {
+    const BodyJoints local { {}, { 0.f, .4f, 0.f }, { 0.f, .6f, 0.f } };
+    DragGrip grip { DragLimb::LeftFoot, {}, local };
+    DragCorrection control;
+    const auto step = [&](float dt) { return control.Step(grip, local, {}, {}, dt); };
+    constexpr float dt = 1.f / 60.f;
+    grip.joints->hip.x = .015f;
+    step(dt);
+    CHECK(Length(step(dt).hip) == 0.f);
+    grip.joints->hip.x = .20f;
+    grip.joints->chest.x = -.20f;
+    const auto twist = step(dt);
+    CHECK(twist.hip.x > 0.f && twist.chest.x < 0.f);
+    CHECK(Length(twist.hip) <= 55.f * dt + .001f);
+    CHECK(Length(twist.chest) <= 40.f * dt + .001f);
+    grip.limb = DragLimb::RightHand;
+    CHECK(Length(step(dt).hip) == 0.f);
+    const auto steady = step(dt);
+    grip.joints->hip.x = .17f;
+    CHECK(step(dt).hip.x < steady.hip.x);
+    CHECK(Length(step(.25f).hip) == 0.f);
+    grip.joints.reset();
+    CHECK(Length(step(dt).chest) == 0.f);
+}
+
+TEST(BodyHandling_DragCorrectionConvergesAcrossFrameRates) {
+    const BodyJoints target { {}, { 0.f, .4f, 0.f }, { 0.f, .7f, 0.f } };
+    const DragGrip grip { DragLimb::LeftHand, {}, target };
+    for (const int fps : { 30, 60, 144 }) {
+        DragCorrection control;
+        float offset = .45f, velocity = 0.f;
+        const float dt = 1.f / fps;
+        // Isolate translation on a simple shared mass, with no game physics.
+        for (int i = 0; i < fps * 3; ++i) {
+            auto local = target;
+            local.hip.x = local.chest.x = local.head.x = offset;
+            const auto push = control.Step(grip, local, {}, {}, dt);
+            velocity += (push.hip.x + push.chest.x) / 50.f;
+            offset += velocity * dt;
+            CHECK(std::abs(offset) <= .45f);
+        }
+        CHECK(std::abs(offset) < .05f);
+    }
+}
+
+TEST(BodyHandling_DragLandingWithoutNewAnimationKeepsJointOffsets) {
+    Pose pose;
+    pose.rootPos = { 12.f, 4.f, 3.f };
+    pose.pelvisPos = { 0.f, 0.f, .2f };
+    pose.joints = BodyJoints { { 12.f, 4.f, 3.2f }, { 12.f, 4.4f, 3.2f }, { 12.f, 4.7f, 3.2f } };
+    ShiftWorldPose(pose, { 1.f, -2.f, -3.f });
+    CHECK(Distance(pose.rootPos, { 13.f, 2.f, 0.f }) < .001f);
+    CHECK(Distance(pose.joints->hip, pose.rootPos + pose.pelvisPos) < .001f);
+    CHECK(Distance(pose.joints->head, { 13.f, 2.7f, .2f }) < .001f);
+    CHECK(pose.joints->Valid(pose.rootPos));
+}
+
 TEST(Protocol_ContainerMotionAndStoredPoseFitWithFullSkeleton) {
     MsgBody m { 8, 41, { 15, BodyPhase::Dumping, {}, false, 0xabcd0123456789efull }, 2902, MsgBody::Motion };
     m.pose.rootPos = { 28.54f, 3.94f, 4.04f };
