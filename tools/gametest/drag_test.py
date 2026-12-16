@@ -200,7 +200,8 @@ def monitor(channel, bot, seconds, report):
                 out.flush()
                 m = re.search(r"drag residual ([0-9.]+) cm, ([0-9.]+) deg", line)
                 if m:
-                    label = "Knöchel zum Fingergriff" if "finger gap" in line else "Abweichung vom aufgenommenen Griff"
+                    label = ("Abstand Handgriff zum Körperteil" if "arm grip" in line else
+                             "Knöchel zum Fingergriff" if "finger gap" in line else "Abweichung vom aufgenommenen Griff")
                     gaps.setdefault(label, []).append(float(m[1]))
                     print(f"{label} {m[1]} cm, {m[2]}°")
                 elif "drag playback" in line or "native drag" in line or "fallback" in line:

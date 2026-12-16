@@ -612,37 +612,64 @@ TEST(BodyHandling_PairedDragPreservesKneeAndRealGripOffset) {
     CHECK(!CaptureDragPose(next, hand, { { 10.f, 0.f, 0.f } }));
 }
 
-TEST(BodyHandling_FingerGripPreservesKneeAndGroundHeight) {
-    const DragLeg leg { 3, 5, 6, { .1f, 0, 0 }, { .43f, 0, 0 }, { .42f, 0, 0 } };
-    auto ankle = [&](const Pose& p) {
-        const auto pelvis = DragJointRotation(p.rotations[0], p.rotations[1]);
-        const auto thigh = DragJointRotation(pelvis, p.rotations[leg.thigh]);
-        const auto calf = DragJointRotation(thigh, p.rotations[leg.calf]);
-        const auto hip = p.rootPos + Rotate(p.rotations[0], p.pelvisPos) + Rotate(pelvis, leg.hipOffset);
-        return hip + Rotate(thigh, leg.kneeOffset) + Rotate(calf, leg.ankleOffset);
-    };
-    for (float yaw : { -1.6f, 0.f, .8f, 1.5f }) {
-        Pose p;
-        p.rootPos = { 52, -108, .12f };
-        p.pelvisPos = { -.04f, .05f, .08f };
-        p.rotations.resize(7);
-        p.rotations[0] = { 0, 0, std::sin(yaw), std::cos(yaw) };
-        p.rotations[1] = Normalize({ .1f, .03f, .12f, .9f });
-        p.rotations[3] = Normalize({ -.1f, .3f, 0, 1 });
-        p.rotations[5] = Normalize({ .05f, -.18f, .05f, .98f });
-        const auto original = p;
-        const auto recorded = ankle(p);
-        const auto target = recorded + Vec3 { .02f, -.04f, .08f };
-        REQUIRE(PlaceDraggedFoot(p, leg, recorded, target));
-        CHECK(Distance(ankle(p), target) < .0001f);
-        CHECK(p.rootPos.z == original.rootPos.z);
-        for (size_t i = 0; i < p.rotations.size(); ++i)
-            if (i != leg.thigh)
-                CHECK(AngleBetween(p.rotations[i], original.rotations[i]) < .001f);
-        CHECK(!PlaceDraggedFoot(p, leg, target, target + Vec3 { 0.f, 0.f, 1.f }));
-        CHECK(!PlaceDraggedFoot(p, leg, recorded + Vec3 { 1.f, 0.f, 0.f }, target));
-        CHECK(Distance(ankle(p), target) < .0001f);
+TEST(BodyHandling_DragHandsFollowLimbWithoutMovingVictim) {
+    for (float side : { -1.f, 1.f }) {
+        DragArm arm;
+        arm.clavicle.rot = Normalize({ .1f, 0.f, .2f, .8f });
+        arm.shoulder = { { 3, 5, 1 }, Normalize({ .4f, .3f, .1f, .7f }) };
+        arm.elbow = { { 3 + side * .14f, 5.18f, .8f }, Normalize({ .15f, -.3f, .04f, .9f }) };
+        arm.wrist = { { 3 + side * .03f, 5.4f, .66f }, Normalize({ .05f, .06f, .7f, .5f }) };
+        const auto upper = InDragFrame(arm.shoulder, arm.elbow);
+        const auto lower = InDragFrame(arm.elbow, arm.wrist);
+        for (auto delta : { Vec3 {}, Vec3 { .03f, -.04f, .05f }, Vec3 { -.015f, .01f, -.023f } }) {
+            const auto pose = ReachDragGrip(arm, delta);
+            REQUIRE(pose);
+            const Transform shoulder { arm.shoulder.pos, DragJointRotation(arm.clavicle.rot, pose->shoulder) };
+            const Transform elbow { FromDragFrame(shoulder, upper).pos, DragJointRotation(shoulder.rot, pose->elbow) };
+            const Transform wrist { FromDragFrame(elbow, lower).pos, DragJointRotation(elbow.rot, pose->wrist) };
+            CHECK(Distance(wrist.pos, arm.wrist.pos + delta) < .0001f);
+            CHECK(Distance(wrist.pos, pose->reached) < .0001f);
+            CHECK(AngleBetween(wrist.rot, arm.wrist.rot) < .002f);
+            CHECK((elbow.pos.x - 3.f) * side > 0.f);
+        }
+        CHECK(!ReachDragGrip(arm, { 1, 0, 0 }));
+        const auto far = ReachDragGrip(arm, { 0, .15f, -.1f });
+        REQUIRE(far);
+        CHECK(Distance(far->reached, arm.shoulder.pos) <= Length(upper.pos) + Length(lower.pos) + .0001f);
     }
+}
+
+TEST(BodyHandling_FullyExtendedArmUsesShoulderWithoutStretch) {
+    DragArm arm;
+    arm.shoulder.pos = { .15f, 0, 0 };
+    arm.elbow.pos = { .15f, .3f, 0 };
+    arm.wrist.pos = { .15f, .6f, 0 };
+    arm.little = { .03f, .7f, 0 };
+    arm.index = { -.03f, .7f, 0 };
+    for (float dy : { -.03f, .04f }) {
+        const auto pose = ReachDragGrip(arm, { 0, dy, 0 });
+        REQUIRE(pose);
+        const auto shoulder = Rotate(pose->clavicleWorld, arm.shoulder.pos);
+        const auto upper = DragJointRotation(pose->clavicleWorld, pose->shoulder);
+        const auto lower = DragJointRotation(upper, pose->elbow);
+        const auto wrist = shoulder + Rotate(upper, { 0, .3f, 0 }) + Rotate(lower, { 0, .3f, 0 });
+        CHECK(Distance(wrist, { .15f, .6f + dy, 0 }) < .0002f);
+    }
+}
+
+TEST(BodyHandling_GripUsesBothPalmsAndLimbAxis) {
+    DragArm left, right;
+    left.index = right.index = { .03f, 0, 0 };
+    left.little = right.little = { -.03f, 0, 0 };
+    left.thumb = left.middle = { .01f, .02f, .01f };
+    right.thumb = right.middle = { .05f, -.02f, .01f };
+    const auto grasp = DragGripPoint(left, right, {}, { .42f, 0, 0 });
+    REQUIRE(grasp);
+    CHECK(Distance(*grasp, { .05f, 0, 0 }) < .0001f);
+    CHECK(!DragGripPoint(left, right, {}, {}));
+    CHECK(!DragGripPoint(left, {}, {}, { .4f, 0, 0 }));
+    right.thumb.x = 2.f;
+    CHECK(!DragGripPoint(left, right, {}, { .4f, 0, 0 }));
 }
 
 TEST(Protocol_PairedGripWithFullRig) {

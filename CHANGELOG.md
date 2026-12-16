@@ -7,8 +7,8 @@ Both players always need the same version.
 
 - Both players need network protocol 44. Dragging transmits the original
   joint rotations and the measured offset and orientation of the held limb
-  relative to the partner's hands. For a foot grip the displayed leg swings
-  at the hip to meet the partner's fingers, keeping the knee bend and torso height.
+  relative to the partner's hands. The observer adjusts the partner's arms
+  to grasp the shin or forearm without changing the dragged character's pose.
   If the pose is unavailable, damped impulses correct torso drift. Release
   and landing use the partner's measured pose.
 

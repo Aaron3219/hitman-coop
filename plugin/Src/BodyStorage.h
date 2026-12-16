@@ -42,8 +42,12 @@ bool TranslateRagdoll(const ZActor* p_Body, const float4& p_From, const float4& 
 bool WorldGrip(const ZActor* p_Body, coop::DragLimb p_Limb, coop::Transform& p_Out);
 coop::DragGrip DragContact(const ZActor* p_Body);
 bool HandFrame(const ZHM5BaseCharacter* p_Actor, coop::Transform& p_Out);
-std::optional<coop::Vec3> FingerGrip(const ZHM5BaseCharacter* p_Actor);
-std::optional<coop::DragLeg> DragLegRig(const ZActor* p_Body, coop::DragLimb p_Limb, size_t p_Count);
+struct ArmRig {
+    int32_t shoulder, elbow, wrist, thumb, middle, index, little;
+};
+bool ReadArmRig(const ZActor* p_Actor, bool p_Left, ArmRig& p_Rig, coop::Vec3& p_Pinch);
+std::optional<coop::Vec3> LimbAxis(const ZActor* p_Body, coop::DragLimb p_Limb,
+    const coop::Pose& p_Pose, coop::Quat p_EndRotation);
 // A borrowed handler and exactly the constraint this replica created. Never
 // release a replacement constraint owned by the local player or NPC AI.
 struct NativeDrag {

@@ -5045,6 +5045,9 @@ void SdkWorld::ReleaseNativeDrag(uint64_t p_Id, MovedBody& p_Move) {
             ClearPresentedBody(s_Body->second);
         p_Move.dragPresented = false;
     }
+    if (p_Move.armsAligned && !m_Mirror && m_PartnerRig == 1 && m_RemotePoseTime == m_Now)
+        PoseHook::SetTargetPose(m_RemoteBones, false);
+    p_Move.armsAligned = false;
     p_Move.previousContact.reset();
     p_Move.correction = {};
     if (!p_Move.native.constraint)
@@ -6158,71 +6161,149 @@ void SdkWorld::ApplyPeerBody(const coop::BodyChange& p_Change, const coop::Pose&
     }
 }
 
+bool SdkWorld::PrepareDragHands(ZActor* p_Actor, const coop::DragGrip& p_Grip, const coop::Pose& p_Pose, DragHands& p_Out) {
+    if (!m_PartnerActor || m_PartnerHidden || p_Grip.limb == coop::DragLimb::None ||
+        !BodyStorage::HandFrame(m_PartnerActor, p_Out.frame))
+        return false;
+    if (!p_Pose.dragContact || p_Grip.limb == coop::DragLimb::Head || m_Mirror ||
+        m_PartnerRig != 1 || !m_PartnerAnimatedRoot || m_RemotePoseTime != m_Now ||
+        !PoseHook::TargetNativePose(m_DragNative))
+        return true;
+
+    // Evaluate the unmodified partner pose exactly as the animator maps it.
+    // Using last frame's displayed wrists here would feed the correction
+    // back into the held body, moving both of them again every frame.
+    const size_t count = m_RigParents.size();
+    if (count < 2 || count != m_DragNative.size() || m_RemoteBones.size() < 2 ||
+        (!m_BoneMap.empty() && m_BoneMap.size() != count))
+        return true;
+    const auto source = [&](int32_t i) { return m_BoneMap.empty() ? i : m_BoneMap[i]; };
+    m_DragRigWorld.resize(count);
+    m_DragRigWorld[0] = *m_PartnerAnimatedRoot;
+    for (size_t i = 1; i < count; ++i) {
+        const auto parent = m_RigParents[i];
+        if (parent < 0 || static_cast<size_t>(parent) >= i)
+            return true;
+        const auto from = source(static_cast<int32_t>(i));
+        const auto& native = m_DragNative[i];
+        const auto& bone = from >= 0 && static_cast<size_t>(from) < m_RemoteBones.size() ? m_RemoteBones[from] : native;
+        const auto& v = i == 1 ? bone.pos : native.pos;
+        const auto& q = bone.rot;
+        const auto& base = m_DragRigWorld[parent];
+        m_DragRigWorld[i] = { base.pos + coop::Rotate(base.rot, { v[0], v[1], v[2] }),
+            coop::DragJointRotation(base.rot, { q[0], q[1], q[2], q[3] }) };
+    }
+
+    BodyStorage::ArmRig rigs[2];
+    coop::DragArm arms[2];
+    coop::Vec3 seen[2];
+    for (int i = 0; i < 2; ++i) {
+        auto& rig = rigs[i];
+        if (!BodyStorage::ReadArmRig(m_PartnerActor, i == 0, rig, seen[i]))
+            return true;
+        for (auto joint : { rig.shoulder, rig.elbow, rig.wrist, rig.thumb, rig.middle, rig.index, rig.little })
+            if (static_cast<size_t>(joint) >= count || static_cast<size_t>(source(joint)) >= m_RemoteBones.size())
+                return true;
+        const auto collar = m_RigParents[rig.shoulder];
+        if (collar <= 0 || static_cast<size_t>(source(collar)) >= m_RemoteBones.size() ||
+            m_RigParents[rig.elbow] != rig.shoulder || m_RigParents[rig.wrist] != rig.elbow)
+            return true;
+        const auto& w = m_DragRigWorld;
+        arms[i] = { w[collar], w[rig.shoulder], w[rig.elbow], w[rig.wrist],
+            w[rig.thumb].pos, w[rig.middle].pos, w[rig.index].pos, w[rig.little].pos };
+    }
+    const auto& left = arms[0];
+    const auto& right = arms[1];
+    const coop::Transform frame { (left.wrist.pos + right.wrist.pos) * .5f, right.wrist.rot };
+    if (!(coop::Distance(frame.pos, p_Out.frame.pos) < .6f && coop::Distance(left.wrist.pos, right.wrist.pos) < 1.25f))
+        return true;
+    p_Out.frame = frame;
+    p_Out.displayed = (seen[0] + seen[1]) * .5f;
+    const auto end = coop::FromDragFrame(frame, *p_Pose.dragContact);
+    const auto axis = BodyStorage::LimbAxis(p_Actor, p_Grip.limb, p_Pose, end.rot);
+    if (!axis)
+        return true;
+    const auto anchor = coop::DragGripPoint(left, right, end.pos, *axis);
+    if (!anchor)
+        return true;
+    const auto shift = *anchor - (left.Grip() + right.Grip()) * .5f;
+    m_DragAgent = m_RemoteBones;
+    for (int i = 0; i < 2; ++i) {
+        const auto pose = coop::ReachDragGrip(arms[i], shift);
+        if (!pose)
+            return true;
+        const auto write = [&](int32_t joint, coop::Quat q) {
+            auto& rot = m_DragAgent[source(joint)].rot;
+            rot[0] = q.x; rot[1] = q.y; rot[2] = q.z; rot[3] = q.w;
+        };
+        const auto collar = m_RigParents[rigs[i].shoulder];
+        const auto parent = m_DragRigWorld[m_RigParents[collar]].rot;
+        write(collar, coop::Normalize(coop::Multiply(coop::Conjugate(pose->clavicleWorld), parent)));
+        write(rigs[i].shoulder, pose->shoulder);
+        write(rigs[i].elbow, pose->elbow);
+        write(rigs[i].wrist, pose->wrist);
+    }
+    p_Out.anchor = anchor;
+    return true;
+}
+
 bool SdkWorld::PresentDragPose(MovedBody& p_Move, Body& p_Body, const coop::Transform& p_Avatar,
-    const coop::Pose& p_Pose, const coop::DragGrip& p_Grip, const coop::Transform& p_Hands) {
+    const coop::Pose& p_Pose, const coop::DragGrip& p_Grip, const DragHands& p_Hands) {
     auto* s_Animator = PoseHook::BodyAnimator(p_Move.actor);
     if (!s_Animator || p_Pose.rotations.size() < 2)
         return false;
 
-    const bool s_Foot = p_Grip.limb == coop::DragLimb::LeftFoot || p_Grip.limb == coop::DragLimb::RightFoot;
-    const auto s_Grasp = s_Foot && p_Pose.dragContact ? BodyStorage::FingerGrip(m_PartnerActor) : std::nullopt;
-    // Measure against the fingers that are visible now. The recorded offset
-    // alone cannot tell whether the hand actually encloses the ankle.
     if (p_Move.previousContact && p_Body.posedAnimator == s_Animator && m_Now >= p_Move.nextGripCheck) {
         p_Move.nextGripCheck = m_Now + 0.5;
-        coop::Transform s_Seen;
-        if (BodyStorage::WorldGrip(p_Move.actor, p_Grip.limb, s_Seen)) {
-            const auto s_Local = coop::InDragFrame(p_Hands, s_Seen);
-            const auto distance = s_Grasp ? coop::Distance(*s_Grasp, s_Seen.pos)
-                : coop::Distance(s_Local.pos, p_Move.previousContact->pos);
+        coop::Transform seen, wrists;
+        if (BodyStorage::WorldGrip(p_Move.actor, p_Grip.limb, seen) && BodyStorage::HandFrame(m_PartnerActor, wrists)) {
+            const bool paired = p_Move.armsAligned && p_Hands.displayed;
+            const auto local = coop::InDragFrame(wrists, seen);
+            const auto distance = paired ?
+                coop::Distance(*p_Hands.displayed, seen.pos + coop::Rotate(seen.rot, p_Move.previousGripLocal)) :
+                coop::Distance(local.pos, p_Move.previousContact->pos);
             CoopLog::Fmt(coop::LogLevel::Debug, "body", "drag residual %.1f cm, %.1f deg, %s",
-                100.f * distance, 57.29578f * coop::AngleBetween(s_Local.rot, p_Move.previousContact->rot),
-                s_Grasp ? "finger gap" : "recorded offset");
+                100.f * distance, 57.29578f * coop::AngleBetween(local.rot, p_Move.previousContact->rot),
+                paired ? "arm grip" : "recorded offset");
         }
     }
 
-    const auto s_Root = coop::PoseRootInWorld(p_Pose.dragContact ? p_Hands : p_Avatar, p_Pose);
+    const auto s_Root = coop::PoseRootInWorld(p_Pose.dragContact ? p_Hands.frame : p_Avatar, p_Pose);
     auto& s_Pose = m_DragPoseScratch;
     s_Pose = p_Pose;
     s_Pose.rotations.front() = s_Root.rot;
     s_Pose.rootPos = s_Root.pos;
     if (!p_Pose.dragContact && p_Grip.joints)
         s_Pose.rootPos = p_Grip.joints->hip - coop::Rotate(s_Root.rot, s_Pose.pelvisPos);
-    auto s_Contact = p_Pose.dragContact;
-    bool s_Aligned = false;
-    if (s_Grasp && s_Contact) {
-        if (const auto leg = BodyStorage::DragLegRig(p_Move.actor, p_Grip.limb, s_Pose.rotations.size())) {
-            const auto recorded = coop::FromDragFrame(p_Hands, *s_Contact);
-            if (const auto foot = coop::PlaceDraggedFoot(s_Pose, *leg, recorded.pos, *s_Grasp)) {
-                s_Contact = coop::InDragFrame(p_Hands, *foot);
-                s_Aligned = true;
-            }
-        }
+    if (p_Hands.anchor) {
+        const auto end = coop::FromDragFrame(p_Hands.frame, *p_Pose.dragContact);
+        p_Move.previousGripLocal = coop::Rotate(coop::Conjugate(end.rot), *p_Hands.anchor - end.pos);
+        PoseHook::SetTargetPose(m_DragAgent, false);
     }
-    if (!p_Move.dragPresented || p_Move.previousContact.has_value() != s_Contact.has_value() ||
-        p_Move.footAligned != s_Aligned)
+    if (!p_Move.dragPresented || p_Move.previousContact.has_value() != p_Pose.dragContact.has_value() ||
+        p_Move.armsAligned != p_Hands.anchor.has_value())
         CoopLog::Fmt(coop::LogLevel::Debug, "body", "drag playback %s",
-            s_Aligned ? "finger grip" : s_Contact ? "paired" : "avatar");
+            p_Hands.anchor ? "arm grip" : p_Pose.dragContact ? "paired" : "avatar");
     PresentBodyPose(p_Body, s_Animator, nullptr, s_Pose, true);
     p_Move.dragPresented = true;
-    p_Move.footAligned = s_Aligned;
-    p_Move.previousContact = s_Contact;
+    p_Move.armsAligned = p_Hands.anchor.has_value();
+    p_Move.previousContact = p_Pose.dragContact;
     return true;
 }
 
 bool SdkWorld::DriveNativeDrag(MovedBody& p_Move, Body& p_Body, const coop::BodyChange& p_Change,
     const coop::Transform& p_Avatar, const coop::Pose& p_Pose) {
-    coop::Transform s_Local, s_Hands;
+    coop::Transform s_Local;
+    DragHands s_Hands;
     std::optional<coop::Transform> s_Target;
-    const bool s_HaveHands = m_PartnerActor && !m_PartnerHidden && p_Change.grip.limb != coop::DragLimb::None &&
-        BodyStorage::HandFrame(m_PartnerActor, s_Hands);
+    const bool s_HaveHands = PrepareDragHands(p_Move.actor, p_Change.grip, p_Pose, s_Hands);
     if (p_Move.nativeFailed)
         return p_Pose.dragContact && s_HaveHands &&
             PresentDragPose(p_Move, p_Body, p_Avatar, p_Pose, p_Change.grip, s_Hands);
 
     if (s_HaveHands && ActorTransform(p_Move.actor, s_Local)) {
-        const auto s_Contact = p_Pose.dragContact ? coop::FromDragFrame(s_Hands, *p_Pose.dragContact)
-            : coop::Transform { s_Hands.pos, p_Change.grip.rotation };
+        const auto s_Contact = p_Pose.dragContact ? coop::FromDragFrame(s_Hands.frame, *p_Pose.dragContact)
+            : coop::Transform { s_Hands.frame.pos, p_Change.grip.rotation };
         if (coop::ValidDragTarget(p_Change.grip.limb, s_Contact, s_Local.pos, p_Change.xf.pos))
             s_Target = s_Contact;
     }
@@ -6306,8 +6387,8 @@ void SdkWorld::ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transf
         return;
     if (p_Pose.dragContact) {
         // A missing hand frame must never turn a hand-local pose into an avatar pose.
-        coop::Transform s_Hands;
-        if (m_PartnerActor && !m_PartnerHidden && BodyStorage::HandFrame(m_PartnerActor, s_Hands))
+        DragHands s_Hands;
+        if (PrepareDragHands(s_Moved->second.actor, p_Change.grip, p_Pose, s_Hands))
             PresentDragPose(s_Moved->second, s_Body->second, p_Avatar, p_Pose, p_Change.grip, s_Hands);
     }
     else if (!p_Pose.rotations.empty())
