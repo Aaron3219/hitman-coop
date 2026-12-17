@@ -1546,6 +1546,7 @@ void* NpcAnimatorOf(ZActor* p_Actor) {
 void BonesToPose(const std::vector<PoseHook::Bone>& p_Bones, coop::Pose& p_Out) {
     p_Out.joints.reset();
     p_Out.dragContact.reset();
+    p_Out.dragAnchor.reset();
     p_Out.rotations.resize(p_Bones.size());
 
     for (size_t i = 0; i < p_Bones.size(); ++i) {
@@ -2125,7 +2126,8 @@ std::string SdkWorld::DescribeVictims() const {
 }
 
 bool SdkWorld::GetLocalPose(const coop::Transform& p_Frame, coop::Pose& p_Out, std::optional<coop::Vec3>& p_GripOffset) {
-    if (!m_InScene || !PoseHook::SourcePoseInFrame(p_Frame, m_LocalBones, 0, &p_GripOffset))
+    p_GripOffset.reset();
+    if (!m_InScene || !PoseHook::SourcePoseInFrame(p_Frame, m_LocalBones))
         return false;
 
     BonesToPose(m_LocalBones, p_Out);
@@ -3823,7 +3825,7 @@ bool SdkWorld::ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<c
         ForgetMovedBody(p_Id);
     }
     if (s_FinalFrame)
-        PoseHook::SetBodyPose(PoseHook::BodyAnimator(s_Actor), *s_FinalFrame, m_RemoteVictimBones, true);
+        PoseHook::SetBodyPose(PoseHook::BodyAnimator(s_Actor), *s_FinalFrame, m_RemoteVictimBones, PoseHook::BodyPoseMode::FadingRoot);
     return true;
 }
 
@@ -4986,7 +4988,7 @@ void SdkWorld::HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p
     // Picked up again (by the partner) while it settled.
     if (s_Body.stage != MovedBody::Held) {
         s_Body.stage = MovedBody::Held;
-        s_Body.nativeFailed = false;
+        s_Body.retryGripAt = 0.0;
         s_Body.since = s_Body.progressAt = m_Now;
         s_Body.bestOff = 1e9f;
         s_Body.hops = 0;
@@ -5047,17 +5049,6 @@ void SdkWorld::HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p
 }
 
 void SdkWorld::ReleaseNativeDrag(uint64_t p_Id, MovedBody& p_Move) {
-    if (p_Move.dragPresented) {
-        const auto s_Body = m_Bodies.find(p_Id);
-        if (s_Body != m_Bodies.end() && s_Body->second.actor == p_Move.actor)
-            ClearPresentedBody(s_Body->second);
-        p_Move.dragPresented = false;
-    }
-    if (p_Move.armsAligned && !m_Mirror && m_PartnerRig == 1 && m_RemotePoseTime == m_Now)
-        PoseHook::SetTargetPose(m_RemoteBones, false);
-    p_Move.armsAligned = false;
-    p_Move.previousContact.reset();
-    p_Move.correction = {};
     if (!p_Move.native.constraint)
         return;
     // A container can disable the victim before the final packet arrives.
@@ -5087,8 +5078,15 @@ void SdkWorld::LetGoBody(uint64_t p_Id) {
     if (s_Actor && s_Actor == s_It->second.actor) {
         coop::Transform s_Was;
 
-        if (ActorTransform(s_Actor, s_Was))
+        if (ActorTransform(s_Actor, s_Was)) {
+            // A timeout has no release keyframe. Let the body fall where it
+            // is instead of continuing to pull it towards the last hand.
+            if (!s_It->second.dumping && s_It->second.lastContact >= 0.0) {
+                s_It->second.want = s_Was;
+                s_It->second.path.clear();
+            }
             s_It->second.startOff = coop::Distance(s_Was.pos, s_It->second.want.pos);
+        }
 
         if (s_It->second.blockedDrag)
             s_Actor->m_bUnk39 = false;
@@ -5745,7 +5743,8 @@ void SdkWorld::CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<
         if (!s_Id || !s_Actor || !s_Actor->m_bEnabled || s_Actor == m_LocalVictim)
             continue;
 
-        if (!ActorDown(s_Actor)) {
+        const bool down = ActorDown(s_Actor);
+        if (!down) {
             if (const auto s_It = m_Bodies.find(s_Id); s_It != m_Bodies.end()) {
                 ClearPresentedBody(s_It->second);
                 m_Bodies.erase(s_It);
@@ -5902,7 +5901,7 @@ void SdkWorld::CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<
         if (s_Last.Held() && !s_Last.WorldPose()) {
             s_Held.push_back(s_Last);
             if (s_Last.phase == coop::BodyPhase::Dragging)
-                s_Held.back().grip = BodyStorage::DragContact(s_Actor);
+                s_Held.back().grip.limb = BodyStorage::DraggedLimb(s_Actor);
         }
         else if (s_HaveTransform || s_Changed || s_InHands) {
             s_Body.authored |= m_PresenceSynced;
@@ -5929,7 +5928,7 @@ void SdkWorld::CollectBodyChanges(coop::BodyUpdates& p_Out, const std::function<
 
     CollectStoredBodies(p_Out);
     PoseHook::WatchLooseBodies(m_LooseBodySources);
-    auto* s_AnimatedBody = s_Held.empty() ? nullptr : FindNpc(s_Held.front().id);
+    auto* s_AnimatedBody = s_Held.empty() || s_Held.front().phase == coop::BodyPhase::Dragging ? nullptr : FindNpc(s_Held.front().id);
     PoseHook::WatchBody(PoseHook::BodyAnimator(s_AnimatedBody));
 
     for (const auto& s_Frame : s_Changes) {
@@ -5979,39 +5978,62 @@ void SdkWorld::CollectStoredBodies(coop::BodyUpdates& p_Out) {
             if (const auto s_Count = m_IdCountScratch.find(s_Id); s_Count != m_IdCountScratch.end() && s_Count->second > 1)
                 continue;
             const auto s_Known = m_WorldBodies.find(s_Id);
-            if (s_Known != m_WorldBodies.end() && s_Known->second.change.Stored() && s_Known->second.change.container == s_Key)
+            const bool refresh = s_Known != m_WorldBodies.end() && s_Known->second.change.Stored() &&
+                s_Known->second.change.container == s_Key;
+            auto& body = m_Bodies[s_Id];
+            if (body.peerHidden)
+                continue; // Never relay a pose that we applied ourselves.
+            auto* actor = s_Stored.m_pInterfaceRef;
+            if (refresh) {
+                if (!body.handling.Latest().Stored() || body.handling.Latest().container != s_Key)
+                    continue;
+                // The clip can settle after insertion, and adding a second
+                // occupant can change the first one's slot pose.
+                if (body.storedCount != s_Contents.count) {
+                    body.storedAt = m_Now;
+                    body.storedCount = s_Contents.count;
+                    body.nextStorageSample = m_Now;
+                }
+                if (m_Now < body.nextStorageSample || m_Now - body.storedAt > 2.0 || !actor->m_bEnabled)
+                    continue;
+            }
+
+            auto change = refresh ? s_Known->second.change : body.handling.Latest();
+            change.id = s_Id;
+            change.container = s_Key;
+            change.dead |= Dead(actor);
+            if (actor->m_bEnabled)
+                ActorTransform(actor, change.xf);
+            if (!refresh) {
+                if (!body.handling.ConfirmHidden(change))
+                    continue;
+                change = body.handling.Latest();
+                body.storedAt = m_Now;
+                body.storedCount = s_Contents.count;
+            }
+            body.nextStorageSample = m_Now + (refresh ? .2 : .05);
+            coop::BodyFrame sample { change };
+            if (actor->m_bEnabled && ReadLinkedWorldPose(actor, 0, m_BodyPoseScratch, m_LoosePoseScratch)) {
+                std::swap(sample.pose, m_LoosePoseScratch);
+                coop::BodyJoints joints;
+                if (BodyStorage::WorldJoints(actor, joints) && joints.Valid(change.xf.pos))
+                    sample.pose.joints = joints;
+            }
+            else if (!refresh && body.latestPose.change.container == s_Key)
+                sample.pose = body.latestPose.pose;
+            if (refresh && !coop::StoredPoseChanged(s_Known->second, sample))
                 continue;
 
-            auto& s_Body = m_Bodies[s_Id];
-            coop::BodyChange s_Change = s_Body.handling.Latest();
-            s_Change.id = s_Id;
-            s_Change.container = s_Key;
-            s_Change.dead |= Dead(s_Stored.m_pInterfaceRef);
-            if (s_Stored.m_pInterfaceRef->m_bEnabled)
-                ActorTransform(s_Stored.m_pInterfaceRef, s_Change.xf);
-            if (!s_Body.handling.ConfirmHidden(s_Change))
-                continue;
-
-            // The generic BodyHidden notification can arrive in the same frame.
-            const auto s_IsBody = [s_Id](const coop::BodyFrame& p_Frame) { return p_Frame.change.id == s_Id; };
-            std::erase_if(p_Out.changes, s_IsBody);
-            std::erase_if(p_Out.moving, s_IsBody);
-            std::erase_if(p_Out.held, [s_Id](const coop::BodyChange& p_Body) { return p_Body.id == s_Id; });
-            // A stale pre-drag resting pose must never become the stored pose.
-            const auto& s_Last = s_Body.latestPose;
-            p_Out.changes.push_back({ s_Body.handling.Latest(),
-                s_Last.change.container == s_Key ? s_Last.pose : coop::Pose {} });
-            // The final pose can be newer than the last 32 ms motion sample.
-            if (s_Last.change.container == s_Key && !s_Last.pose.rotations.empty() && s_Stored.m_pInterfaceRef->m_bEnabled &&
-                ReadLinkedWorldPose(s_Stored.m_pInterfaceRef, s_Last.pose.rotations.size(), m_BodyPoseScratch, m_LoosePoseScratch))
-                std::swap(p_Out.changes.back().pose, m_LoosePoseScratch);
-            auto& s_Final = p_Out.changes.back().pose;
-            coop::BodyJoints s_Joints;
-            if (s_Final.rotations.size() >= 2 && s_Stored.m_pInterfaceRef->m_bEnabled &&
-                BodyStorage::WorldJoints(s_Stored.m_pInterfaceRef, s_Joints))
-                s_Final.joints = s_Joints;
-            CoopLog::Fmt(coop::LogLevel::Debug, "body", "%016llx stored source: native joints %d, hip %.3f %.3f %.3f",
-                static_cast<unsigned long long>(s_Id), int(s_Final.joints.has_value()), s_Joints.hip.x, s_Joints.hip.y, s_Joints.hip.z);
+            // Prefer confirmed inventory over generic BodyHidden in the same frame.
+            const auto same = [s_Id](const coop::BodyFrame& f) { return f.change.id == s_Id; };
+            std::erase_if(p_Out.changes, same);
+            std::erase_if(p_Out.moving, same);
+            std::erase_if(p_Out.held, [s_Id](const coop::BodyChange& b) { return b.id == s_Id; });
+            const auto hip = sample.pose.joints ? sample.pose.joints->hip : coop::Vec3 {};
+            CoopLog::Fmt(coop::LogLevel::Debug, "body", "%016llx stored %s: native joints %d, hip %.3f %.3f %.3f",
+                static_cast<unsigned long long>(s_Id), refresh ? "refresh" : "source", int(sample.pose.joints.has_value()),
+                hip.x, hip.y, hip.z);
+            p_Out.changes.push_back(std::move(sample));
         }
     }
 }
@@ -6141,18 +6163,8 @@ void SdkWorld::CollectWorldBody(Body& p_Body, void* p_Animator, const coop::Body
 bool SdkWorld::GetLocalBodyPose(uint64_t p_Id, const coop::Transform& p_Avatar, bool p_HaveGrip, coop::DragLimb p_Limb, coop::Pose& p_Pose, bool& p_AtGrip) {
     auto* s_Actor = FindNpc(p_Id);
     p_AtGrip = false;
-    if (s_Actor && p_Limb != coop::DragLimb::None) {
-        const auto s_Player = SDK()->GetLocalPlayer();
-        coop::Transform s_Hands, s_Limb;
-        // Read both evaluated linked meshes on the game thread. The
-        // solver's limb pivot and the centre of the hands are distinct.
-        if (s_Player && BodyStorage::HandFrame(s_Player.m_pInterfaceRef, s_Hands) &&
-            BodyStorage::WorldGrip(s_Actor, p_Limb, s_Limb) &&
-            ReadLinkedWorldPose(s_Actor, 0, m_BodyPoseScratch, p_Pose) &&
-            coop::CaptureDragPose(p_Pose, s_Hands, s_Limb))
-            return true;
-    }
-    // A streaming mesh may not yet expose its evaluated joints.
+    if (p_Limb != coop::DragLimb::None)
+        return false;
     return PoseHook::BodyPose(PoseHook::BodyAnimator(s_Actor), p_Avatar, p_HaveGrip, m_BodyPoseScratch, p_AtGrip) &&
         ReadBodyPose(m_BodyPoseScratch, p_Pose);
 }
@@ -6169,212 +6181,45 @@ void SdkWorld::ApplyPeerBody(const coop::BodyChange& p_Change, const coop::Pose&
     }
 }
 
-bool SdkWorld::PrepareDragHands(ZActor* p_Actor, const coop::DragGrip& p_Grip, const coop::Pose& p_Pose, DragHands& p_Out) {
-    if (!m_PartnerActor || m_PartnerHidden || p_Grip.limb == coop::DragLimb::None ||
-        !BodyStorage::HandFrame(m_PartnerActor, p_Out.frame))
-        return false;
-    if (!p_Pose.dragContact || p_Grip.limb == coop::DragLimb::Head || m_Mirror ||
-        m_PartnerRig != 1 || !m_PartnerAnimatedRoot || m_RemotePoseTime != m_Now ||
-        !PoseHook::TargetNativePose(m_DragNative))
-        return true;
-
-    // Evaluate the unmodified partner pose exactly as the animator maps it.
-    // Using last frame's displayed wrists here would feed the correction
-    // back into the held body, moving both of them again every frame.
-    const size_t count = m_RigParents.size();
-    if (count < 2 || count != m_DragNative.size() || m_RemoteBones.size() < 2 ||
-        (!m_BoneMap.empty() && m_BoneMap.size() != count))
-        return true;
-    const auto source = [&](int32_t i) { return m_BoneMap.empty() ? i : m_BoneMap[i]; };
-    m_DragRigWorld.resize(count);
-    m_DragRigWorld[0] = *m_PartnerAnimatedRoot;
-    for (size_t i = 1; i < count; ++i) {
-        const auto parent = m_RigParents[i];
-        if (parent < 0 || static_cast<size_t>(parent) >= i)
-            return true;
-        const auto from = source(static_cast<int32_t>(i));
-        const auto& native = m_DragNative[i];
-        const auto& bone = from >= 0 && static_cast<size_t>(from) < m_RemoteBones.size() ? m_RemoteBones[from] : native;
-        const auto& v = i == 1 ? bone.pos : native.pos;
-        const auto& q = bone.rot;
-        const auto& base = m_DragRigWorld[parent];
-        m_DragRigWorld[i] = { base.pos + coop::Rotate(base.rot, { v[0], v[1], v[2] }),
-            coop::DragJointRotation(base.rot, { q[0], q[1], q[2], q[3] }) };
+void SdkWorld::DriveNativeDrag(uint64_t id, MovedBody& move, coop::DragLimb limb) {
+    // All transforms below come from this client's evaluated meshes. Preserve
+    // the local joint orientation on pickup, then rotate with the hands.
+    const bool active = move.native.constraint != nullptr;
+    if (limb == coop::DragLimb::None && active)
+        limb = move.native.limb;
+    coop::Transform hands, body, joint;
+    if (!m_PartnerActor || m_PartnerHidden || !BodyStorage::HandFrame(m_PartnerActor, hands) ||
+        !ActorTransform(move.actor, body)) {
+        if (active && m_Now - move.lastContact > .15)
+            ReleaseNativeDrag(id, move);
+        return;
     }
-
-    BodyStorage::ArmRig rigs[2];
-    coop::DragArm arms[2];
-    coop::Vec3 seen[2];
-    for (int i = 0; i < 2; ++i) {
-        auto& rig = rigs[i];
-        if (!BodyStorage::ReadArmRig(m_PartnerActor, i == 0, rig, seen[i]))
-            return true;
-        for (auto joint : { rig.shoulder, rig.elbow, rig.wrist, rig.thumb, rig.middle, rig.index, rig.little })
-            if (static_cast<size_t>(joint) >= count || static_cast<size_t>(source(joint)) >= m_RemoteBones.size())
-                return true;
-        const auto collar = m_RigParents[rig.shoulder];
-        if (collar <= 0 || static_cast<size_t>(source(collar)) >= m_RemoteBones.size() ||
-            m_RigParents[rig.elbow] != rig.shoulder || m_RigParents[rig.wrist] != rig.elbow)
-            return true;
-        const auto& w = m_DragRigWorld;
-        arms[i] = { w[collar], w[rig.shoulder], w[rig.elbow], w[rig.wrist],
-            w[rig.thumb].pos, w[rig.middle].pos, w[rig.index].pos, w[rig.little].pos };
+    // A rig without a native constraint can still follow the local hands
+    // using the ordinary loose-body physics. Never chase the sender's torso.
+    move.want.pos = hands.pos;
+    if (limb == coop::DragLimb::None || m_Now < move.retryGripAt)
+        return;
+    if (!active || limb != move.native.limb) {
+        if (!BodyStorage::WorldGrip(move.actor, limb, joint))
+            return;
+        move.gripRotation = coop::InDragFrame(hands, joint).rot;
     }
-    const auto& left = arms[0];
-    const auto& right = arms[1];
-    const coop::Transform frame { (left.wrist.pos + right.wrist.pos) * .5f, right.wrist.rot };
-    if (!(coop::Distance(frame.pos, p_Out.frame.pos) < .6f && coop::Distance(left.wrist.pos, right.wrist.pos) < 1.25f))
-        return true;
-    p_Out.frame = frame;
-    p_Out.displayed = (seen[0] + seen[1]) * .5f;
-    const auto end = coop::FromDragFrame(frame, *p_Pose.dragContact);
-    const auto axis = BodyStorage::LimbAxis(p_Actor, p_Grip.limb, p_Pose, end.rot);
-    if (!axis)
-        return true;
-    const auto anchor = coop::DragGripPoint(left, right, end.pos, *axis);
-    if (!anchor)
-        return true;
-    const auto shift = *anchor - (left.Grip() + right.Grip()) * .5f;
-    m_DragAgent = m_RemoteBones;
-    for (int i = 0; i < 2; ++i) {
-        const auto pose = coop::ReachDragGrip(arms[i], shift);
-        if (!pose)
-            return true;
-        const auto write = [&](int32_t joint, coop::Quat q) {
-            auto& rot = m_DragAgent[source(joint)].rot;
-            rot[0] = q.x; rot[1] = q.y; rot[2] = q.z; rot[3] = q.w;
-        };
-        const auto collar = m_RigParents[rigs[i].shoulder];
-        const auto parent = m_DragRigWorld[m_RigParents[collar]].rot;
-        write(collar, coop::Normalize(coop::Multiply(coop::Conjugate(pose->clavicleWorld), parent)));
-        write(rigs[i].shoulder, pose->shoulder);
-        write(rigs[i].elbow, pose->elbow);
-        write(rigs[i].wrist, pose->wrist);
+    const auto target = coop::FromDragFrame(hands, { {}, move.gripRotation });
+    const auto partner = m_PartnerAnimatedRoot ? m_PartnerAnimatedRoot->pos : m_PartnerSentXf.pos;
+    if (!coop::ValidDragTarget(limb, target, body.pos, partner) || !move.native.Drive(move.actor, limb, target)) {
+        ReleaseNativeDrag(id, move);
+        move.retryGripAt = m_Now + .2;
+        return;
     }
-    p_Out.anchor = anchor;
-    return true;
-}
-
-bool SdkWorld::PresentDragPose(MovedBody& p_Move, Body& p_Body, const coop::Transform& p_Avatar,
-    const coop::Pose& p_Pose, const coop::DragGrip& p_Grip, const DragHands& p_Hands) {
-    auto* s_Animator = PoseHook::BodyAnimator(p_Move.actor);
-    if (!s_Animator || p_Pose.rotations.size() < 2)
-        return false;
-
-    if (p_Move.previousContact && p_Body.posedAnimator == s_Animator && m_Now >= p_Move.nextGripCheck) {
-        p_Move.nextGripCheck = m_Now + 0.5;
-        coop::Transform seen, wrists;
-        if (BodyStorage::WorldGrip(p_Move.actor, p_Grip.limb, seen) && BodyStorage::HandFrame(m_PartnerActor, wrists)) {
-            const bool paired = p_Move.armsAligned && p_Hands.displayed;
-            const auto local = coop::InDragFrame(wrists, seen);
-            const auto distance = paired ?
-                coop::Distance(*p_Hands.displayed, seen.pos + coop::Rotate(seen.rot, p_Move.previousGripLocal)) :
-                coop::Distance(local.pos, p_Move.previousContact->pos);
-            CoopLog::Fmt(coop::LogLevel::Debug, "body", "drag residual %.1f cm, %.1f deg, %s",
-                100.f * distance, 57.29578f * coop::AngleBetween(local.rot, p_Move.previousContact->rot),
-                paired ? "arm grip" : "recorded offset");
-        }
+    move.lastContact = m_Now;
+    if (!active) {
+        move.path.clear();
+        move.hasPrev = false;
+        move.vel = {};
+        move.hopUntil = -1.0;
+        CoopLog::Fmt(coop::LogLevel::Debug, "body", "%016llx local native drag, limb %u",
+            static_cast<unsigned long long>(id), static_cast<unsigned>(limb));
     }
-
-    const auto s_Root = coop::PoseRootInWorld(p_Pose.dragContact ? p_Hands.frame : p_Avatar, p_Pose);
-    auto& s_Pose = m_DragPoseScratch;
-    s_Pose = p_Pose;
-    s_Pose.rotations.front() = s_Root.rot;
-    s_Pose.rootPos = s_Root.pos;
-    if (!p_Pose.dragContact && p_Grip.joints)
-        s_Pose.rootPos = p_Grip.joints->hip - coop::Rotate(s_Root.rot, s_Pose.pelvisPos);
-    if (p_Hands.anchor) {
-        const auto end = coop::FromDragFrame(p_Hands.frame, *p_Pose.dragContact);
-        p_Move.previousGripLocal = coop::Rotate(coop::Conjugate(end.rot), *p_Hands.anchor - end.pos);
-        PoseHook::SetTargetPose(m_DragAgent, false);
-    }
-    if (!p_Move.dragPresented || p_Move.previousContact.has_value() != p_Pose.dragContact.has_value() ||
-        p_Move.armsAligned != p_Hands.anchor.has_value())
-        CoopLog::Fmt(coop::LogLevel::Debug, "body", "drag playback %s",
-            p_Hands.anchor ? "arm grip" : p_Pose.dragContact ? "paired" : "avatar");
-    PresentBodyPose(p_Body, s_Animator, nullptr, s_Pose, true);
-    p_Move.dragPresented = true;
-    p_Move.armsAligned = p_Hands.anchor.has_value();
-    p_Move.previousContact = p_Pose.dragContact;
-    return true;
-}
-
-bool SdkWorld::DriveNativeDrag(MovedBody& p_Move, Body& p_Body, const coop::BodyChange& p_Change,
-    const coop::Transform& p_Avatar, const coop::Pose& p_Pose) {
-    coop::Transform s_Local;
-    DragHands s_Hands;
-    std::optional<coop::Transform> s_Target;
-    const bool s_HaveHands = PrepareDragHands(p_Move.actor, p_Change.grip, p_Pose, s_Hands);
-    if (p_Move.nativeFailed)
-        return p_Pose.dragContact && s_HaveHands &&
-            PresentDragPose(p_Move, p_Body, p_Avatar, p_Pose, p_Change.grip, s_Hands);
-
-    if (s_HaveHands && ActorTransform(p_Move.actor, s_Local)) {
-        const auto s_Contact = p_Pose.dragContact ? coop::FromDragFrame(s_Hands.frame, *p_Pose.dragContact)
-            : coop::Transform { s_Hands.frame.pos, p_Change.grip.rotation };
-        if (coop::ValidDragTarget(p_Change.grip.limb, s_Contact, s_Local.pos, p_Change.xf.pos))
-            s_Target = s_Contact;
-    }
-
-    const bool s_Active = p_Move.native.constraint != nullptr;
-    if (!s_Target) {
-        p_Move.correction = {};
-        // A missing contact during pickup or an outfit change is not a new
-        // grip. Briefly keep the same constraint, then fall back for this drag.
-        if (!s_Active)
-            return false;
-        if (m_Now - p_Move.lastContact <= 0.15)
-            return true;
-    }
-    else if (p_Move.native.Drive(p_Move.actor, p_Change.grip.limb, *s_Target)) {
-        if (!s_Active) {
-            ClearPresentedBody(p_Body);
-            p_Move.correction = {};
-            p_Move.path.clear();
-            p_Move.hasPrev = false;
-            p_Move.vel = {};
-            p_Move.hopUntil = -1.0;
-            CoopLog::Fmt(coop::LogLevel::Debug, "body", "%016llx native drag, limb %u",
-                static_cast<unsigned long long>(p_Change.id), static_cast<unsigned>(p_Change.grip.limb));
-        }
-        // Joints read from the displayed pose would feed our own override
-        // back into the physics solver. Only correct drift without playback.
-        if (PresentDragPose(p_Move, p_Body, p_Avatar, p_Pose, p_Change.grip, s_Hands)) {
-            p_Move.correction = {};
-            p_Move.lastContact = m_Now;
-            return true;
-        }
-        if (p_Body.posedAnimator) {
-            ClearPresentedBody(p_Body);
-            p_Move.correction = {};
-        }
-        coop::BodyJoints s_Actual;
-        BodyStorage::TorsoRig s_Rig;
-        if (s_Active && p_Change.grip.joints && BodyStorage::WorldJoints(p_Move.actor, s_Actual, &s_Rig) &&
-            s_Rig.hip != s_Rig.chest && CanMoveBodies()) {
-            const auto s_Push = p_Move.correction.Step(p_Change.grip, s_Actual, s_Local.pos, p_Change.xf.pos,
-                static_cast<float>(m_Now - p_Move.lastContact));
-            const auto s_Apply = [&](int32_t p_Bone, coop::Vec3 p_Point, coop::Vec3 p_Impulse) {
-                if (!(coop::Length(p_Impulse) > 0.0001f))
-                    return;
-                const float4 s_At(p_Point.x, p_Point.y, p_Point.z, 1.f);
-                const float4 s_Impulse(p_Impulse.x, p_Impulse.y, p_Impulse.z, 0.f);
-                Functions::ZRagdollHandler_ApplyImpulseOnRagdoll->Call(p_Move.native.handler, s_At, s_Impulse,
-                    static_cast<uint32_t>(p_Bone), false);
-            };
-            s_Apply(s_Rig.hip, s_Actual.hip, s_Push.hip);
-            s_Apply(s_Rig.chest, s_Actual.chest, s_Push.chest);
-        }
-        else
-            p_Move.correction = {};
-        p_Move.lastContact = m_Now;
-        return true;
-    }
-
-    ReleaseNativeDrag(p_Change.id, p_Move);
-    p_Move.nativeFailed = true;
-    CoopLog::Fmt(coop::LogLevel::Debug, "body", "%016llx drag using pose fallback", static_cast<unsigned long long>(p_Change.id));
-    return false;
 }
 
 void SdkWorld::ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transform& p_Avatar, const coop::Pose& p_Pose) {
@@ -6390,15 +6235,8 @@ void SdkWorld::ShowPeerBody(const coop::BodyChange& p_Change, const coop::Transf
         s_Moved->second.actor->m_bIsBeingDumped)
         return;
 
-    if (p_Change.phase == coop::BodyPhase::Dragging &&
-        DriveNativeDrag(s_Moved->second, s_Body->second, p_Change, p_Avatar, p_Pose))
-        return;
-    if (p_Pose.dragContact) {
-        // A missing hand frame must never turn a hand-local pose into an avatar pose.
-        DragHands s_Hands;
-        if (PrepareDragHands(s_Moved->second.actor, p_Change.grip, p_Pose, s_Hands))
-            PresentDragPose(s_Moved->second, s_Body->second, p_Avatar, p_Pose, p_Change.grip, s_Hands);
-    }
+    if (p_Change.phase == coop::BodyPhase::Dragging)
+        DriveNativeDrag(p_Change.id, s_Moved->second, p_Change.grip.limb);
     else if (!p_Pose.rotations.empty())
         PresentBodyPose(s_Body->second, PoseHook::BodyAnimator(s_Moved->second.actor), &p_Avatar, p_Pose);
 }
@@ -6490,7 +6328,10 @@ void SdkWorld::PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame
     // Measure the previous evaluated frame BEFORE moving the actor for this one.
     // The animation worker can skip a submitted pose or evaluate it more than once.
     void* s_Animator = PoseHook::BodyAnimator(s_Actor);
-    if (s_Animator != p_Body.posedAnimator) {
+    if (s_Animator != p_Body.posedAnimator ||
+        (p_Body.posedGeometry && p_Body.posedGeometry != s_Actor->m_pGeomLinkedEntityInterface.m_pInterfaceRef)) {
+        // An outfit can replace the linked mesh while reusing the animator.
+        // Never feed back the previous mesh's evaluated placement.
         ClearPresentedBody(p_Body);
         p_Body.posedAnimator = s_Animator;
     }
@@ -6570,14 +6411,21 @@ void SdkWorld::PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame
         coop::AngleBetween(s_Model.rot, p_Body.posedModel->rot) < 0.001f)
         return;
 
-    const auto s_Root = coop::ContainerModelRoot(p_Frame.pose, s_Model);
+    auto s_Root = coop::ContainerModelRoot(p_Frame.pose, s_Model);
+    std::optional<coop::Transform> s_HipPin;
     coop::Transform s_Hip { p_Frame.pose.pelvisPos, p_Frame.pose.rotations[1] };
     std::optional<coop::BodyPlacement> s_Placement;
     if (p_Frame.pose.joints) {
         p_Body.evaluatedRoot.reset();
         s_Placement = coop::BodyPlacement { *p_Frame.pose.joints, p_Body.jointCorrection };
-        s_Hip = coop::ContainerPelvis(p_Frame.pose, { p_Frame.pose.rootPos, p_Frame.pose.rotations.front() });
-        s_Hip.pos = s_Hip.pos + coop::Rotate(coop::Conjugate(p_Frame.pose.rotations.front()), p_Body.jointCorrection);
+        // The clip origin can be well outside the occupied slot. Give the
+        // final animator the world-space hip, and keep a mesh-local fallback
+        // for builds where the animation job exposes no usable world matrix.
+        s_HipPin = coop::Transform { p_Frame.pose.joints->hip + p_Body.jointCorrection,
+            coop::DragJointRotation(p_Frame.pose.rotations.front(), p_Frame.pose.rotations[1]) };
+        s_Root = {};
+        s_Hip = coop::ContainerPelvis(p_Frame.pose, s_Model);
+        s_Hip.pos = s_Hip.pos + coop::Rotate(coop::Conjugate(s_Model.rot), p_Body.jointCorrection);
     }
     else if (p_Body.evaluatedRoot) {
         const auto& s_Seen = *p_Body.evaluatedRoot;
@@ -6589,10 +6437,11 @@ void SdkWorld::PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame
         { s_Root.pos.x, s_Root.pos.y, s_Root.pos.z, 0.f } };
     m_BodyPoseScratch[1] = { { s_Hip.rot.x, s_Hip.rot.y, s_Hip.rot.z, s_Hip.rot.w },
         { s_Hip.pos.x, s_Hip.pos.y, s_Hip.pos.z, 0.f } };
-    PoseHook::SetBodyPose(s_Animator, std::nullopt, m_BodyPoseScratch, false, s_Placement);
+    PoseHook::SetBodyPose(s_Animator, s_HipPin, m_BodyPoseScratch, PoseHook::BodyPoseMode::Container, s_Placement);
     p_Body.submittedRoot = s_Root;
     p_Body.submittedHip = s_Hip;
     p_Body.posedModel = s_Model;
+    p_Body.posedGeometry = s_Geometry;
     if (p_Start && s_Change.Stored())
         CoopLog::Fmt(coop::LogLevel::Debug, "body", "%016llx stored: proxy %.2f %.2f %.2f, model %.2f %.2f %.2f, local root %.2f %.2f %.2f",
             static_cast<unsigned long long>(s_Change.id), s_Anchor.pos.x, s_Anchor.pos.y, s_Anchor.pos.z,
@@ -6600,20 +6449,24 @@ void SdkWorld::PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame
 }
 
 void SdkWorld::PresentBodyPose(Body& p_Body, void* p_Animator, const coop::Transform* p_Attachment, const coop::Pose& p_Pose,
-    bool p_Dragging) {
+    const coop::Pose* p_From) {
     if (p_Animator != p_Body.posedAnimator) {
         ClearPresentedBody(p_Body);
         p_Body.posedAnimator = p_Animator;
     }
-    if (p_Animator && !p_Pose.rotations.empty()) {
-        PoseToBones(p_Pose, m_BodyPoseScratch);
-        if (!p_Attachment) {
-            auto& s_Root = m_BodyPoseScratch.front();
-            s_Root.pos[0] = s_Root.pos[1] = s_Root.pos[2] = 0.f;
-        }
-        PoseHook::SetBodyPose(p_Animator, p_Attachment ? *p_Attachment : coop::Transform { p_Pose.rootPos },
-            m_BodyPoseScratch, false, {}, p_Dragging);
+    if (!p_Animator || p_Pose.rotations.size() < 2)
+        return;
+    PoseToBones(p_Pose, m_BodyPoseScratch);
+    if (p_Attachment) {
+        PoseHook::SetBodyPose(p_Animator, *p_Attachment, m_BodyPoseScratch);
+        return;
     }
+
+    // Keep the trajectory neutral as in the measured container poses. A
+    // visual-only offset on bone 0 can leave native head queries behind.
+    m_BodyPoseScratch.front() = { { 0.f, 0.f, 0.f, 1.f }, {} };
+    PoseHook::SetBodyPose(p_Animator, coop::BodyWorldHip(p_Pose), m_BodyPoseScratch,
+        PoseHook::BodyPoseMode::Loose, {}, p_From);
 }
 
 void SdkWorld::ClearPresentedBody(Body& p_Body) {
@@ -6621,6 +6474,7 @@ void SdkWorld::ClearPresentedBody(Body& p_Body) {
         PoseHook::ClearBodyPose(p_Body.posedAnimator);
     p_Body.posedAnimator = nullptr;
     p_Body.posedModel.reset();
+    p_Body.posedGeometry = nullptr;
     p_Body.evaluatedRoot.reset();
     p_Body.jointCorrection = {};
     p_Body.nextJointReport = 0.0;
@@ -6669,13 +6523,25 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change, const coop::Po
     if (p_Change.phase != coop::BodyPhase::Dragging) {
         if (auto s_Move = m_MovedBodies.find(p_Change.id); s_Move != m_MovedBodies.end()) {
             ReleaseNativeDrag(p_Change.id, s_Move->second);
-            s_Move->second.nativeFailed = false;
+            s_Move->second.retryGripAt = 0.0;
         }
     }
 
     // The actor list and the knock-out can lag behind the packet. Retry after the next scan.
-    if (s_Hiding && s_Known != m_WorldBodies.end() && s_Known->second.change.Stored())
+    if (s_Hiding && s_Known != m_WorldBodies.end() && s_Known->second.change.Stored()) {
+        // The native insert, ContainerFull and lid events are one-shot. A
+        // subsequent reliable endpoint only replaces the peer's visual pose.
+        auto body = m_Bodies.find(p_Change.id);
+        if (!p_Snapshot && s_Store && body != m_Bodies.end() && body->second.peerHidden &&
+            s_Known->second.change.container == p_Change.container && p_Pose.rotations.size() >= 2 &&
+            (!s_Known->second.pose.joints || p_Pose.joints)) {
+            s_Known->second = { p_Change, p_Pose };
+            body->second.posedModel.reset();
+            if (s_Actor && s_Actor == body->second.actor)
+                PresentContainerBody(body->second, s_Known->second, false);
+        }
         return true;
+    }
 
     if (const auto s_Disabled = m_DisabledBodies.find(p_Change.id); s_Hiding && s_Disabled != m_DisabledBodies.end()) {
         if (s_Store)
@@ -6793,6 +6659,8 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change, const coop::Po
     m_DownForPartner.insert(p_Change.id);
 
     auto& s_Saved = m_WorldBodies[p_Change.id];
+    const bool directRelease = !p_Snapshot && s_Saved.change.phase == coop::BodyPhase::Dragging &&
+        p_Change.Loose() && !p_Change.overEdge;
     if (p_Change.WorldPose() && p_Pose.rotations.empty() && !s_Saved.pose.rotations.empty() &&
         s_Saved.change.container == p_Change.container) {
         if ((p_Change.overEdge || s_Body.afterDrag || s_Saved.pose.joints) && p_Change.Loose() && !p_Change.Moving()) {
@@ -6809,7 +6677,17 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change, const coop::Po
         s_Saved = { p_Change, p_Pose };
 
     if (p_Change.Held() && !p_Change.WorldPose()) {
-        HoldBody(p_Change.id, s_Actor, p_Change.xf, p_Change.phase == coop::BodyPhase::Dumping);
+        auto target = p_Change.xf;
+        if (p_Change.phase == coop::BodyPhase::Dragging) {
+            // Drop even a previously settled override before the first local
+            // physics tick. Pickup can precede the first valid limb by a frame.
+            if (s_Body.posedAnimator)
+                ClearPresentedBody(s_Body);
+            if (auto held = m_MovedBodies.find(p_Change.id); held != m_MovedBodies.end() &&
+                held->second.stage == MovedBody::Held && held->second.actor == s_Actor)
+                target = held->second.want;
+        }
+        HoldBody(p_Change.id, s_Actor, target, p_Change.phase == coop::BodyPhase::Dumping);
         return true;
     }
 
@@ -6818,8 +6696,19 @@ bool SdkWorld::TryApplyPeerBody(const coop::BodyChange& p_Change, const coop::Po
         return true;
     }
 
-    if (m_PresenceSynced && !s_Saved.pose.rotations.empty())
-        PresentBodyPose(s_Body, PoseHook::BodyAnimator(s_Actor), nullptr, s_Saved.pose);
+    if (m_PresenceSynced && !s_Saved.pose.rotations.empty()) {
+        // Read the last displayed local pose before moving the physical
+        // proxy. The animation job can finish the transition even if the
+        // sender stops streaming as soon as the body comes to rest.
+        const coop::Pose* from = nullptr;
+        if (directRelease && ReadLinkedWorldPose(s_Actor, s_Saved.pose.rotations.size(), m_BodyPoseScratch, m_LoosePoseScratch)) {
+            coop::BodyJoints joints;
+            if (BodyStorage::WorldJoints(s_Actor, joints))
+                m_LoosePoseScratch.joints = joints;
+            from = &m_LoosePoseScratch;
+        }
+        PresentBodyPose(s_Body, PoseHook::BodyAnimator(s_Actor), nullptr, s_Saved.pose, from);
+    }
 
     if (p_Change.Loose() && !p_Change.overEdge && (s_Body.afterDrag || s_Saved.pose.joints)) {
         // Reliable release and landing: the evaluated skeleton above owns the

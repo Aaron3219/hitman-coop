@@ -10,7 +10,6 @@
 namespace SceneClearHook {
     // Retargets the call site. Returns "on (+0x...)" or "off: <why>", for the log.
     std::string Install();
-    std::string InstallBodyIcons();
     void Uninstall();
     bool Installed();
 

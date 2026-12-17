@@ -34,7 +34,7 @@ class DragReplay {
             out.write(reinterpret_cast<const char*>(&n), sizeof(n));
             out.write(reinterpret_cast<const char*>(bytes.data()), n);
         };
-        out.write("DR44", 4);
+        out.write("DR45", 4);
         const auto count = static_cast<uint32_t>(frames.size());
         out.write(reinterpret_cast<const char*>(&count), sizeof(count));
         write(MsgSkeleton { parents });
@@ -59,7 +59,11 @@ class DragReplay {
         char magic[4];
         uint32_t count = 0;
         MsgSkeleton rig;
-        if (!in.read(magic, 4) || std::string(magic, 4) != "DR44" ||
+        // DR44's boolean contact is exactly mode 1 of the DR45 codec.
+        if (!in.read(magic, 4))
+            return false;
+        const bool legacy = std::string(magic, 4) == "DR44";
+        if ((!legacy && std::string(magic, 4) != "DR45") ||
             !in.read(reinterpret_cast<char*>(&count), sizeof(count)) || count < 2 || count > 3200 ||
             !read(rig) || rig.parents.empty())
             return false;
@@ -70,7 +74,7 @@ class DragReplay {
             MsgBody b;
             if (!read(a) || !read(p) || !read(b) || a.timeMs != p.timeMs || a.timeMs != b.timeMs ||
                 a.timeMs > 31000 || p.pose.rotations.size() != rig.parents.size() ||
-                !b.change.dead || b.change.phase != BodyPhase::Dragging || !b.pose.dragContact)
+                !b.change.dead || b.change.phase != BodyPhase::Dragging || !b.pose.dragContact || (legacy && b.pose.dragAnchor))
                 return false;
             const double t = a.timeMs * .001;
             if (i == 0 ? t != 0 : (t <= clip.back().time || t - clip.back().time > .3 ||
@@ -102,7 +106,7 @@ class DragReplay {
             if (frames.empty()) {
                 captureStart = now;
                 parents = world.remoteSkeleton;
-                std::puts("CAPTURE START");
+                std::puts(b.pose.dragAnchor ? "CAPTURE START NATIVE" : "CAPTURE START PAIRED");
             }
             if (world.remoteSkeleton == parents && now - captureStart < 30.)
                 frames.push_back({ now - captureStart, world.remoteXf, world.remotePose, b });
@@ -111,7 +115,7 @@ class DragReplay {
         if (frames.empty() || (now - captureStart - frames.back().time < .85 && now - captureStart < 30.))
             return;
         recording = 0;
-        std::ofstream out("paired44.tmp", std::ios::binary);
+        std::ofstream out("paired45.tmp", std::ios::binary);
         const bool ok = Save(out);
         out.close();
         if (ok && out)
@@ -143,6 +147,7 @@ public:
             world.remotePose = f.pose;
             world.peerBodyFrames = { f.body };
             world.peerBodyFrames.front().pose.dragContact = coop::Transform { { .07f, -.03f, .04f }, {} };
+            world.peerBodyFrames.front().pose.dragAnchor = coop::Transform { { .06f, -.02f, .05f }, {} };
             recorder.Capture(world, f.time);
         }
         std::stringstream stream;
@@ -154,6 +159,18 @@ public:
         decoded.Tick(world, 2.);
         const auto& grip = world.localBodyPose.dragContact;
         if (!grip || coop::Distance(grip->pos, { .07f, -.03f, .04f }) >= .002f)
+            return false;
+        const auto& anchor = world.localBodyPose.dragAnchor;
+        if (!anchor || coop::Distance(anchor->pos, { .06f, -.02f, .05f }) >= .002f)
+            return false;
+        // The game can provide a paired contact without a native target.
+        // Recording and replay must exercise that same fallback.
+        for (auto& f : recorder.frames)
+            f.body.pose.dragAnchor.reset();
+        std::stringstream paired;
+        DragReplay fallback;
+        if (!recorder.Save(paired) || !fallback.Read(paired) ||
+            !fallback.frames.front().body.pose.dragContact || fallback.frames.front().body.pose.dragAnchor)
             return false;
         auto bytes = stream.str();
         bytes.pop_back();
@@ -199,8 +216,8 @@ public:
         using namespace coop;
         unsigned long long actor = 0;
         Vec3 at;
-        if (command == "paired" && !playing && !recording && !id) {
-            log(LoadPaired("paired44.bin") ? "PAIRED READY" : "PAIRED ERROR");
+        if ((command == "paired" || command == "paired44") && !playing && !recording && !id) {
+            log(LoadPaired(command == "paired" ? "paired45.bin" : "paired44.bin") ? "PAIRED READY" : "PAIRED ERROR");
         }
         else if (!playing && !id && sscanf_s(command.c_str(), "record %llx", &actor) == 1 && actor) {
             recording = actor;

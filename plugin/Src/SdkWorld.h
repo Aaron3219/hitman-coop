@@ -371,10 +371,13 @@ public:
         double stillSince = -1.0;
         void* posedAnimator = nullptr;
         std::optional<coop::Transform> posedModel;
+        const void* posedGeometry = nullptr;
         coop::Transform submittedRoot, submittedHip;
         std::optional<coop::Transform> evaluatedRoot;
         coop::Vec3 jointCorrection;
         double nextJointReport = 0.0;
+        double storedAt = -1.0, nextStorageSample = 0.0;
+        uint32_t storedCount = 0;
         bool authored = false;
         bool pairedFall = false;
         bool afterDrag = false; // follow a direct release through the reliable landing
@@ -403,7 +406,7 @@ public:
     void CollectStoredBodies(coop::BodyUpdates& p_Out);
     void CollectWorldBody(Body& p_Body, void* p_Animator, const coop::BodyChange& p_Change, coop::BodyUpdates& p_Out);
     void PresentBodyPose(Body& p_Body, void* p_Animator, const coop::Transform* p_Attachment, const coop::Pose& p_Pose,
-        bool p_Dragging = false);
+        const coop::Pose* p_From = nullptr);
     void PresentContainerBody(Body& p_Body, const coop::BodyFrame& p_Frame, bool p_Start);
     static void ResumeBodyPhysics(Body& p_Body);
     static void ClearPresentedBody(Body& p_Body);
@@ -415,7 +418,6 @@ public:
     };
     std::unordered_map<uint64_t, PendingBody> m_PendingBodies;
     std::vector<PoseHook::Bone> m_BodyPoseScratch;
-    coop::Pose m_DragPoseScratch;
     coop::Pose m_LoosePoseScratch;
     std::vector<void*> m_LooseBodySources;
     // Bodies whose motion is authored by the partner, until our own player takes hold.
@@ -436,14 +438,9 @@ public:
         bool overEdge = false;
         bool placedInFall = false;
         BodyStorage::NativeDrag native;
-        coop::DragCorrection correction;
-        bool dragPresented = false;
-        bool armsAligned = false;
-        coop::Vec3 previousGripLocal {};
-        std::optional<coop::Transform> previousContact;
-        double nextGripCheck = 0.0;
+        coop::Quat gripRotation {};
         double lastContact = -100.0;
-        bool nativeFailed = false;
+        double retryGripAt = 0.0;
         std::deque<coop::Vec3> path;
         coop::Vec3 prev {}, vel {};
         bool hasPrev = false;
@@ -472,17 +469,7 @@ public:
     float PullBody(MovedBody& p_Body, float p_Dt);
     void HoldBody(uint64_t p_Id, ZActor* p_Actor, const coop::Transform& p_Xf, bool p_Dumping = false, bool p_OverEdge = false);
     void LetGoBody(uint64_t p_Id);
-    struct DragHands {
-        coop::Transform frame;
-        std::optional<coop::Vec3> anchor, displayed;
-    };
-    bool PrepareDragHands(ZActor* p_Actor, const coop::DragGrip& p_Grip, const coop::Pose& p_Pose, DragHands& p_Out);
-    std::vector<PoseHook::Bone> m_DragNative, m_DragAgent;
-    std::vector<coop::Transform> m_DragRigWorld;
-    bool PresentDragPose(MovedBody& p_Move, Body& p_Body, const coop::Transform& p_Avatar, const coop::Pose& p_Pose,
-        const coop::DragGrip& p_Grip, const DragHands& p_Hands);
-    bool DriveNativeDrag(MovedBody& p_Move, Body& p_Body, const coop::BodyChange& p_Change,
-        const coop::Transform& p_Avatar, const coop::Pose& p_Pose);
+    void DriveNativeDrag(uint64_t id, MovedBody& move, coop::DragLimb limb);
     void ReleaseNativeDrag(uint64_t p_Id, MovedBody& p_Move);
     void ReleaseNativeDrags();
     // Unseen to our AI (the switch the stand-in has): a body that lies elsewhere in the partner's

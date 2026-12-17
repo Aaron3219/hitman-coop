@@ -100,6 +100,7 @@ struct Pose {
     std::optional<BodyJoints> joints; // measured on the linked NPC during storage or release
     // When present, both this contact and the root are relative to the holder's hands.
     std::optional<Transform> dragContact;
+    std::optional<Transform> dragAnchor; // native constraint target, in the same hand frame
 };
 
 // The pose must contain a root rotation.
@@ -108,7 +109,8 @@ inline Transform PoseRootInWorld(const Transform& p_Frame, const Pose& p_Pose) {
 }
 
 inline Pose Lerp(const Pose& a, const Pose& b, float t) {
-    if (a.rotations.size() != b.rotations.size() || a.dragContact.has_value() != b.dragContact.has_value())
+    if (a.rotations.size() != b.rotations.size() || a.dragContact.has_value() != b.dragContact.has_value() ||
+        a.dragAnchor.has_value() != b.dragAnchor.has_value())
         return t < 0.5f ? a : b;
 
     Pose s_Out;
@@ -121,6 +123,8 @@ inline Pose Lerp(const Pose& a, const Pose& b, float t) {
     s_Out.pelvisPos = Lerp(a.pelvisPos, b.pelvisPos, t);
     if (a.dragContact)
         s_Out.dragContact = Lerp(*a.dragContact, *b.dragContact, t);
+    if (a.dragAnchor)
+        s_Out.dragAnchor = Lerp(*a.dragAnchor, *b.dragAnchor, t);
     if (a.joints && b.joints)
         s_Out.joints = Lerp(*a.joints, *b.joints, t);
     else if (t <= 0.f || t >= 1.f)

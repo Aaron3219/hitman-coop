@@ -1,7 +1,6 @@
 #include "SceneClearHook.h"
 
 #include "Log.h"
-#include "BodyStorage.h"
 #include "CrashGuards.h"
 #include "SceneClearCode.h"
 
@@ -27,17 +26,7 @@ namespace {
                 site = 0;
         }
     };
-    CallPatch g_Clear, g_Icons;
-    float g_IconHeight = 0;
-
-    void ProjectIcons(void* p_Hud, float p_Delta) {
-        __try {
-            BodyStorage::AlignBodyIcons(g_IconHeight);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            // Keep the native HUD running even if the scene went away.
-        }
-        reinterpret_cast<void (*)(void*, float)>(g_Icons.target.load())(p_Hud, p_Delta);
-    }
+    CallPatch g_Clear;
 
     std::mutex g_AfterMutex;
     const void* g_Scene = nullptr;
@@ -120,33 +109,6 @@ std::string SceneClearHook::Install() {
     return g_Clear.Install(s_Call, s_Step, reinterpret_cast<uint64_t>(&StepThenAfter));
 }
 
-std::string SceneClearHook::InstallBodyIcons() {
-    if (g_Icons.site)
-        return "on (" + Offset(g_Icons.site) + ")";
-
-    // AI head load, vertical lift, store to actor+12C0, loop end, HUD update.
-    const auto s_Found = CrashGuards::FindAll(
-        "42 0F 10 8C 22 90 91 02 00 0F 28 C1 0F C6 C1 AA 0F 58 05 ?? ?? ?? ?? 0F C6 C1 FA 0F C6 C8 84 "
-        "41 0F 11 8E C0 12 00 00 48 83 C7 10 48 3B FB 0F 85 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 4C 8B A4 24 "
-        "C0 00 00 00 48 85 C9 74 12 0F 57 C9 F3 49 0F 2A 0F F3 41 0F 59 C8 E8 ?? ?? ?? ??");
-    if (s_Found.size() != 1)
-        return "off: no unique icon update";
-
-    const uintptr_t s_Call = s_Found.front() + 85;
-    int32_t s_LiftRel, s_TargetRel;
-    std::memcpy(&s_LiftRel, reinterpret_cast<const void*>(s_Found.front() + 19), 4);
-    std::memcpy(&s_TargetRel, reinterpret_cast<const void*>(s_Call + 1), 4);
-    const auto s_Target = s_Call + 5 + s_TargetRel;
-    constexpr uint8_t c_Entry[] { 0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 };
-    uint8_t s_Entry[sizeof(c_Entry)];
-    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(s_Target), s_Entry, sizeof(s_Entry), nullptr) ||
-        std::memcmp(s_Entry, c_Entry, sizeof(c_Entry)) != 0 ||
-        !ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(s_Found.front() + 23 + s_LiftRel),
-            &g_IconHeight, sizeof(float), nullptr) || !(g_IconHeight > 0 && g_IconHeight < 1))
-        return "off: unexpected HUD routine or icon height";
-    return g_Icons.Install(s_Call, s_Target, reinterpret_cast<uint64_t>(&ProjectIcons));
-}
-
 std::string CallPatch::Install(uintptr_t s_Call, uint64_t s_Step, uint64_t p_Wrapper) {
     if (!trampoline) {
         uint8_t* s_Page = AllocateNear(s_Call);
@@ -182,7 +144,6 @@ std::string CallPatch::Install(uintptr_t s_Call, uint64_t s_Step, uint64_t p_Wra
 
 void SceneClearHook::Uninstall() {
     SetAfterSceneDeleted(nullptr, {});
-    g_Icons.Restore();
     g_Clear.Restore();
 }
 

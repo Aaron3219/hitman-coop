@@ -14,8 +14,6 @@ struct float4;
 
 namespace BodyStorage {
 
-void AlignBodyIcons(float p_Height);
-
 struct Contents {
     std::array<TEntityRef<ZActor>, 2> actors {};
     uint32_t count = 0;
@@ -40,14 +38,8 @@ bool GetPlayerBody(ZHitman5* p_Player, uint64_t p_ActiveMovements, ZActor*& p_Bo
 // Relocate all the live rigid bodies by the same world delta, preserving the ragdoll's joints.
 bool TranslateRagdoll(const ZActor* p_Body, const float4& p_From, const float4& p_To);
 bool WorldGrip(const ZActor* p_Body, coop::DragLimb p_Limb, coop::Transform& p_Out);
-coop::DragGrip DragContact(const ZActor* p_Body);
+coop::DragLimb DraggedLimb(const ZActor* p_Body);
 bool HandFrame(const ZHM5BaseCharacter* p_Actor, coop::Transform& p_Out);
-struct ArmRig {
-    int32_t shoulder, elbow, wrist, thumb, middle, index, little;
-};
-bool ReadArmRig(const ZActor* p_Actor, bool p_Left, ArmRig& p_Rig, coop::Vec3& p_Pinch);
-std::optional<coop::Vec3> LimbAxis(const ZActor* p_Body, coop::DragLimb p_Limb,
-    const coop::Pose& p_Pose, coop::Quat p_EndRotation);
 // A borrowed handler and exactly the constraint this replica created. Never
 // release a replacement constraint owned by the local player or NPC AI.
 struct NativeDrag {

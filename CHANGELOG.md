@@ -5,7 +5,7 @@ Both players always need the same version.
 
 ## Unreleased
 
-- Both players need network protocol 45. Steam and Epic players can now match
+- Both players need network protocol 46. Steam and Epic players can now match
   story lines by name even when their copies of the game use different IDs.
   Lines still playing after a reconnect can reach the other player.
 
@@ -13,15 +13,17 @@ Both players always need the same version.
   conversation requests control of the NPC through the session. Some scenes
   may still repeat or progress at different times on the two PCs.
 
-- Dragging transmits the original
-  joint rotations and the measured offset and orientation of the held limb
-  relative to the partner's hands. The observer adjusts the partner's arms
-  to grasp the shin or forearm without changing the dragged character's pose.
-  If the pose is unavailable, damped impulses correct torso drift. Release
-  and landing use the partner's measured pose.
+- During a drag, each game simulates the body locally. The observer
+  attaches the selected limb to the agent's local hands. Release and
+  landing synchronize the body pose again.
 
-- Wardrobe and chest playback compares the NPC's hip, chest and head positions
-  on both PCs and corrects a shared offset during playback and after storage.
+- Wardrobes and chests place the hip in the final animation frame and
+  update the occupant's pose as it settles, including when a second NPC
+  enters the same container. These updates do not repeat the insertion.
+
+- Each game handles unconscious markers through its native HUD. Loose
+  bodies use the same world-space hip placement as stored bodies. After
+  a drag, the observer blends from the last local pose over 240 ms.
 
 - Neither agent can push, pull or kick the other through a window or over
   a ledge. Those prompts remain available for NPCs.

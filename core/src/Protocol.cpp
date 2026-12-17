@@ -599,6 +599,7 @@ static void WritePose(ByteWriter& w, const Pose& pose, const Vec3* origin = null
 
 static bool ReadPose(ByteReader& r, Pose& pose, bool p_WorldRoot = false, const Vec3* origin = nullptr) {
     pose.dragContact.reset();
+    pose.dragAnchor.reset();
     pose.joints.reset();
     bool measured = false;
     if (origin && !r.Bool(measured))
@@ -847,9 +848,11 @@ void MsgBody::Write(ByteWriter& w) const {
         w.Bool(atGrip);
         WritePose(w, pose);
         if (change.phase == BodyPhase::Dragging) {
-            w.Bool(pose.dragContact.has_value());
+            w.U8(!pose.dragContact ? 0 : pose.dragAnchor ? 2 : 1);
             if (pose.dragContact)
                 WriteTransform(w, *pose.dragContact);
+            if (pose.dragContact && pose.dragAnchor)
+                WriteTransform(w, *pose.dragAnchor);
         }
     }
 }
@@ -903,12 +906,15 @@ bool MsgBody::Read(ByteReader& r) {
         if (!r.Bool(atGrip) || !ReadPose(r, pose) || pose.rotations.size() == 1 || (atGrip && pose.rotations.empty()))
             return r.Fail();
         if (change.phase == BodyPhase::Dragging) {
-            bool contact;
-            if (!r.Bool(contact))
-                return false;
+            uint8_t contact;
+            if (!r.U8(contact) || contact > 2)
+                return r.Fail();
             if (contact && (atGrip || change.grip.limb == DragLimb::None || pose.rotations.empty() ||
                 !ReadTransform(r, pose.dragContact.emplace()) || Length(pose.dragContact->pos) > 1.5f ||
                 Length(pose.rootPos) > 4.f))
+                return r.Fail();
+            if (contact == 2 && (!ReadTransform(r, pose.dragAnchor.emplace()) ||
+                Length(pose.dragAnchor->pos) > 1.5f || Distance(pose.dragAnchor->pos, pose.dragContact->pos) > .5f))
                 return r.Fail();
         }
     }

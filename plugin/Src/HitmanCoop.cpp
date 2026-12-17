@@ -337,7 +337,6 @@ void HitmanCoop::Init() {
     Logger::Info("[HitmanCoop] Game patches applied: {} of {} ({}).", s_Patches, CrashGuards::Count(), CrashGuards::Report());
     // Where the stand-in is deleted in the game's scene clear (StandInRetire.h).
     Logger::Info("[HitmanCoop] Scene clear hook: {}.", SceneClearHook::Install());
-    Logger::Info("[HitmanCoop] Body icons: {}.", SceneClearHook::InstallBodyIcons());
     // Characters the mod moves keep the game's motion component in step (ActorMotionCode.h).
     m_ActorMotionStatus = ActorMotion::Install();
     Logger::Info("[HitmanCoop] Character motion sync: {}.", m_ActorMotionStatus);
@@ -477,6 +476,7 @@ void HitmanCoop::WriteLogHeader(int p_Patches) {
     CoopLog::Fmt(SceneClearHook::Installed() ? LogLevel::Info : LogLevel::Warn, "start", "scene clear hook: %s",
         SceneClearHook::Installed() ? "on" : "off (its call site wasn't found in this game build: the partner is shown by marker only)");
     // Without it the stand-in and the partner's NPCs can be turned back by the game (ActorMotionCode.h).
+    CoopLog::Fmt(LogLevel::Info, "start", "body sync v40: native HUD, local drag, blended release");
     CoopLog::Fmt(ActorMotion::Installed() ? LogLevel::Info : LogLevel::Warn, "start", "character motion sync: %s%s", m_ActorMotionStatus.c_str(),
         ActorMotion::Installed() ? "" : " (the partner's stand-in may face a fixed way after a vault)");
     // The game's own settings file, as the setup tuned it (made again here after a game update).
