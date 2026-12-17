@@ -13,9 +13,11 @@ namespace ActorMotion {
     // Finds the component's rotation setter. Returns "on (+0x...)" or "off: <why>", for the log.
     std::string Install();
     bool Installed();
+    unsigned PendingRows(ZActor* p_Actor, const SMatrix& p_Target);
+    bool PendingMove(ZActor* p_Actor, const SMatrix& p_Target);
 
     // Puts p_Actor (whose spatial entity is p_Spatial) at p_Matrix, and its motion component's
-    // rotation with it. Main thread only, like the game's own motion loop.
+    // position and rotation with it. Main thread only, like the game's own motion loop.
     void Place(ZSpatialEntity* p_Spatial, ZActor* p_Actor, const SMatrix& p_Matrix);
 
     // How the placements went since the last call, for the perf line; empty when there were none.

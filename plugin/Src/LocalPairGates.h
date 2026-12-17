@@ -1,7 +1,7 @@
 #pragma once
 
-// When our 47's paired move may begin a victim pair, when subdue targeting (un-puppeting the NPC
-// under 47's prompt) is on during one, and which NPCs the partner's puppet stream leaves alone
+// When our 47's paired move may begin a victim pair, when subdue alignment is active
+// and which NPCs the partner's puppet stream leaves alone
 // because the move named them. Plain values in, so this is tested on its own
 // (plugin/tests/TestLocalPairGates.cpp); SdkWorld reads the game state.
 
@@ -11,8 +11,33 @@
 
 namespace LocalPairGates {
 
-// ZHM5MovementCoupDeGrace's EBaseMovementType.
+// The selector can disappear while 47 aligns. Remember the preview for that gap,
+// but leave the NPC under the partner's control until a move actually begins.
+struct SubdueSelection {
+    uint64_t id = 0;
+    double until = 0;
+
+    uint64_t Update(double p_Now, uint64_t p_Target, bool p_Aligning) {
+        if (p_Target) {
+            id = p_Target;
+            until = p_Now + 0.2;
+        }
+        return p_Aligning && p_Now < until ? id : 0;
+    }
+};
+
+// ZHM5MovementCoupDeGrace and related EBaseMovementType values.
+inline constexpr int32_t c_AlignMovement = 3;
+inline constexpr int32_t c_CloseCombatMovement = 16;
+inline constexpr int32_t c_GrabVictimMovement = 20;
 inline constexpr int32_t c_CoupDeGrace = 26;
+
+// Keep the old conservative behavior when the hero movement slot is unreadable.
+// Once readable, -1 is EBaseMovementType::eMovementNone, not an alignment.
+inline bool SubdueAligning(bool p_MovementAvailable, int32_t p_MovementType, bool p_PairedMove) {
+    return !p_MovementAvailable || p_PairedMove || p_MovementType == c_AlignMovement ||
+        p_MovementType == c_CloseCombatMovement || p_MovementType == c_GrabVictimMovement;
+}
 
 // A coup de grace on an NPC already down (the game's "pacified" kind, on an unconscious body) has
 // nothing the partner's game can play: its body sync has it, so no pair begins. Only that move: a

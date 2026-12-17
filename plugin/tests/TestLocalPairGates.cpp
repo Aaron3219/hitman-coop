@@ -18,8 +18,33 @@ TEST(LocalPairGates_OnlyACoupDeGraceOnADownedNpcIsSkipped) {
     CHECK(!SkipDownCandidate(c_SnapNeck, false, true));     // a takedown whose victim reads dead early
 }
 
+// An idle hero's movement is -1 (eMovementNone) when the slot is readable; that is a preview, not
+// an alignment, so it must not release the partner's puppet. An unreadable slot keeps the old
+// conservative alignment path.
+TEST(LocalPairGates_SubdueAlignmentNeedsAMovementOrReadableSlot) {
+    CHECK(!SubdueAligning(true, -1, false));
+    CHECK(!SubdueAligning(true, 36, false)); // eMovementLocomotion
+    CHECK(SubdueAligning(true, -1, true));   // paired move candidate/takedown
+    CHECK(SubdueAligning(true, c_AlignMovement, false));
+    CHECK(SubdueAligning(true, c_CloseCombatMovement, false));
+    CHECK(SubdueAligning(true, c_GrabVictimMovement, false));
+    CHECK(SubdueAligning(false, -1, false)); // slot not found
+}
+
 // Subdue targeting (un-puppeting the NPC under 47's prompt) stays off for the whole pair, read gaps
 // of the move included, except while the session says the pair only waits for a fight's finish.
+TEST(LocalPairGates_PreviewDoesNotReleaseAPuppetButAlignmentSurvivesASelectorGap) {
+    SubdueSelection s_Selection;
+    CHECK(s_Selection.Update(1.0, 7, false) == 0);
+    CHECK(s_Selection.Update(1.1, 0, true) == 7);
+    CHECK(s_Selection.Update(1.2, 8, true) == 8);
+    CHECK(s_Selection.Update(1.3, 8, false) == 0);
+    CHECK(s_Selection.Update(1.6, 0, true) == 0);
+    CHECK(s_Selection.Update(1.7, 9, true) == 9);
+    s_Selection = {};
+    CHECK(s_Selection.Update(1.8, 0, true) == 0);
+}
+
 TEST(LocalPairGates_SubdueTargetingIsOnlyBackForAFinishWait) {
     CHECK(!SubdueTargetingOff(false, false, false)); // no pair
     CHECK(SubdueTargetingOff(true, true, false));    // the move holds the victim
