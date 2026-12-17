@@ -83,6 +83,7 @@ private:
     };
     std::shared_ptr<BugReportState> m_BugReport = std::make_shared<BugReportState>();
 
+    void OnMotionCheckpoint(const SGameUpdateEvent& p_UpdateEvent);
     void OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent);
     void ProcessCommands(double p_Now);
     void PublishStatus();

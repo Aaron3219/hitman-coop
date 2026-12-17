@@ -252,6 +252,7 @@ void MsgSceneInfo::Write(ByteWriter& w) const {
 
     for (const auto& s_Brick : scene.bricks)
         w.Str(s_Brick);
+    w.Bool(shareScripts);
 }
 
 bool MsgSceneInfo::Read(ByteReader& r) {
@@ -270,7 +271,7 @@ bool MsgSceneInfo::Read(ByteReader& r) {
             return false;
     }
 
-    return true;
+    return r.Bool(shareScripts);
 }
 
 void MsgNpcClaim::Write(ByteWriter& w) const {
@@ -286,10 +287,11 @@ bool MsgNpcClaim::Read(ByteReader& r) {
 
 void MsgSceneReady::Write(ByteWriter& w) const {
     w.U32(epoch);
+    w.Bool(shareScripts);
 }
 
 bool MsgSceneReady::Read(ByteReader& r) {
-    return r.U32(epoch);
+    return r.U32(epoch) && r.Bool(shareScripts);
 }
 
 void MsgAvatarState::Write(ByteWriter& w) const {
@@ -691,8 +693,12 @@ void MsgNpcSnapshot::Write(ByteWriter& w) const {
         w.U32(PackQuat(s_Npc.xf.rot));
         w.U8(s_Npc.flags);
         w.U32(s_Npc.authority);
-        if (s_Npc.flags & NpcFlag_AnimatedRoot)
+        if (s_Npc.flags & NpcFlag_AnimatedRoot) {
             w.U32(PackQuat(s_Npc.rootRotation));
+            w.I16(Millimetres(s_Npc.rootOffset.x));
+            w.I16(Millimetres(s_Npc.rootOffset.y));
+            w.I16(Millimetres(s_Npc.rootOffset.z));
+        }
     }
 }
 
@@ -725,6 +731,12 @@ bool MsgNpcSnapshot::Read(ByteReader& r) {
             if (!r.U32(s_Rot))
                 return false;
             s_Npc.rootRotation = UnpackQuat(s_Rot);
+            int16_t x, y, z;
+            if (!r.I16(x) || !r.I16(y) || !r.I16(z))
+                return false;
+            s_Npc.rootOffset = { x / 1000.f, y / 1000.f, z / 1000.f };
+            if (Length(s_Npc.rootOffset) > 10.f)
+                return r.Fail();
         }
     }
 

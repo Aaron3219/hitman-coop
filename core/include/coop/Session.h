@@ -91,9 +91,10 @@ public:
 
     // Mission NPCs only; the partner's stand-in must not be listed.
     virtual void ListNpcs(std::vector<NpcState>& p_Out) const = 0;
+    virtual bool HostDirectsStoryActor(uint64_t /*p_Id*/) const { return false; }
     virtual bool IsStoryTalkTarget(uint64_t /*p_Id*/) const { return false; }
     virtual bool IsLocalStoryTalkActive(uint64_t /*p_Id*/) const { return false; }
-    virtual NpcPlacement SetNpcTransform(uint64_t p_Id, const Transform& p_Xf, std::optional<Quat> p_Root = {}) = 0;
+    virtual NpcPlacement SetNpcTransform(uint64_t p_Id, const Transform& p_Xf, std::optional<Transform> p_Root = {}) = 0;
     virtual void KillNpc(uint64_t p_Id) = 0;
     // False while the actor is unavailable or the engine has yet to apply the result.
     virtual bool ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<Transform>& /*p_Placement*/) {
@@ -120,7 +121,8 @@ public:
     virtual void OnPeerMissionEvent(const std::string& p_Name, const std::string& p_Json) = 0;
     virtual void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) { OnPeerMissionEvent(p_Name, p_Data); }
     virtual void OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) { OnPeerWorldEvent(p_Name, p_Data); }
-    virtual void BeginWorldSync(bool /*p_Host*/) {}
+    virtual bool SharesScripts() const { return false; }
+    virtual void BeginWorldSync(bool /*p_Host*/, bool /*p_ScriptAuthority*/) {}
     virtual void EndWorldSync() {}
     virtual void CollectWorldSnapshot(WorldSnapshot& /*p_Out*/) const {}
 
@@ -217,7 +219,6 @@ struct SessionConfig {
     float npcPoseNear = 15.f;        // the nearest few within this get every round, within npcPoseMid every
     float npcPoseMid = 30.f;         // other round, the rest every third
     double npcPoseFullEvery = 2.0;   // a whole pose this often (between, only the bones that changed)
-    float puppetNearRange = 150.f;   // puppets nearer the local player are placed every frame
     double npcScanRate = 30.0;      // local NPC scans per second (deaths, drift correction)
     double interpolationDelay = 0.2; // 0.1 froze and jumped over the internet (Tailscale) whenever packets bunched up
     // Playback delay follows the link between these: about 70 ms on a LAN, more when packets bunch up.
@@ -492,7 +493,7 @@ private:
         }
     };
     bool Admit(RateGate& p_Gate, double p_Now, double p_PerSecond, double p_Burst);
-    RateGate m_ChatGate, m_MarkGate, m_EventGate, m_WorldEventGate, m_VoiceGate;
+    RateGate m_ChatGate, m_MarkGate, m_EventGate, m_WorldEventGate, m_VoiceGate, m_TalkGate, m_StoryGate;
     uint32_t m_FloodDropped = 0;
     double m_FloodToldAt = -100.0;
 
@@ -552,6 +553,8 @@ private:
     bool m_LocalInScene = false;
     uint32_t m_Epoch = 0;           // host: current scene epoch; client: host's epoch
     SceneDesc m_HostScene;          // client: host's mission (empty when host is in menus)
+    bool m_PeerSharesScripts = false;
+    bool m_AdvertisedScriptSharing = false;
     uint32_t m_PeerReadyEpoch = 0;  // host: epoch the client reported ready for
     uint32_t m_LocalReadyEpoch = 0; // client: epoch we told the host we are ready for
     bool m_WasSynced = false;
@@ -664,6 +667,7 @@ private:
         uint8_t flags;
         Quat rootRotation;
         uint32_t seenTick;
+        Vec3 rootOffset;
     };
 
     std::unordered_map<uint64_t, SentNpc> m_NpcSent;        // what the partner last got of the NPCs we run
@@ -675,13 +679,15 @@ private:
     std::unordered_map<uint64_t, NpcAuthority> m_NpcOwner;
     struct NpcMotion {
         Transform xf;
-        std::optional<Quat> root;
+        std::optional<Transform> root;
 
         friend NpcMotion Lerp(const NpcMotion& a, const NpcMotion& b, float t) {
             NpcMotion s_Result { coop::Lerp(a.xf, b.xf, t), {} };
             s_Result.root = t >= 1.f ? b.root : a.root;
             if (a.root && b.root)
-                s_Result.root = Nlerp(*a.root, *b.root, t);
+                s_Result.root = coop::Lerp(*a.root, *b.root, t);
+            else if (s_Result.root)
+                s_Result.root->pos = s_Result.root->pos + (s_Result.xf.pos - (t >= 1.f ? b.xf.pos : a.xf.pos));
             return s_Result;
         }
     };

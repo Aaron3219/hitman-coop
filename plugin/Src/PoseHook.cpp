@@ -432,11 +432,9 @@ bool ApplyPin(PoseHook::Bone& p_Root, const PoseHook::Pin& p_Pin, const void* p_
     XMStoreFloat4(&s_Rot, XMQuaternionNormalize(XMQuaternionRotationMatrix(s_New)));
     const float s_Q[4] = { s_Rot.x, s_Rot.y, s_Rot.z, s_Rot.w };
     WriteRotation(p_Root, s_Q);
-    if (!p_Pin.rotationOnly) {
-        p_Root.pos[0] = XMVectorGetX(s_New.r[3]);
-        p_Root.pos[1] = XMVectorGetY(s_New.r[3]);
-        p_Root.pos[2] = XMVectorGetZ(s_New.r[3]);
-    }
+    p_Root.pos[0] = XMVectorGetX(s_New.r[3]);
+    p_Root.pos[1] = XMVectorGetY(s_New.r[3]);
+    p_Root.pos[2] = XMVectorGetZ(s_New.r[3]);
     if (s_Aligned) {
         g_PinAligned.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -1217,7 +1215,7 @@ void PoseHook::SetRootSources(const std::vector<void*>& p_Animators) {
     g_ReadRoots.store(!g_RootSources.empty(), std::memory_order_relaxed);
 }
 
-std::optional<coop::Quat> PoseHook::WorldRootRotation(void* p_Animator, const coop::Transform& p_Frame, void* p_Fallback) {
+std::optional<coop::Transform> PoseHook::WorldRoot(void* p_Animator, const coop::Transform& p_Frame, void* p_Fallback) {
     std::array<AnimatedRoot, 2> s_Samples {};
     {
         std::lock_guard s_Lock(g_RootMutex);
@@ -1243,10 +1241,16 @@ std::optional<coop::Quat> PoseHook::WorldRootRotation(void* p_Animator, const co
         const float s_Length = XMVectorGetX(XMVector4LengthSq(s_Bone));
         if (!std::isfinite(s_Length) || s_Length < 0.1f)
             continue;
-        const auto s_Animated = XMQuaternionRotationMatrix(WorldMatrix(s_Rows));
+        const auto s_World = WorldMatrix(s_Rows);
+        const auto& s_Local = s_Root.root.pos;
+        const auto s_Visible = XMVector3TransformCoord(XMVectorSet(s_Local[0], s_Local[1], s_Local[2], 1.f), s_World);
+        const coop::Vec3 s_Position { XMVectorGetX(s_Visible), XMVectorGetY(s_Visible), XMVectorGetZ(s_Visible) };
+        if (!(coop::Distance(s_Position, p_Frame.pos) < 9.99f))
+            continue;
+        const auto s_Animated = XMQuaternionRotationMatrix(s_World);
         XMFLOAT4 s_Result;
         XMStoreFloat4(&s_Result, XMQuaternionNormalize(XMQuaternionMultiply(s_Bone, s_Animated)));
-        return coop::Quat { s_Result.x, s_Result.y, s_Result.z, s_Result.w };
+        return coop::Transform { s_Position, { s_Result.x, s_Result.y, s_Result.z, s_Result.w } };
     }
     return std::nullopt;
 }

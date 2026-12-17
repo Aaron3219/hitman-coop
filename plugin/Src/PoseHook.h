@@ -109,7 +109,7 @@ void ClearBodyPose(void* p_Animator);
 void ClearBodyPoses();
 // Capture the visible root cheaply for actors outside the full-pose budget.
 void SetRootSources(const std::vector<void*>& p_Animators);
-std::optional<coop::Quat> WorldRootRotation(void* p_Animator, const coop::Transform& p_Frame, void* p_Fallback = nullptr);
+std::optional<coop::Transform> WorldRoot(void* p_Animator, const coop::Transform& p_Frame, void* p_Fallback = nullptr);
 // Diagnostics: an extra target's own first bones (before ours) and its bone count.
     uint32_t NativePoseOf(void* p_Animator, std::vector<Bone>& p_Out);
     void ClearExtraPoses();
@@ -126,7 +126,6 @@ struct Pin {
     float pos[3];
     std::optional<coop::Quat> worldRotation;
     std::optional<coop::Vec3> worldPosition;
-    bool rotationOnly = false;
 };
 // All pins at once, every frame (sorted in place; the vector is left holding the old pins).
 void SetPins(std::vector<Pin>& p_Pins);

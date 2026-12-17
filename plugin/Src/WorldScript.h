@@ -39,6 +39,14 @@ constexpr uint32_t PinId(const char* p_Name) {
     return ~s_Hash;
 }
 
+// The input pins a Talk To activator can receive when a prompt is pressed,
+// or reset with SetValue(false). Other inputs (SetFalse, reset/stop pins) pass.
+constexpr bool TalkActivationInput(uint32_t p_Pin, bool p_True = true) {
+    return p_Pin == PinId("SetTrue") || (p_Pin == PinId("SetValue") && p_True) ||
+        p_Pin == PinId("SetCurrent") || p_Pin == PinId("Activate") ||
+        p_Pin == PinId("Trigger") || p_Pin == PinId("Start");
+}
+
 constexpr bool ActionCompleted(uint32_t p_Pin) {
     switch (p_Pin) {
         case PinId("Activated"):
@@ -122,6 +130,8 @@ struct Watched {
     Source source = Source::Action;
     StoryTrack storyTrack = StoryTrack::None;
     uint8_t storyStage = 0;
+    bool peerTalkBlocked = false;
+    bool talkResolved = false;
 };
 
 // The level's interactions, set when a mission is ready (replaces the last list).
@@ -144,7 +154,36 @@ ValueKind KindOf(const char* p_TypeName);
 // Called from the pin hooks, on whichever thread signals the pin.
 bool MightWatch(void* p_Object);
 void OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName, bool p_Input);
-bool BlocksReplay(void* p_Object, uint32_t p_Pin);
+bool BlocksReplay(void* p_Object, uint32_t p_Pin, bool p_True = true);
+void SetPeerTalkBlocked(void* p_Activation, bool p_Blocked);
+uint64_t TalkActivationKey(void* p_Object);
+void SetTalkAuthority(bool p_On);
+void SetTalkResolved(void* p_Activation, bool p_Resolved);
+std::vector<uint64_t> TakeTalkRequests();
+void BindTalkPress(void* p_Button, void* p_Activation);
+bool InterceptTalkPress(void* p_Button, uint64_t* p_Key = nullptr);
+void ObserveTalkPlaying(uint64_t p_Scene, uint32_t p_Serial);
+void ArmTalk(uint64_t p_Scene, uint32_t p_Serial);
+struct TalkCompletion {
+    uint32_t serial;
+    bool ForGrant(uint64_t p_Scene, uint32_t p_Serial) const {
+        return p_Serial && serial == p_Serial && scene == p_Scene;
+    }
+    uint64_t scene, sequence;
+    bool Matches(uint64_t p_Scene, uint64_t p_Cursor) const {
+        return scene == p_Scene && sequence > p_Cursor;
+    }
+};
+uint64_t TalkCompletionCursor();
+std::vector<TalkCompletion> TakeTalkCompletions();
+struct TalkGrant {
+    explicit TalkGrant(void* p_Activation);
+    ~TalkGrant();
+    TalkGrant(const TalkGrant&) = delete;
+    TalkGrant& operator=(const TalkGrant&) = delete;
+private:
+    void* m_Previous;
+};
 void StartPeerVoice(void* p_Object, bool p_Narration);
 // The voice handle the partner's replayed line got here (-1 when unknown). A line whose handle then
 // changes was started again by this game's own scene, and its outputs are this game's.

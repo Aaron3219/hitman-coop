@@ -25,6 +25,17 @@ std::unordered_map<uint64_t, void*> g_ByKey;
 std::atomic<uint8_t> g_Filter[8192] {};
 std::atomic<bool> g_Any { false };
 std::atomic<bool> g_Shared { true };
+bool g_TalkAuthority = false;
+thread_local void* g_GrantedActivation = nullptr;
+std::vector<uint64_t> g_TalkRequests;
+std::vector<WorldScript::TalkCompletion> g_TalkCompletions;
+uint64_t g_CompletionSequence = 0;
+std::unordered_map<void*, void*> g_TalkButtons;
+struct TalkAttempt {
+    uint32_t serial;
+    bool started;
+};
+std::unordered_map<uint64_t, TalkAttempt> g_Attempts;
 
 std::atomic<float> g_HeroX { 0.f }, g_HeroY { 0.f }, g_HeroZ { 0.f };
 std::atomic<void*> g_Hero { nullptr };
@@ -206,6 +217,11 @@ std::string WorldScript::PinName(uint32_t p_Pin) {
 void WorldScript::SetWatched(std::vector<Watched> p_List) {
     std::unique_lock s_Lock(g_Mutex);
     g_ByObject.clear();
+    g_TalkButtons.clear();
+    g_Attempts.clear();
+    g_TalkRequests.clear();
+    g_TalkCompletions.clear();
+    g_TalkAuthority = false;
     g_ByKey.clear();
     for (auto& s_Byte : g_Filter)
         s_Byte.store(0, std::memory_order_relaxed);
@@ -288,8 +304,108 @@ bool WorldScript::MightWatch(void* p_Object) {
     return (g_Filter[s_Slot >> 3].load(std::memory_order_relaxed) & (1 << (s_Slot & 7))) != 0;
 }
 
-bool WorldScript::BlocksReplay(void* p_Object, uint32_t p_Pin) {
-    if (!Replaying() || !MightWatch(p_Object))
+void WorldScript::SetPeerTalkBlocked(void* p_Activation, bool p_Blocked) {
+    std::unique_lock s_Lock(g_Mutex);
+    const auto s_It = g_ByObject.find(p_Activation);
+    if (s_It != g_ByObject.end() && s_It->second.source == Source::LocalStoryActivation)
+        s_It->second.peerTalkBlocked = p_Blocked;
+}
+
+WorldScript::TalkGrant::TalkGrant(void* p_Activation) : m_Previous(g_GrantedActivation) {
+    g_GrantedActivation = p_Activation;
+}
+
+WorldScript::TalkGrant::~TalkGrant() {
+    g_GrantedActivation = m_Previous;
+}
+
+void WorldScript::SetTalkResolved(void* p_Activation, bool p_Resolved) {
+    std::unique_lock s_Lock(g_Mutex);
+    const auto s_It = g_ByObject.find(p_Activation);
+    if (s_It != g_ByObject.end() && s_It->second.source == Source::LocalStoryActivation)
+        s_It->second.talkResolved = p_Resolved;
+}
+
+uint64_t WorldScript::TalkActivationKey(void* p_Object) {
+    if (!MightWatch(p_Object))
+        return 0;
+    std::shared_lock s_Lock(g_Mutex);
+    const auto s_It = g_ByObject.find(p_Object);
+    return s_It != g_ByObject.end() && s_It->second.source == Source::LocalStoryActivation ? s_It->second.key : 0;
+}
+
+void WorldScript::BindTalkPress(void* p_Button, void* p_Activation) {
+    if (!p_Button || !p_Activation)
+        return;
+    std::unique_lock s_Lock(g_Mutex);
+    g_TalkButtons[p_Button] = p_Activation;
+}
+
+bool WorldScript::InterceptTalkPress(void* p_Button, uint64_t* p_Key) {
+    void* s_Activation;
+    {
+        std::shared_lock s_Lock(g_Mutex);
+        auto s_Button = g_TalkButtons.find(p_Button);
+        if (s_Button == g_TalkButtons.end())
+            return false;
+        s_Activation = s_Button->second;
+    }
+    if (p_Key)
+        *p_Key = TalkActivationKey(s_Activation);
+    return BlocksReplay(s_Activation, PinId("SetTrue"));
+}
+
+void WorldScript::ObserveTalkPlaying(uint64_t p_Scene, uint32_t p_Serial) {
+    std::unique_lock s_Lock(g_Mutex);
+    const auto s_It = g_Attempts.find(p_Scene);
+    if (s_It != g_Attempts.end() && s_It->second.serial == p_Serial)
+        s_It->second.started = true;
+}
+
+void WorldScript::ArmTalk(uint64_t p_Scene, uint32_t p_Serial) {
+    std::unique_lock s_Lock(g_Mutex);
+    if (p_Serial)
+        g_Attempts[p_Scene] = { p_Serial, false };
+    else
+        g_Attempts.erase(p_Scene);
+}
+
+void WorldScript::SetTalkAuthority(bool p_On) {
+    std::unique_lock s_Lock(g_Mutex);
+    g_TalkAuthority = p_On;
+    if (!p_On) {
+        g_Attempts.clear();
+        g_TalkRequests.clear();
+        g_TalkCompletions.clear();
+    }
+}
+
+uint64_t WorldScript::TalkCompletionCursor() {
+    std::unique_lock s_Lock(g_Mutex);
+    return g_CompletionSequence;
+}
+
+std::vector<WorldScript::TalkCompletion> WorldScript::TakeTalkCompletions() {
+    std::unique_lock s_Lock(g_Mutex);
+    std::vector<TalkCompletion> s_Result;
+    s_Result.swap(g_TalkCompletions);
+    return s_Result;
+}
+
+std::vector<uint64_t> WorldScript::TakeTalkRequests() {
+    std::unique_lock s_Lock(g_Mutex);
+    std::vector<uint64_t> s_Result;
+    s_Result.swap(g_TalkRequests);
+    return s_Result;
+}
+
+bool WorldScript::BlocksReplay(void* p_Object, uint32_t p_Pin, bool p_True) {
+    // Talk To activators may be set through either SetTrue or SetValue. A
+    // SetValue(false) reset must still reach the game, also inside a replay
+    // that is finishing a conversation. The pinned activator is a cheap
+    // pre-filter; MightWatch rejects every unrelated entity.
+    const bool s_Press = TalkActivationInput(p_Pin, p_True);
+    if ((!Replaying() && !s_Press) || !MightWatch(p_Object))
         return false;
 
     std::shared_lock s_Lock(g_Mutex);
@@ -298,8 +414,22 @@ bool WorldScript::BlocksReplay(void* p_Object, uint32_t p_Pin) {
     if (s_It == g_ByObject.end())
         return false;
     const auto s_Source = s_It->second.source;
+    if (!Replaying()) {
+        if (s_Source != Source::LocalStoryActivation || !Shared() || g_GrantedActivation == p_Object)
+            return false;
+        if (s_It->second.peerTalkBlocked)
+            return true;
+        if (!g_TalkAuthority || !s_It->second.talkResolved)
+            return false;
+        // Never dispatch SDK calls from an input hook. Drain on the game thread.
+        std::lock_guard s_QueueLock(g_FiredMutex);
+        const uint64_t s_Key = s_It->second.key;
+        if (g_TalkRequests.size() < 32 && std::ranges::find(g_TalkRequests, s_Key) == g_TalkRequests.end())
+            g_TalkRequests.push_back(s_Key);
+        return true;
+    }
     return (s_Source == Source::LocalPresentation && LocalPresentationInput(p_Pin)) ||
-        (s_Source == Source::LocalStoryActivation && (p_Pin == PinId("SetTrue") || p_Pin == PinId("SetValue")));
+        (s_Source == Source::LocalStoryActivation && s_Press);
 }
 
 void WorldScript::StartPeerVoice(void* p_Object, bool p_Narration) {
@@ -489,6 +619,22 @@ void WorldScript::OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32
 
     const auto& s_Entry = s_It->second;
 
+    // A late Done from a previous attempt is not evidence that a retry started.
+    if (g_TalkAuthority && s_Entry.source == Source::StoryScene && !p_Input && !Replaying() &&
+        (p_Pin == PinId("OnStart") || p_Pin == PinId("OnDone"))) {
+        std::lock_guard s_Lock(g_FiredMutex);
+        const auto s_It = g_Attempts.find(s_Entry.key);
+        if (p_Pin == PinId("OnStart")) {
+            if (s_It != g_Attempts.end())
+                s_It->second.started = true;
+        }
+        else if (g_TalkCompletions.size() < 64) {
+            const bool s_Started = s_It != g_Attempts.end() && s_It->second.started;
+            g_TalkCompletions.push_back({ s_Started ? s_It->second.serial : 0, s_Entry.key, ++g_CompletionSequence });
+            if (s_Started)
+                s_It->second.started = false;
+        }
+    }
     if (s_Entry.source == Source::Narrator && !p_Input && (p_Pin == PinId("OnUnlocked") || p_Pin == PinId("AudioDone"))) {
         std::lock_guard s_Lock(g_FiredMutex);
         if (p_Pin == PinId("OnUnlocked"))

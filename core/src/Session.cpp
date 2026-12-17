@@ -29,6 +29,10 @@ static constexpr double c_ReplaceSilence = 2.5;
 // A frame gap this long is our own stall: the partner isn't timed out for what we didn't read.
 static constexpr double c_StallGap = 1.5;
 static constexpr double c_PoseHold = 1.5; // a puppet keeps its last pose this long without a new one
+// A client frame stall can delay the next story claim by more than its wire
+// lifetime. Keep a lapsed story claim for a short grace before proximity can
+// hand the actor away, so the queued claim does not bounce it back a frame later.
+static constexpr double c_StoryClaimGrace = 2.0;
 
 // Tools (the connection test, the bot) send no game version, so they never trigger the warning.
 static bool VersionsDiffer(const std::string& p_A, const std::string& p_B) {
@@ -86,8 +90,10 @@ void Session::Puppet::PushMotion(double p_Now, uint32_t p_TimeMs, NpcMotion p_Mo
     else if (latest.root && Distance(p_Motion.xf.pos, latest.xf.pos) < 6.f) {
         if (!rootMissingSinceMs)
             rootMissingSinceMs = p_TimeMs;
-        if (p_TimeMs - *rootMissingSinceMs <= 500)
+        if (p_TimeMs - *rootMissingSinceMs <= 500) {
             p_Motion.root = latest.root;
+            p_Motion.root->pos = p_Motion.xf.pos + (latest.root->pos - latest.xf.pos);
+        }
     }
     latest = p_Motion;
     motion.Push(p_Now, p_TimeMs, latest);
@@ -804,6 +810,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 ResetSceneState();
                 m_Epoch = s_Info.epoch;
                 m_HostScene = s_Info.scene;
+                m_PeerSharesScripts = s_Info.shareScripts;
 
                 if (m_LocalReadyEpoch != 0) {
                     SendSceneReady(0);
@@ -831,10 +838,16 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 if (s_Ready.epoch == 0 && m_PeerReadyEpoch != 0 && m_PeerReadyEpoch == m_Epoch && m_LocalInScene && m_World.IsInScene())
                     m_World.Notify(m_PeerName + " left the mission.");
 
+                if (s_Ready.epoch && s_Ready.epoch != m_Epoch)
+                    break;
                 m_PeerReadyEpoch = s_Ready.epoch;
+                m_PeerSharesScripts = s_Ready.shareScripts;
 
                 if (s_Ready.epoch != 0)
                     m_PeerScene = {};
+                // The next reliable event in this receive batch may already
+                // be the guest's first interaction in the new mission.
+                UpdateScene();
             }
 
             break;
@@ -929,8 +942,10 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                     m_HostNpcs.erase(s_Npc.id);
                 }
                 else {
-                    s_Puppet.PushMotion(p_Now, s_Snapshot.timeMs,
-                        { s_Npc.xf, (s_Npc.flags & NpcFlag_AnimatedRoot) ? std::optional(s_Npc.rootRotation) : std::nullopt });
+                    NpcMotion s_Motion { s_Npc.xf, {} };
+                    if (s_Npc.flags & NpcFlag_AnimatedRoot)
+                        s_Motion.root = Transform { s_Npc.xf.pos + s_Npc.rootOffset, s_Npc.rootRotation };
+                    s_Puppet.PushMotion(p_Now, s_Snapshot.timeMs, s_Motion);
                     if (m_Role == SessionRole::Client)
                         m_HostNpcs[s_Npc.id] = s_Npc;
                 }
@@ -1068,7 +1083,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             s_Puppet.lastPose = p_Now;
             if (!s_Puppet.hasMotionTime || static_cast<int32_t>(s_Pose.timeMs - s_Puppet.motionTimeMs) > 0) {
                 s_Puppet.PushMotion(p_Now, s_Pose.timeMs,
-                    { s_Pose.xf, s_Decoded.rotations.empty() ? std::nullopt : std::optional(PoseRootInWorld(s_Pose.xf, s_Decoded).rot) });
+                    { s_Pose.xf, s_Decoded.rotations.empty() ? std::nullopt : std::optional(PoseRootInWorld(s_Pose.xf, s_Decoded)) });
             }
             ++m_LogCount.posesIn;
             break;
@@ -1142,7 +1157,14 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             // takedown), unless our own 47 is on it too.
             if (m_Role == SessionRole::Host && Decode(p_Msg.payload, s_Claim) && s_Claim.epoch == m_Epoch && IsSynced()) {
                 if (s_Claim.kind != NpcClaim_Contact) {
-                    m_ClientStoryClaims[s_Claim.id] = { p_Now + std::clamp(s_Claim.tenths / 10.0, 0.5, 3.0), s_Claim.kind };
+                    const auto s_Previous = m_ClientStoryClaims.find(s_Claim.id);
+                    const bool s_Changed = s_Previous == m_ClientStoryClaims.end() || s_Previous->second.kind != s_Claim.kind;
+                    m_ClientStoryClaims[s_Claim.id] = { p_Now + std::clamp(s_Claim.tenths / 10.0, 0.5, 3.0) + c_StoryClaimGrace,
+                        s_Claim.kind };
+                    if (s_Changed)
+                        Log(LogLevel::Debug, "npc", "%016llx claimed by the client's story (%s) for %.1f s",
+                            static_cast<unsigned long long>(s_Claim.id),
+                            s_Claim.kind == NpcClaim_StoryTalk ? "talk" : "scene", s_Claim.tenths / 10.0);
                     m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
                     break;
                 }
@@ -1166,6 +1188,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 if (s_Event.epoch == m_Epoch && IsSynced()) {
                     const bool s_Allowed = s_Event.name == "Coop_Voice"
                         ? Admit(m_VoiceGate, p_Now, 24.0, 64.0)
+                        : s_Event.name == "Coop_Talk" ? Admit(m_TalkGate, p_Now, 16.0, 32.0)
+                        : s_Event.name == "Coop_Gate" ? Admit(m_StoryGate, p_Now, 32.0, 128.0)
                         : Admit(m_WorldEventGate, p_Now, 60.0, 256.0);
                     if (s_Allowed)
                         m_World.OnPeerWorldEvent(s_Event.name, s_Event.json);
@@ -1259,6 +1283,8 @@ void Session::SendSceneInfo() {
 
     MsgSceneInfo s_Info;
     s_Info.epoch = m_Epoch;
+    s_Info.shareScripts = m_World.SharesScripts();
+    m_AdvertisedScriptSharing = s_Info.shareScripts;
 
     if (m_LocalInScene)
         s_Info.scene = m_World.CurrentScene();
@@ -1282,10 +1308,20 @@ void Session::SendClientScene() {
 
 void Session::SendSceneReady(uint32_t p_Epoch) {
     if (m_Conn && m_State == SessionState::Connected)
-        m_Conn->SendReliable(MsgType::SceneReady, Encode(MsgSceneReady { p_Epoch }));
+        m_Conn->SendReliable(MsgType::SceneReady, Encode(MsgSceneReady { p_Epoch, p_Epoch != 0 && m_World.SharesScripts() }));
 }
 
 void Session::UpdateScene() {
+    // Sharing can change while the guest loads. Invalidate the previous
+    // offer before accepting its Ready, including in the same receive batch.
+    if (m_Role == SessionRole::Host && m_PeerHandshaken && m_LocalInScene && !m_WasSynced &&
+        m_AdvertisedScriptSharing != m_World.SharesScripts()) {
+        m_PeerReadyEpoch = 0;
+        if (++m_Epoch == 0)
+            ++m_Epoch;
+        SendSceneInfo();
+    }
+
     if (m_Role == SessionRole::Client && m_LocalInScene && m_World.IsInScene() && !m_HostScene.Empty()) {
         if (m_World.CurrentScene().SameAs(m_HostScene)) {
             if (m_LocalReadyEpoch != m_Epoch) {
@@ -1331,7 +1367,7 @@ void Session::OnSyncChanged(bool p_Synced) {
         m_NextAvatarSend = 0.0;
         m_NextNpcSend = 0.0;
         m_WorldStateEvents = 0;
-        m_World.BeginWorldSync(m_Role == SessionRole::Host);
+        m_World.BeginWorldSync(m_Role == SessionRole::Host, m_PeerSharesScripts && m_World.SharesScripts());
         UpdateOutfit();
 
         if (m_Role == SessionRole::Host)
@@ -2228,7 +2264,12 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
             continue;
 
         m_NpcOwner[s_Id] = { s_Change.owner, s_Change.authority };
-        m_OwnerChangedAt[s_Id] = m_TickNow;
+        // Forced story ownership lasts for the grant. If it is cancelled,
+        // let proximity decide immediately, even for an initially guest-owned NPC.
+        if (m_Role == SessionRole::Host && s_Change.owner == NpcOwner_Host && m_World.HostDirectsStoryActor(s_Id))
+            m_OwnerChangedAt.erase(s_Id);
+        else
+            m_OwnerChangedAt[s_Id] = m_TickNow;
         m_World.ClearNpcPose(s_Id);
         m_Puppets.erase(s_Id);
         m_PoseSent.erase(s_Id);
@@ -2242,7 +2283,7 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
         if (!InContact(s_Id) && !s_RunningScene && m_World.SetNpcTransform(s_Id, s_Change.xf) != NpcPlacement::Applied)
             Log(LogLevel::Debug, "npc", "handoff placement blocked for %016llx", static_cast<unsigned long long>(s_Id));
         if (s_Change.owner == MyOwner()) {
-            m_NpcSent.emplace(s_Id, SentNpc { s_Change.xf, -100.0, 0, {}, m_NpcTick });
+            m_NpcSent.emplace(s_Id, SentNpc { s_Change.xf, -100.0, 0, {}, m_NpcTick, {} });
         }
         else {
             auto& s_Puppet = m_Puppets[s_Id];
@@ -2397,6 +2438,12 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 }
 
                 const uint8_t s_Owner = OwnerOf(s_Npc.id);
+                // Keep the accepted conversation and its follow-up AI on the host.
+                // Physical contact and chase safety above still take precedence.
+                if (m_World.HostDirectsStoryActor(s_Npc.id)) {
+                    s_ChangeOwner(NpcOwner_Host);
+                    continue;
+                }
                 const bool s_HostScene = (s_Npc.flags & NpcFlag_StoryScene) != 0;
                 const auto s_ClientClaim = m_ClientStoryClaims.find(s_Npc.id);
                 const bool s_ClientScene = s_ClientClaim != m_ClientStoryClaims.end();
@@ -2528,14 +2575,15 @@ void Session::UpdateSharedNpcs(double p_Now) {
 
             if (!s_RefreshDue && Distance(s_Sent->second.xf.pos, s_Npc.xf.pos) < c_NpcMoveThreshold &&
                 AngleBetween(s_Sent->second.xf.rot, s_Npc.xf.rot) < c_NpcTurnThreshold &&
-                (!(s_Npc.flags & NpcFlag_AnimatedRoot) || AngleBetween(s_Sent->second.rootRotation, s_Npc.rootRotation) < c_NpcTurnThreshold))
+                (!(s_Npc.flags & NpcFlag_AnimatedRoot) || (AngleBetween(s_Sent->second.rootRotation, s_Npc.rootRotation) < c_NpcTurnThreshold &&
+                    Distance(s_Sent->second.rootOffset, s_Npc.rootOffset) < c_NpcMoveThreshold)))
                 continue;
 
             if (!s_RefreshDue && m_HaveRemoteAvatar && Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos) > m_Config.npcFarRange &&
                 (m_NpcTick + static_cast<uint32_t>(s_Npc.id)) % 4 != 0)
                 continue;
 
-            m_NpcSent[s_Npc.id] = { s_Npc.xf, p_Now, s_Npc.flags, s_Npc.rootRotation, m_NpcTick };
+            m_NpcSent[s_Npc.id] = { s_Npc.xf, p_Now, s_Npc.flags, s_Npc.rootRotation, m_NpcTick, s_Npc.rootOffset };
             s_Snapshot.npcs.push_back(s_Npc);
             s_Snapshot.npcs.back().authority = AuthorityOf(s_Npc.id);
 
@@ -2678,8 +2726,6 @@ void Session::UpdatePuppets(double p_Now) {
         return;
 
     const double s_SenderTime = *m_RemotePlaybackTime - std::max(0.0, m_Config.npcInterval - m_Config.avatarInterval);
-    Transform s_Local;
-    const bool s_HaveLocal = m_World.GetLocalAvatar(s_Local);
     ++m_PuppetFrame;
 
     // (Every half second or so, logging or not: it also finds puppets that won't stay put.)
@@ -2693,25 +2739,25 @@ void Session::UpdatePuppets(double p_Now) {
 
         NpcMotion s_Motion = s_Puppet.latest;
         s_Puppet.motion.SampleAt(s_SenderTime, s_Motion);
+        // Stationary actors can go two seconds between refreshes. Expire the
+        // carried animation offset on the playback clock, even without a packet.
+        if (s_Puppet.rootMissingSinceMs &&
+            s_SenderTime - UnwrapSenderTime(*s_Puppet.rootMissingSinceMs / 1000.0, s_SenderTime) > 0.5)
+            s_Motion.root.reset();
 
-        // Every frame within sight: a puppet's legs keep its last orders, so left alone for a frame
-        // it walked off its path and was put back the next (placed every other frame, far ones
-        // shook). Only those far beyond sight every other frame.
-        const bool s_Near = !s_HaveLocal || Distance(s_Local.pos, s_Motion.xf.pos) < m_Config.puppetNearRange;
-
-        if (s_Near || (m_PuppetFrame + static_cast<uint32_t>(s_Id)) % 2 == 0) {
-            const auto s_Result = m_World.SetNpcTransform(s_Id, s_Motion.xf, s_Motion.root);
-            s_Puppet.lastPlacement = s_Result;
-            if (s_Result == NpcPlacement::Applied)
-                s_Puppet.placed = s_Motion.xf;
-            else {
-                auto& s_Count = s_Result == NpcPlacement::Protected ? m_LogCount.protectedMoves :
-                    s_Result == NpcPlacement::Missing ? m_LogCount.missingMoves : m_LogCount.rejectedMoves;
-                if (++s_Count == 1)
-                    Log(LogLevel::Debug, "npc", "placement blocked for %016llx: %s", static_cast<unsigned long long>(s_Id),
-                        s_Result == NpcPlacement::Protected ? "local interaction or down" :
-                        s_Result == NpcPlacement::Missing ? "no spatial entity" : "position differed immediately after placement");
-            }
+        // Distance does not stop native locomotion. A missed frame lets the local
+        // path advance and can seed the next handoff with the wrong transform.
+        const auto s_Result = m_World.SetNpcTransform(s_Id, s_Motion.xf, s_Motion.root);
+        s_Puppet.lastPlacement = s_Result;
+        if (s_Result == NpcPlacement::Applied)
+            s_Puppet.placed = s_Motion.xf;
+        else {
+            auto& s_Count = s_Result == NpcPlacement::Protected ? m_LogCount.protectedMoves :
+                s_Result == NpcPlacement::Missing ? m_LogCount.missingMoves : m_LogCount.rejectedMoves;
+            if (++s_Count == 1)
+                Log(LogLevel::Debug, "npc", "placement blocked for %016llx: %s", static_cast<unsigned long long>(s_Id),
+                    s_Result == NpcPlacement::Protected ? "local interaction or down" :
+                    s_Result == NpcPlacement::Missing ? "no spatial entity" : "position differed immediately after placement");
         }
 
         if (p_Now - s_Puppet.lastPose < c_PoseHold && s_Puppet.pose.SampleAt(s_SenderTime, m_NpcPoseScratch)) {

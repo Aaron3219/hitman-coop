@@ -23,6 +23,7 @@
 #include "WorldScript.h"
 #include "MissionPresence.h"
 #include "MissionGraph.h"
+#include "StoryAuthority.h"
 
 #include "Glacier/EntityFactory.h"
 #include "Glacier/Enums.h"
@@ -64,8 +65,9 @@ public:
     void ReleaseRemoteVictim() override;
     void ListNpcs(std::vector<coop::NpcState>& p_Out) const override;
     bool IsStoryTalkTarget(uint64_t p_Id) const override { return m_StoryTalkTargets.contains(p_Id); }
+    bool HostDirectsStoryActor(uint64_t p_Id) const override;
     bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return m_ActiveStoryTalks.contains(p_Id); }
-    coop::NpcPlacement SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override;
+    coop::NpcPlacement SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Transform> p_Root = {}) override;
     void SetNpcPuppet(uint64_t p_Id, bool p_Puppet) override;
     bool IsLocallyPaused() const override;
     void SetPartnerPaused(bool p_Paused) override;
@@ -103,7 +105,8 @@ public:
     void OnPeerMissionEvent(const std::string& p_Name, const std::string& p_Json) override;
     void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) override;
     void OnPeerWorldState(const std::string& p_Name, const std::string& p_Data) override;
-    void BeginWorldSync(bool p_Host) override;
+    bool SharesScripts() const override { return WorldScript::Shared(); }
+    void BeginWorldSync(bool p_Host, bool p_ScriptAuthority) override;
     void EndWorldSync() override;
     void CollectWorldSnapshot(coop::WorldSnapshot& p_Out) const override;
     void ClearRemoteOutfit() override;
@@ -533,11 +536,24 @@ public:
     std::string HeldItemsTest() const;
     std::string StandInItemTest(const std::string& p_Arg);
     // Where each puppet was last put (see SetNpcTransform), for the pose hook's world pins.
+    struct MotionProbe {
+        bool enabled = false;
+        bool ran = false;
+        uint64_t id = 0;
+        double until = 0;
+        coop::Transform target {};
+        std::unordered_map<uint64_t, coop::Vec3> previous;
+    } m_StoryProbe;
+    void SampleSoloMotion(const std::vector<coop::NpcState>& p_Npcs);
+    void StopSoloMotion();
     struct NpcPin {
+        ZActor* actor = nullptr;
+        double nextLog = 0;
+        double nextStageLog = 0;
         void* animator = nullptr;
         void* innerAnimator = nullptr;
         coop::Transform xf;
-        std::optional<coop::Quat> animatedRoot;
+        std::optional<coop::Transform> animatedRoot;
         double at = -100.0;
     };
     std::unordered_map<uint64_t, NpcPin> m_NpcPins;
@@ -579,8 +595,65 @@ public:
     std::vector<StoryScene> m_StoryScenes;
     struct StoryTalk {
         ZEntityRef root, activated;
+        ZEntityRef playing, terminated;
+        const char* terminationProperty;
+        uint64_t request, scene;
+        std::vector<ZEntityRef> requiredStates;
+        uint64_t actor = 0;
+        bool blocked = false;
+        const char* blockReason = nullptr;
+        std::vector<void*> conditions;
+        uint32_t activationPin = 0;
+        ZEntityRef screenplay, button, finish, role;
+        std::vector<ZEntityRef> destinations;
+        std::vector<ZEntityRef> values;
+        StoryAuthority::Protection protection;
+        bool lambic = false;
+        bool observedActive = false;
     };
     std::vector<StoryTalk> m_StoryTalks;
+    struct DirectedActor : StoryAuthority::Actor {
+        double deadline = 0;
+        double inactiveSince = -1;
+        StoryAuthority::Report report;
+        uint32_t token = 0;
+        double nextGrant = 0, grantExpires = 0;
+        bool verifying = false;
+        double verifyUntil = 0;
+        std::vector<std::optional<bool>> before;
+        StoryAuthority::SnapshotResult result;
+        uint64_t timedOutRequest = 0;
+        ZEntityRef completedDestination;
+        mutable const char* loggedDirectReason = nullptr;
+    };
+    std::unordered_map<uint64_t, DirectedActor> m_DirectedActors;
+    std::vector<StoryAuthority::Message> m_TalkEvents;
+    double m_NextGateRefresh = 0;
+    uint32_t m_NextPress = 0;
+    uint64_t m_GateRevision = 0;
+    StoryAuthority::GateReceiver m_GateReceiver;
+    bool ScriptSharedWithPeer() const {
+        return m_PresenceSynced && WorldScript::Shared() && m_ScriptAuthority;
+    }
+    void ClearGateExpectations();
+    void UpdateTalkAuthority();
+    void ResetStoryAuthority();
+    struct GateWriter {
+        ZEntityRef entity;
+        uint32_t pin = 0;
+    };
+    struct StoryGate {
+        ZEntityRef value;
+        uintptr_t controller;
+        std::optional<bool> expected;
+        std::vector<GateWriter> writers;
+        StoryAuthority::GateCorrection correction;
+    };
+    std::unordered_map<uint64_t, StoryGate> m_StoryGates;
+    // Value leaves are passive; their write pins live on setter nodes.
+    std::unordered_map<const void*, std::vector<GateWriter>> m_ValueWriters;
+    StoryAuthority::States m_SelectedStates;
+    void UpdateStoryGates();
     struct StoryActivity {
         ZEntityRef state;
         const char* property;
@@ -589,6 +662,7 @@ public:
     std::unordered_set<uint64_t> m_StoryActors;
     std::unordered_set<uint64_t> m_StoryTalkTargets;
     std::unordered_set<uint64_t> m_ActiveStoryTalks;
+    size_t m_TalkActorsLogged = static_cast<size_t>(-1);
     double m_NextStoryActorScan = 0.0;
     void UpdateStoryActors();
     uint64_t m_SelectedStory = 0;
@@ -617,16 +691,19 @@ public:
         ZEntityRef target;
         uint32_t pin;
         bool entered;
+        bool value;
     };
     struct PresenceBinding {
         void* condition = nullptr;
         MissionPresence::Kind kind = MissionPresence::Kind::Volume;
         MissionPresence::State state;
         std::vector<PresenceInput> inputs;
+        std::optional<size_t> talk;
     };
     std::unordered_map<uint64_t, PresenceBinding> m_Presence;
     std::vector<std::pair<uint64_t, bool>> m_PendingPresence;
     bool m_PresenceSynced = false;
+    bool m_ScriptAuthority = false;
     void UpdateMissionPresence();
     struct FootprintEffects {
         void* ground = nullptr;
@@ -734,6 +811,8 @@ public:
     // Once a frame on the game thread: points the pose hook at the local 47 and the stand-in.
     void UpdatePoses();
     void RefreshNpcControl();
+    void CheckNpcMotion();
+    void EnableStoryProbe() { m_StoryProbe.enabled = true; }
     std::string BodyMoveTest(const std::string& p_Arg);
     std::string BodyProbeStart(const std::string& p_Arg);
     void SetBodyMoveMode(int p_Mode) { m_BodyMoveMode = p_Mode; }
@@ -826,8 +905,8 @@ private:
     std::vector<PoseHook::Bone> m_RemoteBones;
     // Our 47's paired move as read this frame (the session decides the pair, see VictimPair.h),
     // and the NPC the session holds as our victim: sampled, and run by our game, until the pair's end.
-    void ReadLocalPairMove();
-    void RefreshSubdueTarget(const ZHitman5* p_Player);
+    int32_t ReadLocalPairMove();
+    void RefreshSubdueTarget(const ZHitman5* p_Player, int32_t p_Movement);
     coop::PairMove m_PairMove;
     int32_t m_LastHeroMovement = -1; // logged on change
     uint64_t m_LastPairCandidate = 0;
@@ -838,7 +917,7 @@ private:
     bool m_LocalVictimFinal = false; // its poses come from the outer (final) animator, else the inner
     bool m_LocalVictimPosed = false; // a pose was captured this pair: the animator is kept
     uint64_t m_SubdueTargetId = 0;
-    double m_SubdueTargetUntil = 0.0;
+    LocalPairGates::SubdueSelection m_SubdueSelection;
     LocalPairGates::RecentCandidates m_RecentCandidates; // NPCs 47's move named lately: not driven by the partner
     double m_PairReadGrace = coop::PairTimings {}.readGrace; // the session's (LocalPairReadGrace)
     std::optional<coop::Transform> m_RemoteVictimFrame;

@@ -134,20 +134,26 @@ public:
     }
 
     std::unordered_set<uint64_t> talkTargets;
+    std::unordered_set<uint64_t> directed;
     std::unordered_set<uint64_t> activeTalks;
+    bool HostDirectsStoryActor(uint64_t p_Id) const override { return directed.contains(p_Id); }
     bool IsStoryTalkTarget(uint64_t p_Id) const override { return talkTargets.contains(p_Id); }
     bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return activeTalks.contains(p_Id); }
 
-    coop::NpcPlacement SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override {
+    coop::NpcPlacement SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Transform> p_Root = {}) override {
         if (unplaceable.count(p_Id))
             return coop::NpcPlacement::Rejected;
 
         if (auto s_It = npcs.find(p_Id); s_It != npcs.end()) {
             s_It->second.xf = p_Xf;
-            if (p_Root)
-                npcRoots[p_Id] = *p_Root;
-            else
+            if (p_Root) {
+                npcRoots[p_Id] = p_Root->rot;
+                npcRootPositions[p_Id] = p_Root->pos;
+            }
+            else {
                 npcRoots.erase(p_Id);
+                npcRootPositions.erase(p_Id);
+            }
             npcPhase[p_Id] = PhaseFromPosition(p_Id, p_Xf.pos);
             ++npcCorrections;
             return coop::NpcPlacement::Applied;
@@ -156,6 +162,7 @@ public:
     }
 
     std::unordered_map<uint64_t, coop::Quat> npcRoots;
+    std::unordered_map<uint64_t, coop::Vec3> npcRootPositions;
 
     void SetNpcPuppet(uint64_t p_Id, bool p_Puppet) override {
         if (p_Puppet)
@@ -254,7 +261,16 @@ public:
         peerEvents.push_back(p_Name + ":" + p_Json);
     }
 
+    bool shareScripts = true;
+    bool authority = false;
+    bool SharesScripts() const override { return shareScripts; }
+    void BeginWorldSync(bool, bool p_Authority) override { authority = p_Authority; }
+    void EndWorldSync() override { authority = false; }
+
+    bool talkBeforeAuthority = false;
     void OnPeerWorldEvent(const std::string& p_Name, const std::string& p_Data) override {
+        if (p_Name == "Coop_Talk" && !authority)
+            talkBeforeAuthority = true;
         peerWorldEvents.push_back(p_Name + ":" + p_Data);
     }
 

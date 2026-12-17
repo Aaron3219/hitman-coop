@@ -37,7 +37,9 @@ namespace coop {
 // 45: the story and body-sync branches used different formats under this number.
 // 46: name-based conversations and shared NPC authority with local dragging,
 //     release poses and support for the extended drag contact format.
-constexpr uint32_t kProtocolVersion = 46;
+// 47-48: development builds of story grants and NPC root offsets with the older drag format.
+// 49: negotiated story authority and NPC root offsets with the extended drag format.
+constexpr uint32_t kProtocolVersion = 49;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -46,7 +48,7 @@ constexpr size_t kMaxMessageSize = 1160; // full drag pose, torso measurements, 
 constexpr size_t kMaxStringLen = 512;
 constexpr size_t kMaxBricks = 64;
 constexpr size_t kMaxEventJson = 900;
-constexpr uint16_t kMaxNpcsPerSnapshot = 32;
+constexpr uint16_t kMaxNpcsPerSnapshot = (kMaxMessageSize - 13) / 39; // header and worst-case animated entries
 constexpr uint16_t kMaxAlerts = 160;
 // 4 bytes a bone; HITMAN's human rig has 231.
 constexpr uint16_t kMaxPoseBones = 256;
@@ -145,6 +147,7 @@ struct NpcState {
     uint8_t tension = 0; // its own alert level (EGameTension) in the lister's game; not sent
     uint32_t authority = 0;
     Quat rootRotation; // world-space rotation of the evaluated skeleton root
+    Vec3 rootOffset;   // world-space translation relative to xf.pos
 
     bool Alive() const { return (flags & NpcFlag_Alive) != 0; }
 };
@@ -180,6 +183,8 @@ struct MsgSceneInfo {
     uint32_t epoch = 0;
     SceneDesc scene;
 
+    bool shareScripts = false;
+
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);
 };
@@ -201,6 +206,8 @@ struct MsgNpcClaim {
 
 struct MsgSceneReady {
     uint32_t epoch = 0;
+
+    bool shareScripts = false;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

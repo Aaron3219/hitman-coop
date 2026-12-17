@@ -882,6 +882,49 @@ TEST(Session_StoryNpcKeepsTheGameRunningItsScene) {
     CHECK(d.clientWorld.puppets.contains(0x1001));
 }
 
+TEST(Session_ClientStoryClaimSurvivesAStallWithoutBouncingOwnership) {
+    Duo d(46);
+    constexpr uint64_t id = 0x1001;
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = { 500.f, 0.f, 500.f };
+    d.clientWorld.player.pos = { 500.f, 0.f, 500.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+
+    d.clientWorld.npcs.at(id).flags |= NpcFlag_StoryScene;
+    // Let ownerHoldTime pass so only the claim itself keeps the far actor with the client.
+    d.Step(9.05, false);
+    REQUIRE(d.hostWorld.puppets.contains(id));
+    REQUIRE(!d.clientWorld.puppets.contains(id));
+    const auto s_ChangeCount = [](const FakeWorld& w) {
+        return std::count_if(w.logLines.begin(), w.logLines.end(), [](const std::string& l) { return l.find("change hands") != std::string::npos; });
+    };
+    const auto s_Before = s_ChangeCount(d.hostWorld);
+
+    // The client's next frame is stalled for longer than a claim's wire lifetime.
+    // A lapsed claim must not let proximity take the actor just before the queued
+    // claim arrives and hands it straight back.
+    const double s_End = d.t + 2.5;
+    while (d.t < s_End) {
+        d.t += d.dt;
+        d.net->SetTime(d.t);
+        d.host.Tick(d.t, static_cast<float>(d.dt));
+    }
+    CHECK(d.hostWorld.puppets.contains(id));
+    CHECK(!d.clientWorld.puppets.contains(id));
+    CHECK(s_ChangeCount(d.hostWorld) == s_Before);
+
+    d.Step(1.0, false);
+    CHECK(d.hostWorld.puppets.contains(id));
+    CHECK(s_ChangeCount(d.hostWorld) == s_Before);
+
+    d.clientWorld.npcs.at(id).flags &= ~NpcFlag_StoryScene;
+    d.Step(12.0, false);
+    CHECK(!d.hostWorld.puppets.contains(id));
+    CHECK(d.clientWorld.puppets.contains(id));
+}
+
 TEST(Session_StoryTalkCanRunNearTheGuestAndTakesPriorityWhenAccepted) {
     Duo d(48);
     d.HostLoads(c_Miami, 3);
@@ -918,6 +961,112 @@ TEST(Session_StoryTalkCanRunNearTheGuestAndTakesPriorityWhenAccepted) {
     CHECK(d.hostWorld.puppets.contains(c_TalkNpc));
     CHECK(!d.clientWorld.puppets.contains(c_TalkNpc));
     CHECK(Distance(d.hostWorld.npcs.at(c_TalkNpc).xf.pos, d.clientWorld.npcs.at(c_TalkNpc).xf.pos) < 0.1f);
+}
+
+TEST(Session_WalkingEscortConvergesAcrossClaimAndReleaseWithLoss) {
+    Duo d(149);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.net->config = { .minLatency = 0.02, .maxLatency = 0.09, .loss = 0.05, .duplicate = 0.03 };
+    constexpr uint64_t id = 0x1001;
+    auto& host = d.hostWorld.npcs.at(id);
+    auto& guest = d.clientWorld.npcs.at(id);
+    d.hostWorld.player.pos = host.xf.pos + Vec3 { 55.f, 0.f, 0.f };
+    d.clientWorld.player.pos = host.xf.pos;
+    d.hostWorld.talkTargets.insert(id);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(4.0));
+    d.Step(3.0, false);
+    REQUIRE(d.hostWorld.puppets.contains(id));
+    d.hostWorld.directed.insert(id);
+    d.clientWorld.activeTalks.insert(id);
+    guest.flags |= NpcFlag_StoryScene;
+    d.Step(2.0, false);
+    REQUIRE(d.clientWorld.puppets.contains(id));
+    d.clientWorld.activeTalks.clear();
+    guest.flags &= ~NpcFlag_StoryScene;
+    // Walk at 1.4 m/s while the other AI attempts a divergent placement.
+    float worst = 0;
+    for (int i = 0; i < 480; ++i) {
+        host.xf.pos.x += 1.4f / 60.f;
+        if (i == 120)
+            guest.xf.pos.x += 26.f;
+        d.Step(d.dt, false);
+        REQUIRE(d.clientWorld.puppets.contains(id));
+        worst = std::max(worst, Distance(host.xf.pos, guest.xf.pos));
+    }
+    CHECK_MSG(worst < 1.f, "peak walking error %.3f m", worst);
+    d.hostWorld.directed.clear();
+    d.Step(6.0, false);
+    CHECK(d.hostWorld.puppets.contains(id));
+    CHECK(Distance(host.xf.pos, guest.xf.pos) < 0.1f);
+}
+
+TEST(Session_HostDirectedEscortIgnoresGuestClaimsAndProximity) {
+    Duo d(48);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.hostWorld.directed.insert(id);
+    d.hostWorld.talkTargets.insert(id);
+    d.clientWorld.player.pos = d.hostWorld.npcs.at(id).xf.pos;
+    d.hostWorld.player.pos = d.clientWorld.player.pos + Vec3 { 50.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.clientWorld.npcs.at(id).flags |= NpcFlag_StoryScene;
+    d.clientWorld.activeTalks.insert(id);
+    d.Step(2.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+    d.clientWorld.activeTalks.clear();
+    d.clientWorld.npcs.at(id).flags &= ~NpcFlag_StoryScene;
+    d.Step(6.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+    d.hostWorld.directed.clear();
+    d.Step(6.0, false);
+    CHECK(d.hostWorld.puppets.contains(id));
+}
+
+TEST(Session_CancelledGrantReturnsInitiallyGuestOwnedActorToGuest) {
+    Duo d(48);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.hostWorld.talkTargets.insert(id);
+    d.clientWorld.player.pos = d.hostWorld.npcs.at(id).xf.pos;
+    d.hostWorld.player.pos = d.clientWorld.player.pos + Vec3 { 50.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    REQUIRE(d.hostWorld.puppets.contains(id));
+
+    d.hostWorld.directed.insert(id);
+    d.clientWorld.activeTalks.insert(id);
+    d.Step(2.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+    CHECK(!d.hostWorld.puppets.contains(id));
+
+    d.clientWorld.activeTalks.clear();
+    d.hostWorld.directed.clear();
+    d.Step(1.0, false);
+    CHECK(d.hostWorld.puppets.contains(id));
+    CHECK(!d.clientWorld.puppets.contains(id));
+}
+
+TEST(Session_DistantPuppetsCannotRunLocalMotionForAlternateFrames) {
+    Duo d(49);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.clientWorld.player.pos = { 500.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    REQUIRE(d.clientWorld.puppets.contains(id));
+    for (int i = 0; i < 4; ++i) {
+        d.clientWorld.npcs.at(id).xf.pos.x += 26.f;
+        d.Step(0.01, false);
+        CHECK(Distance(d.clientWorld.npcs.at(id).xf.pos, d.hostWorld.npcs.at(id).xf.pos) < 0.1f);
+    }
 }
 
 // Players crossing back and forth by an NPC: it changes hands at most once in ownerHoldTime (each
@@ -1011,6 +1160,31 @@ TEST(Session_NpcRootRotationTravelsWithoutAFullPoseOrPositionChange) {
     d.Step(0.65, false);
     CHECK(AngleBetween(d.clientWorld.npcRoots.at(0x1001), s_Actor.rootRotation) < 0.004f);
     CHECK(Distance(s_At, d.clientWorld.npcs.at(0x1001).xf.pos) < 0.01f);
+}
+
+TEST(Session_VisibleRootTracksOffsetChangesAndFollowsMovementDuringSampleGaps) {
+    Duo d(54);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.hostWorld.player.pos = d.clientWorld.player.pos = FakeWorld::Center(id);
+    auto& s_Actor = d.hostWorld.npcs.at(id);
+    s_Actor.flags |= NpcFlag_AnimatedRoot;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    s_Actor.rootOffset = { -0.5f, 0.2f, 0.1f };
+    d.Step(0.65, false);
+    REQUIRE(d.clientWorld.npcRootPositions.contains(id));
+    CHECK(Distance(d.clientWorld.npcRootPositions.at(id), s_Actor.xf.pos + s_Actor.rootOffset) < 0.01f);
+    s_Actor.flags &= ~NpcFlag_AnimatedRoot;
+    s_Actor.xf.pos.x += 2.f;
+    d.Step(0.35, false);
+    REQUIRE(d.clientWorld.npcRootPositions.contains(id));
+    CHECK(Distance(d.clientWorld.npcRootPositions.at(id), s_Actor.xf.pos + s_Actor.rootOffset) < 0.01f);
+    // A stationary actor may not send another snapshot for two seconds.
+    d.Step(0.65, false);
+    CHECK(!d.clientWorld.npcRootPositions.contains(id));
 }
 
 TEST(Session_VisualFacingSurvivesMissingAnimationSamples) {
@@ -1362,6 +1536,7 @@ TEST(Session_NpcPosesReachTheOtherGame) {
     Pose s_Pose;
     s_Pose.rotations.assign(5, Quat { 0.f, 0.f, 0.f, 1.f });
     s_Pose.rotations[0] = { 0.707107f, 0.f, 0.f, 0.707107f };
+    s_Pose.rootPos = { 0.25f, 0.1f, 0.4f };
     s_Pose.rotations[2] = Quat { 0.f, 0.7071f, 0.f, 0.7071f };
     d.hostWorld.npcPoses[0x1000] = s_Pose;
     d.Start();
@@ -1373,6 +1548,8 @@ TEST(Session_NpcPosesReachTheOtherGame) {
     CHECK(std::fabs(d.clientWorld.shownNpcPoses[0x1000].rotations[2].y - 0.7071f) < 0.01f);
     REQUIRE(d.clientWorld.npcRoots.contains(0x1000));
     CHECK(AngleBetween(d.clientWorld.npcRoots.at(0x1000), Multiply(s_NpcFacing, s_Pose.rotations.front())) < 0.01f);
+    CHECK(Distance(d.clientWorld.npcRootPositions.at(0x1000),
+        d.hostWorld.npcs.at(0x1000).xf.pos + Rotate(s_NpcFacing, s_Pose.rootPos)) < 0.01f);
 }
 
 // Puppets near the partner follow closely even over a laggy, lossy link.
@@ -2512,6 +2689,77 @@ TEST(Session_WorldEventsUseTheCurrentMissionRunAndArriveInOrder) {
     d.Step(0.5);
     CHECK(d.hostWorld.peerWorldEvents.size() == 2);
     CHECK((d.clientWorld.peerWorldEvents == std::vector<std::string> { "Coop_Pin:from the current run" }));
+}
+
+TEST(Session_FirstTalkInReadyBatchSeesInitializedWorld) {
+    Duo d(48);
+    d.HostLoads(c_Miami, 0);
+    d.Start();
+    d.Step(1.0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    // Stall the host so Ready and the very first press drain in one receive pass.
+    for (int i = 0; i < 30; ++i) {
+        d.t += d.dt;
+        d.net->SetTime(d.t);
+        d.client.Tick(d.t, static_cast<float>(d.dt));
+        if (i == 3) {
+            REQUIRE(d.clientWorld.authority);
+            d.client.SendWorldEvent("Coop_Talk", "R 1 2 0 3");
+        }
+    }
+    d.host.Tick(d.t, static_cast<float>(d.dt));
+    REQUIRE(d.hostWorld.authority);
+    CHECK(!d.hostWorld.talkBeforeAuthority);
+    CHECK(std::ranges::count(d.hostWorld.peerWorldEvents, "Coop_Talk:R 1 2 0 3") == 1);
+}
+
+TEST(Session_AuthorityChangeWhileGuestLoadsCannotSplitThePeers) {
+    for (bool initial : { false, true }) {
+        Duo d(149);
+        d.hostWorld.shareScripts = initial;
+        d.HostLoads(c_Miami, 0);
+        d.Start();
+        d.Step(1.0);
+        d.hostWorld.shareScripts = !initial;
+        d.ClientLoads(c_Miami, 0, 0.f);
+        d.Step(2.0);
+        REQUIRE(d.host.Synced() && d.client.Synced());
+        CHECK(d.hostWorld.authority == !initial);
+        CHECK(d.clientWorld.authority == d.hostWorld.authority);
+    }
+}
+
+TEST(Session_AuthorityAgreedAtReadyAndRenegotiatedOnRestart) {
+    for (bool host : { false, true }) for (bool guest : { false, true }) {
+        Duo d(48);
+        d.hostWorld.shareScripts = host;
+        d.clientWorld.shareScripts = guest;
+        d.HostLoads(c_Miami, 3);
+        d.ClientLoads(c_Miami, 3, 0.f);
+        d.Start();
+        REQUIRE(d.StepUntilSynced(3.0));
+        CHECK(d.hostWorld.authority == (host && guest));
+        CHECK(d.clientWorld.authority == d.hostWorld.authority);
+        d.hostWorld.shareScripts = true;
+        d.clientWorld.shareScripts = true;
+        d.HostLoads(c_Paris, 3);
+        d.ClientLoads(c_Paris, 3, 0.f);
+        REQUIRE(d.StepUntilSynced(3.0));
+        CHECK(d.hostWorld.authority && d.clientWorld.authority);
+    }
+}
+
+TEST(Session_TalkGrantIsNotDiscardedByPresenceBurst) {
+    Duo d(48);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+    for (int i = 0; i < 350; ++i)
+        d.host.SendWorldEvent("Coop_Presence", "zone");
+    d.host.SendWorldEvent("Coop_Talk", "G 1 2 3 4");
+    d.Step(2.0);
+    CHECK(std::ranges::count(d.clientWorld.peerWorldEvents, "Coop_Talk:G 1 2 3 4") == 1);
 }
 
 TEST(Session_LiveDialogueHasItsOwnWorldEventBudget) {

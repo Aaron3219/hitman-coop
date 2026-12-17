@@ -320,6 +320,8 @@ HitmanCoop::~HitmanCoop() {
     if (m_FrameUpdateRegistered) {
         const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Delegate(this, &HitmanCoop::OnFrameUpdate);
         Globals::GameLoopManager->UnregisterFrameUpdate(s_Delegate, 1, EUpdateMode::eUpdateAlways);
+        const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Check(this, &HitmanCoop::OnMotionCheckpoint);
+        Globals::GameLoopManager->UnregisterFrameUpdate(s_Check, 0, EUpdateMode::eUpdatePlayMode);
     }
 
     std::lock_guard s_Lock(m_SessionMutex);
@@ -410,6 +412,14 @@ void HitmanCoop::Init() {
     CrashTrace::Install(m_Test.Enabled() ? m_Test.Path() + ".crash" : s_Crash, s_CrashHeader,
         m_Test.Enabled() ? m_Test.Path() + ".blackbox" : s_Dir + "HitmanCoop-blackbox-crash.txt", s_Dir + "HitmanCoop-crash.dmp", m_CrashDump);
     WriteLogHeader(s_Patches);
+    const auto s_Probe = s_Dir + "HitmanCoop-story-probe.once";
+    if (std::filesystem::is_regular_file(s_Probe, s_Error)) {
+        std::filesystem::rename(s_Probe, s_Probe + ".used", s_Error);
+        if (!s_Error) {
+            m_World.EnableStoryProbe();
+            CoopLog::Fmt(coop::LogLevel::Info, "script", "one-shot solo story and motion probe armed");
+        }
+    }
 
     // DIAGNOSTIC: [debug] actor_lifecycle = true records how the game takes actors through their
     // lifetime (ActorLifecycle.h). Off for players.
@@ -472,6 +482,7 @@ void HitmanCoop::WriteLogHeader(int p_Patches) {
     }
 
     CoopLog::Fmt(LogLevel::Info, "start", "game patches: %d of %d (%s)", p_Patches, CrashGuards::Count(), CrashGuards::Report().c_str());
+    CoopLog::Fmt(Hooks::SignalInputPin ? LogLevel::Info : LogLevel::Warn, "start", "input pin hook: %s", Hooks::SignalInputPin ? "on" : "off");
     // Without it the stand-in can't be deleted with a scene, so none is spawned (StandInRetire.h).
     CoopLog::Fmt(SceneClearHook::Installed() ? LogLevel::Info : LogLevel::Warn, "start", "scene clear hook: %s",
         SceneClearHook::Installed() ? "on" : "off (its call site wasn't found in this game build: the partner is shown by marker only)");
@@ -569,6 +580,8 @@ void HitmanCoop::OnEngineInitialized() {
     // eUpdateAlways keeps the connection alive while the game is paused or in menus.
     const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Delegate(this, &HitmanCoop::OnFrameUpdate);
     Globals::GameLoopManager->RegisterFrameUpdate(s_Delegate, 1, EUpdateMode::eUpdateAlways);
+    const ZMemberDelegate<HitmanCoop, void(const SGameUpdateEvent&)> s_Check(this, &HitmanCoop::OnMotionCheckpoint);
+    Globals::GameLoopManager->RegisterFrameUpdate(s_Check, 0, EUpdateMode::eUpdatePlayMode);
     m_FrameUpdateRegistered = true;
     m_Test.Trace("engine initialized, frame update registered");
 }
@@ -1638,6 +1651,11 @@ void HitmanCoop::ProcessCommands(double p_Now) {
     }
 }
 
+void HitmanCoop::OnMotionCheckpoint(const SGameUpdateEvent&) {
+    std::lock_guard s_Lock(m_SessionMutex);
+    m_World.CheckNpcMotion();
+}
+
 void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     std::lock_guard s_Lock(m_SessionMutex);
     PoseHook::AdvanceFrame();
@@ -2631,6 +2649,14 @@ static void NoteScriptPin(const ZEntityRef& p_Entity, uint32_t p_PinId, const ZO
 }
 
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data) {
+    if (p_PinId == WorldScript::PinId("Completed")) {
+        uint64_t s_Key = 0;
+        const bool s_Deferred = WorldScript::InterceptTalkPress(p_Entity.m_pObj, &s_Key);
+        if (s_Key)
+            CoopLog::Fmt(coop::LogLevel::Debug, "script", "talk button %016llx Completed deferred=%d", s_Key, int(s_Deferred));
+        if (s_Deferred)
+            return HookResult<bool>(HookAction::Return(), false);
+    }
     if (p_PinId == WorldScript::PinId("OnFalse") && MissionPresence::SuppressFalse(p_Entity.m_pObj))
         return HookResult<bool>(HookAction::Return(), false);
     // A partner's line replayed here starts and ends in this game's scene too (mission flags,
@@ -2645,7 +2671,18 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, u
 }
 
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalInputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data) {
-    if (WorldScript::BlocksReplay(p_Entity.m_pObj, p_PinId))
+    bool s_True = true;
+    if (p_PinId == WorldScript::PinId("SetValue") && !p_Data.IsEmpty() && p_Data.GetData()) {
+        const auto* s_Type = p_Data.GetTypeID() && p_Data.GetTypeID()->GetTypeInfo() ? p_Data.GetTypeID()->GetTypeInfo()->pszTypeName : nullptr;
+        if (s_Type && std::strcmp(s_Type, "bool") == 0)
+            s_True = *static_cast<const uint8_t*>(p_Data.GetData()) != 0;
+    }
+    const uint64_t s_Activation = WorldScript::TalkActivationInput(p_PinId, s_True) || p_PinId == WorldScript::PinId("SetValue") ?
+        WorldScript::TalkActivationKey(p_Entity.m_pObj) : 0;
+    if (s_Activation)
+        CoopLog::Fmt(coop::LogLevel::Debug, "script", "talk input %s=%d on activation %016llx", WorldScript::PinName(p_PinId).c_str(),
+            int(s_True), static_cast<unsigned long long>(s_Activation));
+    if (WorldScript::BlocksReplay(p_Entity.m_pObj, p_PinId, s_True))
         return HookResult<bool>(HookAction::Return(), false);
 
     if (WorldScript::RepeatsPeerVoice(p_Entity.m_pObj, p_PinId)) {

@@ -1,4 +1,5 @@
 #include "MissionGraph.h"
+#include "StoryAuthority.h"
 #include "MissionPresence.h"
 #include "TestFramework.h"
 #include "WorldScript.h"
@@ -8,6 +9,16 @@
 #include <thread>
 
 using namespace WorldScript;
+
+TEST(Script_PartialFactoryKeepsOnlyUniqueMatchedEndpoints) {
+    MissionGraph::Wiring w;
+    w.subEntities = {{11, false}, {22, false}, {33, false}, {44, false}, {44, false}};
+    const uint64_t live[] = {33, 99, 11, 44, 99};
+    auto slots = w.MatchedSlots(5, [&](int i) { return live[i]; });
+    CHECK((slots == std::vector<int>{2, -1, 0, -1, -1}));
+    CHECK(w.MatchedSlots(2, [](int) { return 11ull; }).empty());
+    CHECK(w.MatchedSlots(0, [](int) { return 0ull; }).empty());
+}
 
 TEST(Script_WiringSurvivesBlueprintReleaseAndFactoryReordering) {
     struct Member {
@@ -525,6 +536,375 @@ TEST(Script_ConversationCompletionFollowsTemplateForwardsToTheNativeValue) {
     CHECK(s_Graph.Values() == std::unordered_set<const void*>{ &s_Bool });
 }
 
+TEST(Story_AlternatePromptsShareOneGrantAndStaleResultsCannotFinishANewTalk) {
+    StoryAuthority::Actor s_Host, s_Client;
+    CHECK(s_Host.Begin(10, true, 0));
+    CHECK(!s_Host.Begin(11, false, 1));
+    CHECK(!s_Host.Begin(11, true, 0));
+    CHECK(s_Client.Accept(10, true, 1));
+    CHECK(!s_Client.Accept(10, true, 1));
+    CHECK(!s_Host.End(11, 1));
+    CHECK(s_Host.End(10, 1));
+    CHECK(!s_Host.Begin(11, true, 0));
+    CHECK(s_Host.Begin(11, false, 1));
+    CHECK(!s_Host.End(10, 1));
+    CHECK(s_Host.End(11, 2));
+    CHECK(s_Host.Begin(10, true, 2));
+    CHECK(s_Client.End(10, 1));
+    CHECK(s_Client.Accept(10, true, 3));
+    CHECK(!s_Client.Accept(11, false, 2));
+}
+
+TEST(Story_DecisionsAreRoleCheckedAndCannotAddressAnUnrelatedActor) {
+    using StoryAuthority::Message;
+    CHECK(Message::Parse("R 123 456 0 7", true).has_value());
+    CHECK(!Message::Parse("R 123 456 0 7", false));
+    CHECK(Message::Parse("G 123 456 1 7", false).has_value());
+    CHECK(!Message::Parse("G 123 456 1 7", true));
+    CHECK(!Message::Parse("G 123 456 1", false));
+    CHECK(!Message::Parse("R 123 456 0 0", true));
+    CHECK(!Message::Parse("D 123 456 0", true));
+    CHECK(!Message::Parse("D 123 0 2", true));
+    CHECK(!Message::Parse("C 123 456 2 trailing", false));
+    CHECK(!Message::Parse("R 123 -1 0", true));
+    CHECK(!Message::Parse("X 123 456 1", true));
+    CHECK(Message::Parse("S 123 456 3", false).has_value());
+    CHECK(!Message::Parse("S 123 456 3", true));
+    StoryAuthority::Actor s_Client;
+    CHECK(s_Client.SyncIdle(3));
+    CHECK(s_Client.serial == 3 && !s_Client.prompt);
+    CHECK(s_Client.Accept(123, true, 4));
+    CHECK(!s_Client.SyncIdle(3));
+    CHECK(s_Client.serial == 4 && s_Client.prompt == 123);
+}
+
+TEST(Story_StaleSerialRecoveryDropsThePendingPress) {
+    StoryAuthority::Actor s_Client;
+    REQUIRE(s_Client.SyncIdle(1));
+    s_Client.press = { 42, 7, 10.0, 2.f };
+    CHECK(!s_Client.SyncIdle(0)); // older resync cannot clear a live press
+    CHECK(s_Client.press.key == 42 && s_Client.press.token == 7);
+    CHECK(s_Client.SyncIdle(2)); // host rejected the stale serial as idle
+    CHECK(s_Client.serial == 2);
+    CHECK(!s_Client.press.key);
+    // The next press can be recorded immediately, before the two second press window.
+    s_Client.press = { 42, 8, 10.1, 2.f };
+    CHECK(s_Client.press.Valid(42, 8, 10.2, 2.f, true));
+}
+
+TEST(Story_MissedGrantCancellationAllowsFirstGuestRetry) {
+    StoryAuthority::Actor host, guest;
+    REQUIRE(host.Begin(10, false, 0));
+    REQUIRE(host.End(10, 1));
+    guest.press = { 10, 7, 1.0, 1.f };
+    REQUIRE(guest.ObserveIdleCancellation(1));
+    CHECK(!guest.press.key);
+    guest.press = { 11, 8, 1.1, 1.f };
+    CHECK(!guest.ObserveIdleCancellation(1));
+    CHECK(guest.press.key == 11);
+    REQUIRE(host.Begin(11, true, guest.serial));
+    REQUIRE(guest.Accept(11, true, host.serial));
+    CHECK(!guest.ObserveIdleCancellation(1));
+    CHECK(!guest.ObserveIdleCancellation(3));
+    CHECK(guest.prompt == 11 && guest.serial == 2);
+}
+
+TEST(Story_DroppedGrantRetryCanBeRegrantedWithNewSerial) {
+    StoryAuthority::Actor s_Host, s_Client;
+    REQUIRE(s_Host.Begin(10, true, 0)); // grant serial 1 is lost before the guest sees it
+    CHECK(s_Host.IsRetryOfGrant(true, 0));
+    CHECK(!s_Host.IsRetryOfGrant(true, 1));
+    CHECK(!s_Host.IsRetryOfGrant(false, 0));
+    REQUIRE(s_Host.End(10, 1));
+    REQUIRE(s_Host.Begin(11, true, s_Host.serial)); // retried press may target a sibling prompt
+    CHECK(s_Host.serial == 2);
+    CHECK(s_Client.serial == 0);
+    CHECK(s_Client.Accept(11, true, s_Host.serial));
+    CHECK(s_Client.prompt == 11 && s_Client.serial == 2);
+    CHECK(!s_Client.Accept(11, true, 2));
+}
+
+TEST(Story_LateHostResultIsAcceptedAfterReportTimeout) {
+    StoryAuthority::Actor s_Client;
+    REQUIRE(s_Client.Accept(10, true, 1));
+    REQUIRE(s_Client.End(10, 1)); // report timed out and ended the prompt
+    CHECK(s_Client.AcceptsLateResult(1));
+    CHECK(!s_Client.AcceptsLateResult(0));
+    CHECK(!s_Client.AcceptsLateResult(2));
+    REQUIRE(s_Client.Begin(11, true, 1));
+    CHECK(!s_Client.AcceptsLateResult(1)); // an active new grant rejects old results
+}
+
+TEST(Story_TalkWithoutPresenceBindingStillBlocksWhileGrantedOrAtDestination) {
+    StoryAuthority::Actor a;
+    REQUIRE(a.Begin(20, true, 0));
+    CHECK(StoryAuthority::ShouldBlockTalk(true, true, a.Blocks(20, true, false), false));
+    CHECK(!StoryAuthority::ShouldBlockTalk(true, false, a.Blocks(20, true, false), false));
+    CHECK(a.Commit(20, 1, [] { return true; }));
+    CHECK(StoryAuthority::ShouldBlockTalk(true, true, a.Blocks(21, false, true), false));
+    CHECK(!StoryAuthority::ShouldBlockTalk(true, true, a.Blocks(21, false, false), false));
+}
+
+TEST(Story_CancelAndFailedReplayReleaseDirectionButKeepSerial) {
+    StoryAuthority::Actor a;
+    REQUIRE(a.Begin(10, true, 0));
+    CHECK(a.Directs(true));
+    CHECK(a.Directs(false)); // active grant always directs
+    CHECK(a.End(10, 1));
+    CHECK(!a.Directs(true));
+    CHECK(!a.Directs(false));
+    CHECK(!a.Begin(10, true, 0));
+    REQUIRE(a.Begin(10, true, 1));
+    CHECK(!a.Commit(10, 2, [] { return false; }));
+    CHECK(!a.Directs(true));
+    CHECK(!a.Directs(false));
+    CHECK(!a.completed);
+    REQUIRE(a.Begin(10, true, 2));
+    CHECK(a.Commit(10, 3, [] { return true; }));
+    CHECK(!a.Commit(10, 3, [] { return true; }));
+    CHECK(a.Directs(true));
+    CHECK(!a.Directs(false)); // destination absent or finished, proximity can decide again
+}
+
+TEST(Story_OnlyFreshMatchingPressCanActivate) {
+    StoryAuthority::Press p { 42, 7, 10.0, 2.f };
+    CHECK(p.Valid(42, 7, 10.2, 2.f, true));
+    CHECK(!p.Valid(42, 6, 10.2, 2.f, true));
+    CHECK(!p.Valid(41, 7, 10.2, 2.f, true));
+    CHECK(!p.Valid(42, 7, 13.0, 2.f, true));
+    CHECK(!p.Valid(42, 7, 10.2, 4.f, true));
+    CHECK(!p.Valid(42, 7, 10.2, 2.f, false));
+    CHECK(!StoryAuthority::Press{}.Valid(42, 7, 0., 0.f, true));
+}
+
+TEST(Story_CommitWaitsForWholeSnapshotAndRecoversAfterLoss) {
+    StoryAuthority::GateReceiver r;
+    CHECK(!r.Take("1 0 2\nD 10 20 1\n"));
+    CHECK(r.Take("1 1 2\nstate\n") == "D 10 20 1\nstate\n");
+    CHECK(!r.Take("2 0 3\nold\n"));
+    CHECK(!r.Take("2 2 3\nend\n"));
+    CHECK(r.Take("3 0 1\nfresh\n") == "fresh\n");
+    CHECK(!r.Take("2 1 3\nlate\n"));
+    CHECK(!r.Take("4 0 0\ninvalid\n"));
+}
+
+TEST(Story_MissingReportRetriesAreBounded) {
+    StoryAuthority::Report r;
+    r.Start(true, 10.);
+    CHECK(r.Waiting(10.2));
+    CHECK(!r.Retry(10.2));
+    CHECK(r.Retry(11.));
+    CHECK(!r.Retry(11.1));
+    CHECK(!r.Waiting(14.));
+}
+
+TEST(Story_ReplicaReconcilesAReenteredStateWithoutReplayingOldDestinations) {
+    StoryAuthority::States s_States;
+    CHECK(s_States.Select(1, 10));
+    CHECK(!s_States.Select(1, 10));
+    CHECK(s_States.Select(2, 20));
+    CHECK(s_States.Select(1, 11));
+    CHECK(!s_States.Wanted(1, 10));
+    CHECK(s_States.Wanted(1, 11));
+    CHECK(s_States.Wanted(2, 20));
+    CHECK(s_States.Select(1, 10));
+    CHECK(!s_States.Wanted(1, 11));
+}
+
+TEST(Story_ActiveGrantBlocksBothAlternativesUntilCancelOrNativeProgress) {
+    StoryAuthority::Actor s_Actor;
+    REQUIRE(s_Actor.Begin(20, true, 0));
+    CHECK(s_Actor.Blocks(20, true, false));
+    CHECK(s_Actor.Blocks(21, true, false));
+    CHECK(s_Actor.Blocks(21, false, false));
+    CHECK(!s_Actor.Blocks(20, false, false));
+    CHECK(s_Actor.Blocks(20, false, false, true));
+    CHECK(s_Actor.Blocks(20, true, false, true));
+    REQUIRE(s_Actor.End(20, 1));
+    CHECK(!s_Actor.Blocks(20, false, false, true));
+    CHECK(!s_Actor.Blocks(21, false, false));
+    CHECK(s_Actor.Blocks(21, false, true));
+    CHECK(!s_Actor.Blocks(21, false, false));
+}
+
+TEST(Script_AuthorityDefersNativePressUntilGranted) {
+    int s_Request;
+    SetWatched({ { .object = &s_Request, .key = 7, .source = Source::LocalStoryActivation } });
+    CHECK(!BlocksReplay(&s_Request, PinId("SetTrue")));
+    SetTalkAuthority(true);
+    CHECK(!BlocksReplay(&s_Request, PinId("SetTrue")));
+    SetTalkResolved(&s_Request, true);
+    CHECK(BlocksReplay(&s_Request, PinId("SetTrue")));
+    CHECK(BlocksReplay(&s_Request, PinId("SetTrue")));
+    CHECK(!BlocksReplay(&s_Request, PinId("SetFalse")));
+    CHECK(TakeTalkRequests() == std::vector<uint64_t>{ 7 });
+    {
+        TalkGrant s_Grant(&s_Request);
+        CHECK(!BlocksReplay(&s_Request, PinId("SetTrue")));
+    }
+    CHECK(BlocksReplay(&s_Request, PinId("SetTrue")));
+    SetTalkAuthority(false);
+    CHECK(TakeTalkRequests().empty());
+    CHECK(!BlocksReplay(&s_Request, PinId("SetTrue")));
+    Clear();
+}
+
+TEST(Script_TalkActivationKeyOnlyNamesConversationRequests) {
+    int s_Request, s_Action;
+    SetWatched({
+        { .object = &s_Request, .key = 11, .source = Source::LocalStoryActivation },
+        { .object = &s_Action, .key = 12, .source = Source::Action }
+    });
+    CHECK(TalkActivationKey(&s_Request) == 11);
+    CHECK(TalkActivationKey(&s_Action) == 0);
+    CHECK(TalkActivationKey(nullptr) == 0);
+    Clear();
+}
+
+TEST(Script_AuthorityDefersNativeSetValuePressButNotItsReset) {
+    int s_Request;
+    SetWatched({ { .object = &s_Request, .key = 9, .source = Source::LocalStoryActivation } });
+    SetTalkAuthority(true);
+    SetTalkResolved(&s_Request, true);
+    CHECK(!BlocksReplay(&s_Request, PinId("SetValue"), false));
+    CHECK(TakeTalkRequests().empty());
+    CHECK(BlocksReplay(&s_Request, PinId("SetValue"), true));
+    CHECK(TakeTalkRequests() == std::vector<uint64_t>{ 9 });
+    SetPeerTalkBlocked(&s_Request, true);
+    CHECK(!BlocksReplay(&s_Request, PinId("SetValue"), false));
+    CHECK(BlocksReplay(&s_Request, PinId("SetValue"), true));
+    {
+        ReplayScope s_Replay;
+        CHECK(BlocksReplay(&s_Request, PinId("SetValue"), true));
+        CHECK(!BlocksReplay(&s_Request, PinId("SetValue"), false));
+    }
+    {
+        TalkGrant s_Grant(&s_Request);
+        CHECK(!BlocksReplay(&s_Request, PinId("SetValue"), true));
+    }
+    CHECK(TalkActivationInput(PinId("Activate")));
+    CHECK(TalkActivationInput(PinId("Trigger")));
+    CHECK(TalkActivationInput(PinId("Start")));
+    CHECK(TalkActivationInput(PinId("SetCurrent")));
+    CHECK(TalkActivationInput(PinId("SetValue"), true));
+    CHECK(!TalkActivationInput(PinId("SetValue"), false));
+    CHECK(!TalkActivationInput(PinId("SetFalse")));
+    Clear();
+}
+
+TEST(Script_TalkAuthorityDoesNotBlockWhenScriptSharingIsOff) {
+    int s_Request;
+    SetWatched({ { .object = &s_Request, .key = 13, .source = Source::LocalStoryActivation } });
+    SetTalkAuthority(true);
+    SetTalkResolved(&s_Request, true);
+    SetShared(false);
+    CHECK(!BlocksReplay(&s_Request, PinId("SetTrue")));
+    CHECK(TakeTalkRequests().empty());
+    SetShared(true);
+    CHECK(BlocksReplay(&s_Request, PinId("SetTrue")));
+    CHECK(TakeTalkRequests() == std::vector<uint64_t>{ 13 });
+    Clear();
+}
+
+TEST(Story_GateCorrectionIsBoundedAndStopsForAnUnwritableValue) {
+    StoryAuthority::GateCorrection s_Missing;
+    CHECK(s_Missing.Due(false, 10.0));
+    CHECK(s_Missing.Begin(10.0));
+    s_Missing.Missing();
+    CHECK(s_Missing.Failed());
+    CHECK(!s_Missing.Due(false, 100.0));
+    // A new host result may be writable where the old one was not.
+    CHECK(s_Missing.Due(true, 100.0));
+    CHECK(s_Missing.Begin(100.0));
+    CHECK(s_Missing.ApplyResult(true));
+    CHECK(!s_Missing.Failed());
+
+    StoryAuthority::GateCorrection s_Unchanged;
+    CHECK(s_Unchanged.Due(true, 0.0));
+    for (unsigned s_I = 0; s_I < 6; ++s_I) {
+        CHECK(s_Unchanged.Due(true, s_I * 0.5));
+        CHECK(s_Unchanged.Begin(s_I * 0.5) == (s_I == 0));
+        CHECK(!s_Unchanged.ApplyResult(false));
+        CHECK(s_Unchanged.Failed() == (s_I == 5));
+    }
+    CHECK(!s_Unchanged.Due(true, 100.0));
+    // A new host value resets the attempt budget.
+    CHECK(s_Unchanged.Due(false, 100.0));
+    CHECK(s_Unchanged.Begin(100.0));
+    CHECK(!s_Unchanged.Failed());
+    // Returning to the earlier controller member after a refusal re-enters.
+    s_Unchanged = {};
+    CHECK(s_Unchanged.Due(true, 200.0));
+    CHECK(s_Unchanged.Begin(200.0));
+    CHECK(!s_Unchanged.Failed());
+}
+
+TEST(Script_GrantCompletionIsSeparateFromReplayAndAudio) {
+    int s_Scene;
+    SetWatched({ { .object = &s_Scene, .key = 42, .shared = true, .source = Source::StoryScene } });
+    SetTalkAuthority(true);
+    {
+        ReplayScope s_Scope;
+        OnPin(&s_Scene, PinId("OnDone"), Value_None, 0, nullptr, false);
+    }
+    OnPin(&s_Scene, PinId("AudioDone"), Value_None, 0, nullptr, false);
+    CHECK(TakeTalkCompletions().empty());
+    OnPin(&s_Scene, PinId("OnDone"), Value_None, 0, nullptr, false);
+    const auto s_Retry = TalkCompletionCursor();
+    OnPin(&s_Scene, PinId("OnDone"), Value_None, 0, nullptr, false);
+    const auto s_Events = TakeTalkCompletions();
+    REQUIRE(s_Events.size() == 2);
+    CHECK(!s_Events[0].Matches(42, s_Retry));
+    CHECK(s_Events[0].Matches(42, s_Retry - 1));
+    CHECK(s_Events[1].Matches(42, s_Retry));
+    CHECK(!s_Events[1].Matches(43, s_Retry));
+    Clear();
+}
+
+TEST(Script_PeerTalkStopsAnotherPressOnlyForItsOwnPrompt) {
+    int s_Request, s_Other;
+    const std::vector<Watched> s_Watched {
+        { .object = &s_Request, .key = 1, .source = Source::LocalStoryActivation },
+        { .object = &s_Other, .key = 2, .source = Source::LocalStoryActivation }
+    };
+    SetWatched(s_Watched);
+    SetPeerTalkBlocked(&s_Request, true);
+    CHECK(BlocksReplay(&s_Request, PinId("SetTrue")));
+    CHECK(!BlocksReplay(&s_Request, PinId("SetFalse")));
+    CHECK(!BlocksReplay(&s_Other, PinId("SetTrue")));
+    SetPeerTalkBlocked(&s_Request, false);
+    CHECK(!BlocksReplay(&s_Request, PinId("SetTrue")));
+    SetPeerTalkBlocked(&s_Request, true);
+    SetWatched(s_Watched);
+    CHECK(!BlocksReplay(&s_Request, PinId("SetTrue")));
+    Clear();
+}
+
+TEST(Script_PromptAvailabilityTracksPlaybackTerminationAndReset) {
+    MissionPresence::State s_Prompt;
+    CHECK(s_Prompt.TakeLocal(MissionPresence::TalkBlocked(true, false, false)));
+    CHECK(!s_Prompt.TakeLocal(MissionPresence::TalkBlocked(false, true, false)));
+    CHECK(!s_Prompt.TakeLocal(MissionPresence::TalkBlocked(false, false, true)));
+    CHECK(s_Prompt.TakeLocal(MissionPresence::TalkBlocked(false, false, false)));
+    CHECK(!s_Prompt.Active());
+    CHECK(s_Prompt.SetPeer(true));
+    CHECK(!s_Prompt.TakeLocal(MissionPresence::TalkBlocked(false, false, false)));
+    CHECK(s_Prompt.SetPeer(false));
+    CHECK(!s_Prompt.Active());
+}
+
+TEST(Script_PromptStateIncludesExitsOutsideItsEnableConditions) {
+    int s_Wait, s_Active, s_Finished, s_Other;
+    std::unordered_set<const void*> s_Gates { &s_Wait };
+    const std::array<const void*, 3> s_States { &s_Wait, &s_Active, &s_Finished };
+    const std::array<const void*, 1> s_Unrelated { &s_Other };
+    MissionGraph::IncludeControllerStates(s_Gates, s_States);
+    MissionGraph::IncludeControllerStates(s_Gates, s_Unrelated);
+    CHECK(s_Gates.contains(&s_Active));
+    CHECK(s_Gates.contains(&s_Finished));
+    CHECK(!s_Gates.contains(&s_Other));
+}
+
 TEST(Script_TalkToKeepsTheRequestLocalAndSharesTheFinishedConversation) {
     int s_Activation, s_Conversation, s_Camera;
     const std::vector<Watched> s_Watched {
@@ -1016,4 +1396,226 @@ TEST(Script_EndedHeldLinesMakeRoomForNewOnes) {
     g_StillPlaying = nullptr;
     SetLineHandleReader(nullptr);
     Clear();
+}
+
+TEST(Story_GrantReceiptPreventsRetryReplacingAcceptedConversation) {
+    StoryAuthority::Actor a;
+    REQUIRE(a.Begin(10, true, 0));
+    CHECK(!a.Acknowledge(11, 1));
+    CHECK(!a.Acknowledge(10, 2));
+    CHECK(a.Acknowledge(10, 1));
+    CHECK(!a.IsRetryOfGrant(true, 0));
+    CHECK(StoryAuthority::Message::Parse("A 10 5 1", true).has_value());
+    CHECK(!StoryAuthority::Message::Parse("A 10 5 1", false));
+    CHECK(a.End(10, 1));
+    CHECK(!a.Acknowledge(10, 1));
+}
+
+TEST(Story_PresenceWriterPreservesInvertedTarget) {
+    CHECK(!StoryAuthority::WriterValue(PinId("SetFalse"), PinId("SetTrue")));
+    CHECK(StoryAuthority::WriterValue(PinId("SetTrue"), PinId("SetTrue")));
+}
+
+TEST(Story_TransientGateRefusalRecoversOnLaterSnapshot) {
+    StoryAuthority::GateCorrection gate;
+    for (int i = 0; i < 6; ++i) {
+        REQUIRE(gate.Due(true, i));
+        gate.Begin(i);
+        gate.ApplyResult(false);
+    }
+    gate.Refresh(6);
+    CHECK(!gate.Due(true, 6));
+    gate.Refresh(20);
+    CHECK(gate.Due(true, 20));
+    gate.Missing();
+    gate.Refresh(40);
+    CHECK(!gate.Due(true, 40));
+}
+
+TEST(Story_IndirectBranchesRemainScopedToTheirOwnPrompt) {
+    using namespace MissionGraph;
+    int a, b, relay, first, second, unrelated;
+    Pin start { &a, 1, Side::Output }, other { &b, 1, Side::Output };
+    Pin via { &relay, 2, Side::Input }, left { &first, 3, Side::Input }, right { &second, 3, Side::Input };
+    OutcomeGraph graph;
+    graph.Connect(start, via);
+    graph.Connect(via, via);
+    graph.Connect(via, left);
+    graph.Connect(via, right);
+    graph.Writes(left, &first);
+    graph.Writes(right, &second);
+    graph.Writes(other, &unrelated);
+    auto values = graph.ValuesFrom(start);
+    CHECK(values.size() == 2 && values.contains(&first) && values.contains(&second));
+}
+
+TEST(Story_GroupWritersCannotCorrectIndividualFlags) {
+    using namespace MissionGraph;
+    int a, b;
+    Effects group;
+    group.Add(&a);
+    CHECK(group.SingleWriter() == &a);
+    group.Add(&b);
+    CHECK(!group.SingleWriter());
+    Effects mixed;
+    mixed.Add(&a);
+    mixed.Add(nullptr); // unresolved or private sibling
+    CHECK(!mixed.SingleWriter());
+    Effects state;
+    state.Add(&b, true);
+    CHECK(!state.SingleWriter());
+}
+
+TEST(Story_OneSetterCanWriteSeveralDistinctPublicValues) {
+    using namespace MissionGraph;
+    int prompt, setter, first, second;
+    OutcomeGraph graph;
+    Pin input { &setter, PinId("SetTrue"), Side::Input };
+    graph.Connect({ &prompt, PinId("OnDone"), Side::Output }, input);
+    graph.Writes(input, &first);
+    graph.Writes(input, &second);
+    graph.Writes(input, &first);
+    const auto values = graph.PromptValues(&prompt, graph.CompletionOutputs());
+    CHECK(values.size() == 2 && values.contains(&first) && values.contains(&second));
+}
+
+TEST(Story_ConditionalPromptOutputsFollowUpstreamCompletionOnly) {
+    using namespace MissionGraph;
+    int prompt, dialogue, poll, flag, other, unrelated;
+    OutcomeGraph graph;
+    Pin done { &dialogue, PinId("OnDone"), Side::Output };
+    Pin check { &poll, PinId("Poll"), Side::Input };
+    Pin forwarded { &prompt, PinId("CustomResult"), Side::Output };
+    Pin write { &flag, PinId("SetTrue"), Side::Input };
+    graph.CompleteAt(done);
+    graph.Connect(done, check);
+    graph.Connect(check, forwarded);
+    graph.Connect(forwarded, write);
+    graph.Writes(write, &flag);
+    graph.Connect({&prompt, PinId("OnStart"), Side::Output}, {&other, 2, Side::Input});
+    graph.Writes({&other, 2, Side::Input}, &other);
+    graph.CompleteAt({&unrelated, 1, Side::Output});
+    graph.Writes({&unrelated, 1, Side::Output}, &unrelated);
+    auto reached = graph.CompletionOutputs();
+    auto values = graph.PromptValues(&prompt, reached);
+    CHECK(values.size() == 1 && values.contains(&flag));
+    CHECK(graph.PromptValues(&other, reached).empty());
+}
+
+TEST(Story_NativePressAndCompletionBelongToOneAttempt) {
+    int scene, press, activation;
+    SetWatched({ { .object = &scene, .key = 42, .source = Source::StoryScene },
+        { .object = &activation, .key = 13, .source = Source::LocalStoryActivation } });
+    BindTalkPress(&press, &activation);
+    SetTalkResolved(&activation, true);
+    CHECK(!InterceptTalkPress(&press));
+    SetTalkAuthority(true);
+    uint64_t s_Key = 0;
+    REQUIRE(InterceptTalkPress(&press, &s_Key));
+    CHECK(s_Key == 13);
+    CHECK(TakeTalkRequests() == std::vector<uint64_t>{13});
+    ArmTalk(42, 3);
+    OnPin(&scene, PinId("OnDone"), Value_None, 0, nullptr, false);
+    auto early = TakeTalkCompletions();
+    REQUIRE(early.size() == 1);
+    CHECK(!early.front().ForGrant(42, 3));
+    OnPin(&scene, PinId("OnStart"), Value_None, 0, nullptr, false);
+    OnPin(&scene, PinId("OnDone"), Value_None, 0, nullptr, false);
+    const auto done = TakeTalkCompletions();
+    REQUIRE(done.size() == 1);
+    CHECK(done.front().ForGrant(42, 3));
+    CHECK(!done.front().ForGrant(42, 4));
+    ArmTalk(42, 4);
+    ObserveTalkPlaying(42, 3);
+    OnPin(&scene, PinId("OnDone"), Value_None, 0, nullptr, false);
+    auto stale = TakeTalkCompletions();
+    REQUIRE(stale.size() == 1);
+    CHECK(!stale.front().ForGrant(42, 4));
+    ObserveTalkPlaying(42, 4);
+    OnPin(&scene, PinId("OnDone"), Value_None, 0, nullptr, false);
+    auto current = TakeTalkCompletions();
+    REQUIRE(current.size() == 1);
+    CHECK(current.front().ForGrant(42, 4));
+    Clear();
+}
+
+TEST(Story_CleanDoneAllowsIdempotentWritesAndUntakenBranches) {
+    using namespace StoryAuthority;
+    // The branch wrote an already-true flag or bypassed its public outputs.
+    CHECK(VerifyOutcome(false, true, false, true) == Outcome::Complete);
+    CHECK(VerifyOutcome(true, true, false, true) == Outcome::Failed);
+}
+
+TEST(Story_DestinationRequiresOneObservedTransitionAcrossControllers) {
+    using namespace StoryAuthority;
+    DestinationChange change;
+    change.Observe(0, true, true);
+    change.Observe(1, std::nullopt, true);
+    change.Observe(2, false, false);
+    CHECK(!change.Unique());
+    change.Observe(3, false, true);
+    CHECK(change.Unique() == 3);
+    change.Observe(4, false, true);
+    CHECK(!change.Unique());
+    DestinationChange reversed;
+    reversed.Observe(0, false, true);
+    reversed.Observe(1, true, true);
+    CHECK(reversed.Unique() == 0);
+}
+
+TEST(Story_ShortHostTalkRecoversMissedGrantExactlyOnce) {
+    using namespace StoryAuthority;
+    Actor host, client;
+    REQUIRE(host.Begin(10, false, 0));
+    // The original H was dropped. Native completion precedes the first retry.
+    REQUIRE(host.Commit(10, 1, [] { return true; }));
+    auto result = host.Result(10);
+    CHECK(result.Encode(5) == "H 10 5 1\nD 10 5 1");
+    int forks = 0;
+    for (int i = 0; i < 2; ++i) {
+        std::istringstream batch(result.Encode(5));
+        std::string line;
+        while (std::getline(batch, line)) {
+            const auto event = Message::Parse(line, false);
+            REQUIRE(event.has_value());
+            if (event->command == 'H')
+                client.Accept(event->request, false, event->serial);
+            else if (event->command == 'D')
+                client.Commit(event->request, event->serial, [&] { ++forks; return true; });
+        }
+    }
+    CHECK(forks == 1);
+    CHECK(!client.prompt && client.completed);
+    REQUIRE(host.Begin(11, false, 1));
+    result.Acknowledge(11, 2);
+    CHECK(result.Encode(5) == "H 10 5 1\nD 10 5 1");
+    result.Acknowledge(10, 1);
+    CHECK(result.Encode(5) == "D 10 5 1");
+    CHECK(!host.Commit(11, 2, [] { return false; }));
+    CHECK(host.Result(11).Encode(5) == "C 11 5 2");
+    REQUIRE(host.Begin(12, true, 2));
+    REQUIRE(host.Acknowledge(12, 3));
+    REQUIRE(host.Commit(12, 3, [] { return true; }));
+    CHECK(host.Result(12).Encode(5) == "D 12 5 3");
+}
+
+TEST(Story_CompletionWaitsForNativeCleanupAndAllowsDelayedOutcomes) {
+    using namespace StoryAuthority;
+    CHECK(VerifyOutcome(true, true, true, false) == Outcome::Waiting);
+    CHECK(VerifyOutcome(false, true, false, false) == Outcome::Waiting);
+    CHECK(VerifyOutcome(true, true, true, true) == Outcome::Failed);
+    CHECK(VerifyOutcome(false, true, true, false) == Outcome::Complete);
+    CHECK(VerifyOutcome(false, false, false, false) == Outcome::Complete);
+    CHECK(VerifyOutcome(true, false, false, true) == Outcome::Failed);
+}
+
+TEST(Story_InFlightCorrectionsSkipOnlyRelatedControllers) {
+    StoryAuthority::Protection p;
+    int a, b;
+    p.Include(&a, 42);
+    CHECK(p.Protects(&b, 42));
+    CHECK(!p.Protects(&b, 43));
+    p.Include(&a, 0);
+    CHECK(p.Protects(&a, 0));
+    CHECK(!p.Protects(&b, 0));
 }

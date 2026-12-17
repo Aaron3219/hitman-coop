@@ -125,13 +125,21 @@ TEST(Protocol_RoundTripAll) {
             s.flags = NpcFlag_Alive | NpcFlag_AnimatedRoot;
             s.authority = i + 1;
             s.rootRotation = Normalize(Quat { 0.1f, 0.2f, 0.3f, 0.9f });
+            s.rootOffset = { 0.333f, -0.812f, 1.24f };
             m.npcs.push_back(s);
         }
 
         const auto s_Bytes = Encode(m);
         CHECK(s_Bytes.size() <= kMaxMessageSize);
-        CHECK(Decode(s_Bytes, o) && o.npcs.size() == kMaxNpcsPerSnapshot && o.npcs[31].id == m.npcs[31].id);
+        CHECK(Decode(s_Bytes, o) && o.npcs.size() == kMaxNpcsPerSnapshot && o.npcs.back().id == m.npcs.back().id);
+        CHECK(Distance(o.npcs.back().rootOffset, m.npcs.back().rootOffset) < 0.001f);
         CHECK(o.npcs.back().authority == m.npcs.back().authority && AngleBetween(o.npcs.back().rootRotation, m.npcs.back().rootRotation) < 0.004f);
+        auto s_Truncated = s_Bytes;
+        s_Truncated.pop_back();
+        CHECK(!Decode(s_Truncated, o));
+        m.npcs.back().rootOffset.x = 25.f;
+        CHECK(!Decode(Encode(m), o));
+        m.npcs.back().rootOffset = {};
 
         m.npcs.push_back(m.npcs[0]); // one over the cap
         CHECK(!Decode(Encode(m), o));

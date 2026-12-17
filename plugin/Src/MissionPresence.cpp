@@ -96,6 +96,20 @@ bool MissionPresence::Register(void* p_Condition, Kind p_Kind) {
     return true;
 }
 
+// Recheck the initiating player's native enable predicates, including nested
+// conditions. Use the same IBoolCondition method as Register, with peer hooks.
+bool MissionPresence::Evaluate(void* p_Condition) noexcept {
+    if (!p_Condition)
+        return false;
+    __try {
+        const auto s_Get = reinterpret_cast<Getter>((*static_cast<void***>(p_Condition))[5]);
+        return s_Get && s_Get(p_Condition);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool MissionPresence::ReadLocal(const void* p_Condition, Kind p_Kind) {
     const auto& s_Binding = g_Bindings[static_cast<size_t>(p_Kind)];
     return s_Binding.original && s_Binding.original(p_Condition);
