@@ -47,6 +47,9 @@ jobs:
             -   name: Run plugin tests
                 run: _build/plugin/RelWithDebInfo/coop_script_tests.exe
 
+            -   name: Check offline mission discovery and log analysis
+                run: python -m unittest tools/test_mission_check.py tools/test_story_run.py
+
             -   name: Install
                 run: cmake --install _build --config RelWithDebInfo --prefix _build/install
 

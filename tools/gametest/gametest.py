@@ -37,6 +37,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -949,7 +950,11 @@ def scenario_netsim(r, ctx):
     procs = [relay]
     try:
         time.sleep(1.5)
-        host = subprocess.Popen([nettest, "host", "--relay", "127.0.0.1:47199", "--seconds", "300"], stdout=host_out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        # The local relay uses a join code. Leave the game's default host port alone.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("", 0))
+            port = str(probe.getsockname()[1])
+        host = subprocess.Popen([nettest, "host", port, "--relay", "127.0.0.1:47199", "--seconds", "300"], stdout=host_out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         procs.append(host)
 
         def host_lines():

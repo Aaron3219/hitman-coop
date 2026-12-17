@@ -137,6 +137,57 @@ On subsequent runs compare the following with the baseline.
 - Require a motion hold, checkpoint samples and release before drawing
   conclusions about the background actor.
 
+## Offline validation
+
+Build the checker with `COOP_BUILD_TESTS=ON`. It reads numeric records from
+the Python adapter and uses the same slot binding, scene key, relay, write
+and outcome traversal code as the plugin. No game or SDK process is started.
+
+```powershell
+cmake --build _build --config RelWithDebInfo --target coop_mission_check
+uv run --offline -m unittest tools/test_mission_check.py tools/test_story_run.py
+uv run --offline tools/check-mission.py _build/61abd80908fb2a.tblu _build/4f945201f83ab1.tblu _build/solo-e74eefc.log --replay
+```
+
+The last command uses locally extracted Dartmoor data. The second file
+contains the factory (TEMP), despite its extension. For another mission,
+supply the corresponding 64-bit little-endian BIN1 blueprint and factory,
+then a debug log containing the brick's `talk wiring` lines. Use
+`--brick <hex>` if the factory filename isn't its resource ID. Resource
+data and player logs stay outside version control.
+
+For a resource-only scan omit the log and supply `--talk-type` and/or
+`--lambic-type` using the relevant template resource indices from **that
+blueprint**. These indices are local to the file. For example, the cached
+Dartmoor pair above uses `--talk-type 77`. This mode checks the graph without
+requiring a prior game session. The synthetic test generates a separate
+Lambic blueprint with a two-target setter and an interrupted interaction.
+
+The adapter independently calculates prompt keys and follows authored
+state and boolean references, including arrays. Every expected target
+must occur in the C++ traversal. Missing prompt keys, missing expected
+targets, empty evidence and layout-dependent results fail the check.
+Additional inferred targets are listed separately. Relay types are inferred
+from matching input and output ports. Only direct brick members and local
+references are checked. Overrides, cross-brick links, native type reflection,
+factory lifetimes and private presentation filters still need live evidence.
+
+Use `--replay` for a single complete solo mission with button events and
+actor resolutions. It feeds the recorded press order and terminal decisions
+through two copies of the grant state machine. The host scenario drops the
+announcement and delivers the result twice. The guest scenario acknowledges
+the grant. Neither simulates native AI or decides whether a mission branch
+actually ran. The core suite separately simulates walking, ownership changes,
+packet loss and latency.
+
+For the saved protocol 48 run, 34 keys matched across 44,348 members.
+32 prompts had 34 direct prompt-target pairs. The other two call actions
+such as `NextState` or `PickupOnTarget` without identifying a single target
+flag or state. Those actions remain outside the target coverage count.
+The three tested layouts are original, reversed and reversed with an extra
+live slot. A successful offline scan cannot establish which factories
+failed to bind in the old run.
+
 ## One-shot solo diagnostic
 
 The developer can place an empty `HitmanCoop-story-probe.once` in Retail/mods

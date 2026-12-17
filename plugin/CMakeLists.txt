@@ -68,6 +68,9 @@ target_link_libraries(HitmanCoop PRIVATE
 )
 
 if (COOP_BUILD_TESTS)
+    add_executable(coop_mission_check tests/MissionCheck.cpp)
+    target_include_directories(coop_mission_check PRIVATE Src)
+
     add_executable(coop_script_tests
             ../core/tests/Main.cpp
             tests/TestMenuLayout.cpp
