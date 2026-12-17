@@ -122,6 +122,7 @@ struct Watched {
     Source source = Source::Action;
     StoryTrack storyTrack = StoryTrack::None;
     uint8_t storyStage = 0;
+    std::vector<uint32_t> missionOutputs;
 };
 
 // The level's interactions, set when a mission is ready (replaces the last list).
@@ -145,6 +146,32 @@ ValueKind KindOf(const char* p_TypeName);
 bool MightWatch(void* p_Object);
 void OnPin(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits, const char* p_TypeName, bool p_Input);
 bool BlocksReplay(void* p_Object, uint32_t p_Pin);
+// Bind only known Talk To members. Hooks can run on worker threads, so all
+// decisions that need an actor, the session or a native setter run next frame.
+struct TalkBinding {
+    uint64_t key;
+    void* root;
+    void* activation;
+    void* press;
+    void* done;
+    void* reset;
+    uint32_t pressPin = PinId("Completed");
+};
+enum class TalkSignal { Request, Done, Proceed, Success, Reset };
+struct TalkEvent { uint64_t key; TalkSignal signal; };
+void BindTalks(const std::vector<TalkBinding>& p_Bindings);
+void EnableTalks(bool p_On, bool p_Guest = false);
+bool GateTalk(void* p_Object, uint32_t p_Pin, bool p_Input, bool p_TrueValue = false);
+std::vector<TalkEvent> TakeTalks();
+class TalkGrant {
+public:
+    explicit TalkGrant(void* p_Activation);
+    ~TalkGrant();
+    TalkGrant(const TalkGrant&) = delete;
+    TalkGrant& operator=(const TalkGrant&) = delete;
+private:
+    void* m_Previous;
+};
 void StartPeerVoice(void* p_Object, bool p_Narration);
 // The voice handle the partner's replayed line got here (-1 when unknown). A line whose handle then
 // changes was started again by this game's own scene, and its outputs are this game's.
@@ -189,6 +216,7 @@ struct Fired {
     int kind = Value_None;
     uint32_t bits = 0; // the value's bytes (int32, bool, float32, uint32)
 };
+bool RequestAction(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits);
 std::string Encode(const Fired& p_Fired);
 bool Decode(const std::string& p_Text, Fired& p_Out);
 struct VoiceCue {

@@ -1,8 +1,24 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <string_view>
 
 namespace MissionPresence {
+
+// Require matching entry and exit wires from one interaction to one bool.
+// Mixing OnEntering with OnLeft would turn a partial animation into occupancy.
+constexpr unsigned OccupancyEdge(std::string_view p_From, std::string_view p_To) {
+    if (p_To == "SetTrue")
+        return p_From == "OnEntered" ? 1 : p_From == "OnEntering" ? 4 : 0;
+    if (p_To == "SetFalse")
+        return p_From == "OnLeft" ? 2 : p_From == "OnLeaving" ? 8 : 0;
+    return 0;
+}
+
+constexpr bool OccupancyPair(unsigned p_Edges) {
+    return (p_Edges & 3) == 3 || (p_Edges & 12) == 12;
+}
 
 // Each side keeps its own observation. A peer can satisfy a mission predicate while
 // the corresponding local animation or physical trigger remains idle.
@@ -12,6 +28,12 @@ struct State {
     bool sent = false;
 
     bool Active() const { return local || peer; }
+
+    // While the partner holds the native bool true it cannot tell us whether
+    // our hero also entered. Only a local edge can do that.
+    bool LocalOccupancy(bool p_Native, std::optional<bool> p_Edge) const {
+        return p_Edge.value_or(p_Native && (!peer || local));
+    }
 
     bool SetPeer(bool p_Active) {
         const bool s_Before = Active();
@@ -28,12 +50,16 @@ struct State {
     }
 };
 
-enum class Kind { Volume, Value, HeroKeyword, DelayedVolume, StoryGate, Count };
+enum class Kind { Volume, HeroKeyword, DelayedVolume, StoryGate, Count };
 
 bool Register(void* p_Condition, Kind p_Kind);
 bool ReadLocal(const void* p_Condition, Kind p_Kind);
 void RegisterOutput(const void* p_Object, const void* p_Condition);
 bool SuppressFalse(const void* p_Object);
+void RegisterOccupancy(const void* p_Source, const void* p_Value, unsigned p_Edges);
+void NoteOccupancy(const void* p_Source, unsigned p_Edge);
+bool LocalWrite(const void* p_Value, bool p_Active);
+std::optional<bool> TakeOccupancy(const void* p_Value);
 void SetPeer(const void* p_Condition, bool p_Active);
 void ClearPeers();
 void ClearScene();

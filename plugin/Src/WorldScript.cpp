@@ -25,6 +25,11 @@ std::unordered_map<uint64_t, void*> g_ByKey;
 std::atomic<uint8_t> g_Filter[8192] {};
 std::atomic<bool> g_Any { false };
 std::atomic<bool> g_Shared { true };
+std::atomic<bool> g_TalksEnabled { false };
+std::atomic<bool> g_Guest { false };
+thread_local void* t_ApprovedActivation = nullptr;
+std::unordered_map<void*, WorldScript::TalkBinding> g_Talks;
+std::vector<WorldScript::TalkEvent> g_TalkEvents;
 
 std::atomic<float> g_HeroX { 0.f }, g_HeroY { 0.f }, g_HeroZ { 0.f };
 std::atomic<void*> g_Hero { nullptr };
@@ -207,6 +212,7 @@ void WorldScript::SetWatched(std::vector<Watched> p_List) {
     std::unique_lock s_Lock(g_Mutex);
     g_ByObject.clear();
     g_ByKey.clear();
+    g_Talks.clear();
     for (auto& s_Byte : g_Filter)
         s_Byte.store(0, std::memory_order_relaxed);
 
@@ -229,6 +235,7 @@ void WorldScript::SetWatched(std::vector<Watched> p_List) {
     g_Any = !g_ByObject.empty();
     std::lock_guard s_FiredLock(g_FiredMutex);
     g_Pending.clear();
+    g_TalkEvents.clear();
     g_PinSeen.clear();
     g_PeerVoices.clear();
     g_TakenOver.clear();
@@ -238,6 +245,7 @@ void WorldScript::SetWatched(std::vector<Watched> p_List) {
 }
 
 void WorldScript::Clear() {
+    EnableTalks(false);
     SetWatched({});
     g_Hero = nullptr;
 }
@@ -286,6 +294,98 @@ bool WorldScript::MightWatch(void* p_Object) {
 
     const size_t s_Slot = Slot(p_Object);
     return (g_Filter[s_Slot >> 3].load(std::memory_order_relaxed) & (1 << (s_Slot & 7))) != 0;
+}
+
+void WorldScript::BindTalks(const std::vector<TalkBinding>& p_Bindings) {
+    std::unique_lock s_Lock(g_Mutex);
+    g_Talks.clear();
+    for (const auto& s_Binding : p_Bindings) {
+        for (auto* s_Object : { s_Binding.root, s_Binding.activation, s_Binding.press, s_Binding.done, s_Binding.reset }) {
+            if (!s_Object)
+                continue;
+            g_Talks.emplace(s_Object, s_Binding);
+            const auto s_Slot = Slot(s_Object);
+            g_Filter[s_Slot >> 3].fetch_or(static_cast<uint8_t>(1 << (s_Slot & 7)), std::memory_order_relaxed);
+        }
+    }
+}
+
+void WorldScript::EnableTalks(bool p_On, bool p_Guest) {
+    std::lock_guard s_Lock(g_FiredMutex);
+    g_TalkEvents.clear();
+    g_Guest = p_On && p_Guest;
+    g_TalksEnabled = p_On;
+}
+
+bool WorldScript::RequestAction(void* p_Object, uint32_t p_Pin, ValueKind p_Kind, uint32_t p_Bits) {
+    if (!g_Guest || !Shared() || Replaying() || !ActionCompleted(p_Pin) || p_Kind == Value_Other || p_Kind == Value_Hero)
+        return false;
+    std::shared_lock s_Watch(g_Mutex);
+    const auto s_It = g_ByObject.find(p_Object);
+    if (s_It == g_ByObject.end() || s_It->second.source != Source::Action || !s_It->second.shared ||
+        !std::ranges::contains(s_It->second.missionOutputs, p_Pin))
+        return false;
+    // Nothing has run yet. Recording this as an applied pin would make
+    // PrepareReplay discard the host's approval as a duplicate.
+    std::lock_guard s_Lock(g_FiredMutex);
+    if (g_Pending.size() < 256)
+        g_Pending.push_back({ s_It->second.key, p_Pin, p_Kind, p_Bits });
+    return true;
+}
+
+WorldScript::TalkGrant::TalkGrant(void* p_Activation) : m_Previous(t_ApprovedActivation) {
+    t_ApprovedActivation = p_Activation;
+}
+
+WorldScript::TalkGrant::~TalkGrant() {
+    t_ApprovedActivation = m_Previous;
+}
+
+bool WorldScript::GateTalk(void* p_Object, uint32_t p_Pin, bool p_Input, bool p_TrueValue) {
+    if (!g_TalksEnabled || !Shared() || !MightWatch(p_Object))
+        return false;
+    if (p_Input && p_Pin != PinId("SetTrue") && !(p_Pin == PinId("SetValue") && p_TrueValue) &&
+        p_Pin != PinId("In") && p_Pin != PinId("Reset"))
+        return false;
+    std::shared_lock s_Watch(g_Mutex);
+    const auto s_It = g_Talks.find(p_Object);
+    if (s_It == g_Talks.end())
+        return false;
+    const auto& b = s_It->second;
+    TalkSignal s_Signal;
+    if ((p_Input && p_Object == b.activation && (p_Pin == PinId("SetTrue") || (p_Pin == PinId("SetValue") && p_TrueValue))) ||
+        (!p_Input && p_Object == b.press && p_Pin == b.pressPin)) {
+        if (p_Object == t_ApprovedActivation)
+            return false;
+        s_Signal = TalkSignal::Request;
+    }
+    else if ((p_Object == b.done && (p_Input ? p_Pin == PinId("In") : p_Pin == PinId("Out02"))) ||
+        (p_Object == b.root && !p_Input && p_Pin == PinId("OnDone")))
+        s_Signal = TalkSignal::Done;
+    else if (p_Object == b.root && !p_Input && p_Pin == PinId("Proceed"))
+        s_Signal = TalkSignal::Proceed;
+    else if (p_Object == b.root && !p_Input && p_Pin == PinId("Success"))
+        s_Signal = TalkSignal::Success;
+    else if ((p_Object == b.root && p_Input && p_Pin == PinId("Reset")) ||
+        (p_Object == b.reset && (p_Input ? p_Pin == PinId("In") : p_Pin == PinId("Out01"))))
+        s_Signal = TalkSignal::Reset;
+    else
+        return false;
+    // A replay cannot initiate another conversation. A playing voice can,
+    // however, complete the local owner's conversation inside a replay scope.
+    if (Replaying() && s_Signal == TalkSignal::Request)
+        return true;
+    std::lock_guard s_Lock(g_FiredMutex);
+    if (g_TalksEnabled && g_TalkEvents.size() < 128)
+        g_TalkEvents.push_back({ b.key, s_Signal });
+    return s_Signal == TalkSignal::Request;
+}
+
+std::vector<WorldScript::TalkEvent> WorldScript::TakeTalks() {
+    std::lock_guard s_Lock(g_FiredMutex);
+    std::vector<TalkEvent> s_Result;
+    s_Result.swap(g_TalkEvents);
+    return s_Result;
 }
 
 bool WorldScript::BlocksReplay(void* p_Object, uint32_t p_Pin) {

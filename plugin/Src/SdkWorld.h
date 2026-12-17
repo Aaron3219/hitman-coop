@@ -21,6 +21,7 @@
 #include "PoseHook.h"
 #include "SceneKeys.h"
 #include "WorldScript.h"
+#include "StorySync.h"
 #include "MissionPresence.h"
 #include "MissionGraph.h"
 
@@ -65,6 +66,11 @@ public:
     void ListNpcs(std::vector<coop::NpcState>& p_Out) const override;
     bool IsStoryTalkTarget(uint64_t p_Id) const override { return m_StoryTalkTargets.contains(p_Id); }
     bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return m_ActiveStoryTalks.contains(p_Id); }
+    std::optional<uint8_t> StoryTalkOwner(uint64_t p_Id) const override {
+        if (const auto s_It = m_TalkOwners.find(p_Id); s_It != m_TalkOwners.end())
+            return s_It->second;
+        return {};
+    }
     coop::NpcPlacement SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Quat> p_Root = {}) override;
     void SetNpcPuppet(uint64_t p_Id, bool p_Puppet) override;
     bool IsLocallyPaused() const override;
@@ -578,9 +584,29 @@ public:
     };
     std::vector<StoryScene> m_StoryScenes;
     struct StoryTalk {
-        ZEntityRef root, activated;
+        uint64_t key;
+        ZEntityRef root, activated, busy;
+        bool once;
+        struct Outcome {
+            StorySync::Command command;
+            ZEntityRef value;
+            const char* property;
+            bool initial = false;
+        };
+        std::vector<Outcome> outcomes;
+        StorySync::Interaction state;
+        double pendingUntil = 0, started = 0, stopped = 0;
+        bool reported = false, hidden = false, localRunning = false;
     };
     std::vector<StoryTalk> m_StoryTalks;
+    std::unordered_map<uint64_t, size_t> m_TalkIndex;
+    std::vector<StorySync::Talk> m_IncomingTalks;
+    std::vector<StorySync::Entry> m_IncomingValues;
+    std::vector<std::pair<std::string, std::string>> m_StoryEvents;
+    double m_NextStorySnapshot = 0;
+    void UpdateTalks(bool p_Snapshot);
+    void UpdateSharedValues(bool p_Snapshot);
+    void ResetTalkSync();
     struct StoryActivity {
         ZEntityRef state;
         const char* property;
@@ -589,6 +615,7 @@ public:
     std::unordered_set<uint64_t> m_StoryActors;
     std::unordered_set<uint64_t> m_StoryTalkTargets;
     std::unordered_set<uint64_t> m_ActiveStoryTalks;
+    std::unordered_map<uint64_t, uint8_t> m_TalkOwners;
     double m_NextStoryActorScan = 0.0;
     void UpdateStoryActors();
     uint64_t m_SelectedStory = 0;
@@ -610,7 +637,17 @@ public:
         const char* property = "m_bValue";
         bool sendsValue = false;
         bool publishOnSync = false;
+        uint64_t key = 0;
+        WorldScript::Source kind = WorldScript::Source::Action;
+        std::optional<bool> published;
     };
+    std::unordered_map<uint64_t, size_t> m_SharedFlags;
+    struct MissionOutput {
+        uint32_t pin;
+        std::vector<std::pair<ZEntityRef, bool>> effects; // native value and whether it is a state
+    };
+    std::unordered_map<uint64_t, std::vector<MissionOutput>> m_MissionOutputs;
+    const MissionOutput* MissionOutputFor(const WorldScript::Fired& p_Pin) const;
     std::vector<MissionFlag> m_MissionFlags;
     double m_NextMissionFlagScan = 0.0;
     struct PresenceInput {
@@ -620,6 +657,8 @@ public:
     };
     struct PresenceBinding {
         void* condition = nullptr;
+        ZEntityRef occupancy;
+        double refreshAt = 0;
         MissionPresence::Kind kind = MissionPresence::Kind::Volume;
         MissionPresence::State state;
         std::vector<PresenceInput> inputs;
@@ -643,6 +682,7 @@ public:
         uint64_t questSpawner = 0;
         bool requested = false;
         bool restoring = false;
+        bool actionRequest = false;
     };
     std::deque<PendingMissionAction> m_PendingMissionActions;
     struct PendingVoice {
@@ -666,7 +706,8 @@ public:
     void CompletePeerQuestPickup(const PendingMissionAction& p_Action);
     bool ApplyPeerQuestItem(PendingMissionAction& p_Action);
     void UpdateScriptSync();
-    bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring = false, std::optional<uint64_t> p_VoiceSpeaker = std::nullopt);
+    bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring = false, std::optional<uint64_t> p_VoiceSpeaker = std::nullopt,
+        bool p_ActionRequest = false);
     void QueuePeerMissionAction(const std::string& p_Name, const std::string& p_Data, bool p_Restoring);
     void UpdatePeerVoices();
     void UpdatePeerMissionActions();

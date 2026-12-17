@@ -98,7 +98,7 @@ if (COOP_BUILD_TESTS)
             Src/SceneClearCode.cpp
             Src/ActorMotionCode.cpp
     )
-    target_include_directories(coop_script_tests PRIVATE Src ../core/tests)
+    target_include_directories(coop_script_tests PRIVATE Src ../core/tests ../core/include)
     # Use the same bundled ImGui as the plugin. Tests supply their own font provider.
     target_link_libraries(coop_script_tests PRIVATE ZHMModSDK)
 endif ()

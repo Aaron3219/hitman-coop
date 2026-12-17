@@ -918,6 +918,16 @@ TEST(Session_StoryTalkCanRunNearTheGuestAndTakesPriorityWhenAccepted) {
     CHECK(d.hostWorld.puppets.contains(c_TalkNpc));
     CHECK(!d.clientWorld.puppets.contains(c_TalkNpc));
     CHECK(Distance(d.hostWorld.npcs.at(c_TalkNpc).xf.pos, d.clientWorld.npcs.at(c_TalkNpc).xf.pos) < 0.1f);
+
+    // A grant resolves conflicting simulations even before a claim expires.
+    d.hostWorld.talkOwners[c_TalkNpc] = NpcOwner_Host;
+    d.Step(1.0, false);
+    CHECK(d.clientWorld.puppets.contains(c_TalkNpc));
+    d.clientWorld.activeTalks.clear();
+    d.clientWorld.npcs.at(c_TalkNpc).flags &= ~NpcFlag_StoryScene;
+    d.hostWorld.talkOwners[c_TalkNpc] = NpcOwner_Client;
+    d.Step(3.0, false);
+    CHECK(d.hostWorld.puppets.contains(c_TalkNpc));
 }
 
 // Players crossing back and forth by an NPC: it changes hands at most once in ownerHoldTime (each
@@ -2512,6 +2522,29 @@ TEST(Session_WorldEventsUseTheCurrentMissionRunAndArriveInOrder) {
     d.Step(0.5);
     CHECK(d.hostWorld.peerWorldEvents.size() == 2);
     CHECK((d.clientWorld.peerWorldEvents == std::vector<std::string> { "Coop_Pin:from the current run" }));
+}
+
+TEST(Session_StoryAuthorityChecksDirectionEpochAndPreservesBinaryValues) {
+    Duo d(47);
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(3.0));
+    const std::string s_Binary(kMaxEventJson, '\0');
+    d.client.SendWorldEvent("Coop_TalkState", "forged");
+    d.client.SendWorldEvent("Coop_StoryState", s_Binary);
+    d.host.SendWorldEvent("Coop_TalkRequest", "wrong direction");
+    d.client.SendWorldEvent("Coop_TalkRequest", "ask");
+    d.host.SendWorldEvent("Coop_TalkState", "grant");
+    d.host.SendWorldEvent("Coop_StoryState", s_Binary);
+    d.Step(0.5);
+    CHECK((d.hostWorld.peerWorldEvents == std::vector<std::string>{ "Coop_TalkRequest:ask" }));
+    CHECK((d.clientWorld.peerWorldEvents == std::vector<std::string>{ "Coop_TalkState:grant", "Coop_StoryState:" + s_Binary }));
+    d.client.SendWorldEvent("Coop_TalkRequest", "old");
+    d.HostLoads(c_Miami, 0);
+    d.ClientLoads(c_Miami, 0, 0.f);
+    REQUIRE(d.StepUntilSynced(3.0));
+    CHECK(d.hostWorld.peerWorldEvents.size() == 1);
 }
 
 TEST(Session_LiveDialogueHasItsOwnWorldEventBudget) {

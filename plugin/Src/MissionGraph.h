@@ -186,16 +186,19 @@ public:
     void CompleteAt(Pin p_Pin) { m_Origins.insert(p_Pin); }
     void Writes(Pin p_Input, const void* p_Value) { m_Writes.try_emplace(p_Input, p_Value); }
 
-    std::unordered_set<const void*> Values() const {
+    const auto& Origins() const { return m_Origins; }
+    std::unordered_set<const void*> Values() const { return ValuesFrom({ m_Origins.begin(), m_Origins.end() }); }
+
+    std::unordered_set<const void*> ValuesFrom(std::vector<Pin> s_Pending, bool p_PositiveOnly = false) const {
         std::unordered_set<const void*> s_Values;
         std::unordered_set<Pin, PinHash> s_Seen;
-        std::vector<Pin> s_Pending(m_Origins.begin(), m_Origins.end());
         while (!s_Pending.empty()) {
             const auto s_Pin = s_Pending.back();
             s_Pending.pop_back();
             if (!s_Seen.insert(s_Pin).second)
                 continue;
-            if (const auto s_Write = m_Writes.find(s_Pin); s_Write != m_Writes.end())
+            if (const auto s_Write = m_Writes.find(s_Pin); s_Write != m_Writes.end() &&
+                (!p_PositiveOnly || s_Pin.id == WorldScript::PinId("SetTrue") || s_Pin.id == WorldScript::PinId("SetCurrent")))
                 s_Values.insert(s_Write->second);
             if (const auto s_Links = m_Outgoing.find(s_Pin); s_Links != m_Outgoing.end())
                 s_Pending.insert(s_Pending.end(), s_Links->second.begin(), s_Links->second.end());
@@ -227,6 +230,15 @@ inline constexpr uint64_t c_TalkTo = 0x00C0E761C7C18EA7;
 inline constexpr uint64_t c_TalkToLambic = 0x0091B55E6C41F785;
 inline constexpr uint64_t c_TalkToActivated = 0x429E3EE9D6F947CB;
 inline constexpr uint64_t c_TalkToLambicActivated = 0x48AE16BC01D9B548;
+// Stock Talk To templates. The private "Any talk to playing" value gates
+// visibility without modifying hero range, costume or camera conditions.
+struct TalkMembers {
+    uint64_t activated, press, done, reset, busy;
+};
+inline constexpr TalkMembers c_TalkMembers { c_TalkToActivated, 0x5B7AAE69FD82AC05, 0x9CB6DB85D2379F35,
+    0x2BC202070666D3C2, 0xA07F171E7055C52A };
+inline constexpr TalkMembers c_LambicMembers { c_TalkToLambicActivated, 0x3DEE1A10F0DA29E6, 0x75037C164A789C01,
+    0x9F00083C802AE3EB, 0x083E01B7F1B1A8F6 };
 inline constexpr uint64_t c_Opportunity = 0x00F0DE6F7BD2126A;
 inline constexpr uint64_t c_OpportunityTracked = 0xEFF872E2C5A6F284;
 inline constexpr uint64_t c_OpportunityHintTracked = 0xDD12BBBB71E6B79F;

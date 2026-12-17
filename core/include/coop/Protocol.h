@@ -37,7 +37,8 @@ namespace coop {
 // 45: the story and body-sync branches used different formats under this number.
 // 46: name-based conversations and shared NPC authority with local dragging,
 //     release poses and support for the extended drag contact format.
-constexpr uint32_t kProtocolVersion = 46;
+// 47: host grants Talk To activations and publishes mission controller state.
+constexpr uint32_t kProtocolVersion = 47;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;

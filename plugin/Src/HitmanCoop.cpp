@@ -2601,9 +2601,9 @@ void HitmanCoop::OnMissionRestarted(const std::string& p_Scene) {
     }
 }
 
-static void NoteScriptPin(const ZEntityRef& p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data, bool p_Input) {
+static bool NoteScriptPin(const ZEntityRef& p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data, bool p_Input) {
     if (!WorldScript::MightWatch(p_Entity.m_pObj))
-        return;
+        return false;
 
     const bool s_HasData = !p_Data.IsEmpty();
     const char* s_Type = s_HasData && p_Data.GetTypeID() && p_Data.GetTypeID()->GetTypeInfo() ? p_Data.GetTypeID()->GetTypeInfo()->pszTypeName : nullptr;
@@ -2627,10 +2627,24 @@ static void NoteScriptPin(const ZEntityRef& p_Entity, uint32_t p_PinId, const ZO
     else if (s_Kind != WorldScript::Value_None && s_Kind != WorldScript::Value_Other && p_Data.GetData())
         std::memcpy(&s_Bits, p_Data.GetData(), sizeof(s_Bits));
 
+    if (!p_Input && WorldScript::RequestAction(p_Entity.m_pObj, p_PinId, s_Kind, s_Bits))
+        return true;
     WorldScript::OnPin(p_Entity.m_pObj, p_PinId, s_Kind, s_Bits, s_Type, p_Input);
+    return false;
 }
 
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data) {
+    if (!WorldScript::Replaying()) {
+        using WorldScript::PinId;
+        switch (p_PinId) {
+            case PinId("OnEntered"): MissionPresence::NoteOccupancy(p_Entity.m_pObj, 1); break;
+            case PinId("OnLeft"): MissionPresence::NoteOccupancy(p_Entity.m_pObj, 2); break;
+            case PinId("OnEntering"): MissionPresence::NoteOccupancy(p_Entity.m_pObj, 4); break;
+            case PinId("OnLeaving"): MissionPresence::NoteOccupancy(p_Entity.m_pObj, 8); break;
+        }
+    }
+    if (WorldScript::GateTalk(p_Entity.m_pObj, p_PinId, false))
+        return HookResult<bool>(HookAction::Return(), false);
     if (p_PinId == WorldScript::PinId("OnFalse") && MissionPresence::SuppressFalse(p_Entity.m_pObj))
         return HookResult<bool>(HookAction::Return(), false);
     // A partner's line replayed here starts and ends in this game's scene too (mission flags,
@@ -2640,12 +2654,19 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalOutputPin, ZEntityRef p_Entity, u
             return p_Hook->CallOriginal(p_Entity, p_PinId, p_Data);
         }))
         return HookResult<bool>(HookAction::Return(), *s_Dispatched);
-    NoteScriptPin(p_Entity, p_PinId, p_Data, false);
+    if (NoteScriptPin(p_Entity, p_PinId, p_Data, false))
+        return HookResult<bool>(HookAction::Return(), false);
     return HookResult<bool>(HookAction::Continue());
 }
 
 DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnSignalInputPin, ZEntityRef p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data) {
+    if (!WorldScript::Replaying() && (p_PinId == WorldScript::PinId("SetTrue") || p_PinId == WorldScript::PinId("SetFalse")) &&
+        MissionPresence::LocalWrite(p_Entity.m_pObj, p_PinId == WorldScript::PinId("SetTrue")))
+        return HookResult<bool>(HookAction::Return(), false);
     if (WorldScript::BlocksReplay(p_Entity.m_pObj, p_PinId))
+        return HookResult<bool>(HookAction::Return(), false);
+    const auto* s_Value = p_PinId == WorldScript::PinId("SetValue") && !p_Data.IsEmpty() ? p_Data.As<bool>() : nullptr;
+    if (WorldScript::GateTalk(p_Entity.m_pObj, p_PinId, true, s_Value && *s_Value))
         return HookResult<bool>(HookAction::Return(), false);
 
     if (WorldScript::RepeatsPeerVoice(p_Entity.m_pObj, p_PinId)) {

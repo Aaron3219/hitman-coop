@@ -8,6 +8,7 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -23,6 +24,9 @@ std::array<Binding, static_cast<size_t>(Kind::Count)> g_Bindings;
 std::shared_mutex g_Mutex;
 std::unordered_set<const void*> g_PeerTrue;
 std::unordered_map<const void*, const void*> g_Outputs;
+struct OccupancyWire { const void* value; unsigned edges; };
+std::unordered_map<const void*, std::vector<OccupancyWire>> g_OccupancySources;
+std::unordered_map<const void*, std::optional<bool>> g_Occupancy;
 std::atomic<bool> g_AnyPeer = false;
 
 bool PeerTrue(const void* p_Condition) {
@@ -38,7 +42,7 @@ bool Observe(const void* p_Condition) {
 }
 
 constexpr std::array<Getter, g_Bindings.size()> c_Hooks {
-    &Observe<Kind::Volume>, &Observe<Kind::Value>, &Observe<Kind::HeroKeyword>, &Observe<Kind::DelayedVolume>, &Observe<Kind::StoryGate>
+    &Observe<Kind::Volume>, &Observe<Kind::HeroKeyword>, &Observe<Kind::DelayedVolume>, &Observe<Kind::StoryGate>
 };
 
 bool Exchange(void** p_Slot, void* p_Expected, void* p_Replacement) {
@@ -114,6 +118,39 @@ bool MissionPresence::SuppressFalse(const void* p_Object) {
     return s_It != g_Outputs.end() && g_PeerTrue.contains(s_It->second);
 }
 
+void MissionPresence::RegisterOccupancy(const void* p_Source, const void* p_Value, unsigned p_Edges) {
+    std::unique_lock s_Lock(g_Mutex);
+    g_OccupancySources[p_Source].push_back({ p_Value, p_Edges });
+    g_Occupancy.try_emplace(p_Value);
+}
+
+void MissionPresence::NoteOccupancy(const void* p_Source, unsigned p_Edge) {
+    std::unique_lock s_Lock(g_Mutex);
+    if (const auto it = g_OccupancySources.find(p_Source); it != g_OccupancySources.end())
+        for (const auto& wire : it->second)
+            if (wire.edges & p_Edge)
+                g_Occupancy.at(wire.value) = (p_Edge & 5) != 0;
+}
+
+bool MissionPresence::LocalWrite(const void* p_Value, bool p_Active) {
+    if (!g_AnyPeer.load(std::memory_order_relaxed))
+        return false;
+    std::unique_lock s_Lock(g_Mutex);
+    const auto it = g_Occupancy.find(p_Value);
+    if (it == g_Occupancy.end())
+        return false;
+    it->second = p_Active;
+    return !p_Active && g_PeerTrue.contains(p_Value);
+}
+
+std::optional<bool> MissionPresence::TakeOccupancy(const void* p_Value) {
+    std::unique_lock s_Lock(g_Mutex);
+    auto& edge = g_Occupancy.at(p_Value);
+    const auto result = edge;
+    edge.reset();
+    return result;
+}
+
 void MissionPresence::SetPeer(const void* p_Condition, bool p_Active) {
     std::unique_lock s_Lock(g_Mutex);
     if (p_Active)
@@ -131,6 +168,8 @@ void MissionPresence::ClearPeers() {
 
 void MissionPresence::ClearScene() {
     std::unique_lock s_Lock(g_Mutex);
+    g_Occupancy.clear();
+    g_OccupancySources.clear();
     g_Outputs.clear();
     g_PeerTrue.clear();
     g_AnyPeer.store(false, std::memory_order_relaxed);

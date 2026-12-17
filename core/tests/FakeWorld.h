@@ -135,6 +135,12 @@ public:
 
     std::unordered_set<uint64_t> talkTargets;
     std::unordered_set<uint64_t> activeTalks;
+    std::unordered_map<uint64_t, uint8_t> talkOwners;
+    std::optional<uint8_t> StoryTalkOwner(uint64_t p_Id) const override {
+        if (talkOwners.contains(p_Id))
+            return talkOwners.at(p_Id);
+        return {};
+    }
     bool IsStoryTalkTarget(uint64_t p_Id) const override { return talkTargets.contains(p_Id); }
     bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return activeTalks.contains(p_Id); }
 

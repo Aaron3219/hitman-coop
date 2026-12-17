@@ -93,6 +93,7 @@ public:
     virtual void ListNpcs(std::vector<NpcState>& p_Out) const = 0;
     virtual bool IsStoryTalkTarget(uint64_t /*p_Id*/) const { return false; }
     virtual bool IsLocalStoryTalkActive(uint64_t /*p_Id*/) const { return false; }
+    virtual std::optional<uint8_t> StoryTalkOwner(uint64_t /*p_Id*/) const { return {}; }
     virtual NpcPlacement SetNpcTransform(uint64_t p_Id, const Transform& p_Xf, std::optional<Quat> p_Root = {}) = 0;
     virtual void KillNpc(uint64_t p_Id) = 0;
     // False while the actor is unavailable or the engine has yet to apply the result.
@@ -492,7 +493,7 @@ private:
         }
     };
     bool Admit(RateGate& p_Gate, double p_Now, double p_PerSecond, double p_Burst);
-    RateGate m_ChatGate, m_MarkGate, m_EventGate, m_WorldEventGate, m_VoiceGate;
+    RateGate m_ChatGate, m_MarkGate, m_EventGate, m_WorldEventGate, m_VoiceGate, m_TalkGate, m_StoryStateGate;
     uint32_t m_FloodDropped = 0;
     double m_FloodToldAt = -100.0;
 

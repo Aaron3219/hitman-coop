@@ -1164,6 +1164,13 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
 
             if (s_Event.epoch) {
                 if (s_Event.epoch == m_Epoch && IsSynced()) {
+                    const bool s_Request = s_Event.name == "Coop_TalkRequest" || s_Event.name == "Coop_ActionRequest";
+                    if (s_Request || s_Event.name == "Coop_TalkState" || s_Event.name == "Coop_StoryState") {
+                        auto& s_Gate = s_Event.name == "Coop_StoryState" ? m_StoryStateGate : m_TalkGate;
+                        if (s_Request == (m_Role == SessionRole::Host) && Admit(s_Gate, p_Now, 32.0, 128.0))
+                            m_World.OnPeerWorldEvent(s_Event.name, s_Event.json);
+                        break;
+                    }
                     const bool s_Allowed = s_Event.name == "Coop_Voice"
                         ? Admit(m_VoiceGate, p_Now, 24.0, 64.0)
                         : Admit(m_WorldEventGate, p_Now, 60.0, 256.0);
@@ -2396,6 +2403,12 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     continue;
                 }
 
+                // A mission grant is known before the initiator's first NPC claim.
+                // It also supersedes any outstanding claim from a previous scene.
+                if (const auto s_Grant = m_World.StoryTalkOwner(s_Npc.id)) {
+                    s_ChangeOwner(*s_Grant);
+                    continue;
+                }
                 const uint8_t s_Owner = OwnerOf(s_Npc.id);
                 const bool s_HostScene = (s_Npc.flags & NpcFlag_StoryScene) != 0;
                 const auto s_ClientClaim = m_ClientStoryClaims.find(s_Npc.id);

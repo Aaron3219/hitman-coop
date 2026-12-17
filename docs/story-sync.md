@@ -1,10 +1,37 @@
 # Story sync validation
 
-Use the same protocol 46 build on both PCs. The story and body sync
+Use the same protocol 47 build on both PCs with `scripted_actions` enabled. The story and body sync
 branches used protocol 45 for different formats. Earlier voice test
 builds also reused protocol numbers 41-44.
 
-## What changed
+## Host authority in protocol 47
+
+The host arbitrates stock Talk To and Talk To Lambic interactions by scene
+placement and revision. The first accepted request reserves the NPC. The
+initiator runs the native scene and the existing voice channel carries the
+lines. The other player receives the completion output. The host checks the
+initiator and revision before accepting that output. An abort releases the
+reservation. A repeatable option can become available again after a reset.
+
+The scanner follows the completion wiring to the underlying values and
+controller states. This lets several prompts lead to the same transition
+even through different setters. The private busy flag hides the prompt on
+each machine. Shared action outputs with a known positive mission effect
+and a replayable non-player payload also go through the host. Actions with
+private presentation, unknown wiring or a hero reference retain their
+existing handling. The host accepts requests for permanent progress flags
+from local interactions, but guests cannot write arbitrary controller states.
+
+The host samples shared values every 100 ms and sends changes on the ordered
+mission channel. Every five seconds, and on joining, it sends the current
+values and changed talk revisions. Peers compare live properties before
+applying a setter. A snapshot never starts a conversation. Inactive state
+members have no independent setter, so only the current member is sent.
+An unresolved template or a mismatched scene key can limit coverage. If a
+blueprint bypasses the pin hooks, the activation poll can catch a request
+only after native dispatch has begun.
+
+## Earlier changes
 
 Generated conversation members can have different IDs across content builds.
 On Dartmoor the scene scan found names for **0 of 857** dialogue placements
@@ -41,7 +68,7 @@ These are discovery counts. They do not measure agreement between players.
 | Paris | 0/63 | 1,120 | 14 | 1.67 s |
 | Sapienza | 1/312 | 1,240 | 9 | 1.72 s |
 
-## Open checks for protocol 46
+## Earlier observations to retest
 
 1. **Progress and repeats.** In the paired run, a butler line played again
    about five seconds later. Four more lines restarted in order on the other
@@ -72,6 +99,13 @@ for comparison. See [BUILDING.md](../BUILDING.md) for cue diagnostics.
   the butler while the host stays within earshot. Follow the butler through
   the next objective change. Compare prompts, speech, location and arrival
   on both PCs. Let each conversation finish without skipping.
+- Repeat with both players pressing at once, then with the host initiating.
+  Check that only one player receives the grant and the other loses the
+  prompt. Check the alternative introductions to the same escort, then
+  verify that later questions remain available. Interrupt a conversation,
+  retry it, and reconnect after a completed one. No line should restart on
+  receipt of a snapshot. Check the `script` log for the placement key,
+  revision and phase (0 ready, 1 host, 2 guest, 3 used).
 - In Dubai, follow the same mission story on both PCs through an NPC escort
   and the next objective. Restart once and repeat with the other player
   initiating. Check that the NPC reaches the same place and the objective

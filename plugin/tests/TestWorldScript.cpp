@@ -2,6 +2,7 @@
 #include "MissionPresence.h"
 #include "TestFramework.h"
 #include "WorldScript.h"
+#include "StorySync.h"
 
 #include <chrono>
 #include <functional>
@@ -112,6 +113,9 @@ TEST(Script_FocusedInteractionsKeepTheLocalHeroAndCamera) {
     });
     const ReplayScope s_Replay;
     CHECK(BlocksReplay(&s_Terminal, PinId("EnterSafeZone")));
+    CHECK(BlocksReplay(&s_Terminal, PinId("EnterSafeZoneNoAnim")));
+    CHECK(BlocksReplay(&s_Terminal, PinId("Teleport")));
+    CHECK(BlocksReplay(&s_Terminal, PinId("TeleportTo")));
     CHECK(BlocksReplay(&s_Camera, PinId("OverrideCamera")));
     CHECK(!BlocksReplay(&s_Progress, PinId("SetTrue")));
     CHECK(Restorable({ 3, PinId("OnTrue") }));
@@ -140,6 +144,38 @@ TEST(Script_AnActionThatStartsHeroPlaybackThroughARelayStaysLocal) {
         CHECK(!BlocksReplay(&s_WorldAnimation, PinId("Start")));
     }
     Clear();
+}
+
+TEST(Script_PresenceRecognizesPairedFocusAndRoleplayOccupancy) {
+    using namespace MissionPresence;
+    const auto entered = OccupancyEdge("OnEntered", "SetTrue");
+    const auto left = OccupancyEdge("OnLeft", "SetFalse");
+    const auto entering = OccupancyEdge("OnEntering", "SetTrue");
+    const auto leaving = OccupancyEdge("OnLeaving", "SetFalse");
+    CHECK(OccupancyPair(entered | left));
+    CHECK(OccupancyPair(entering | leaving));
+    CHECK(!OccupancyPair(entered | leaving));
+    CHECK(!OccupancyPair(entering | left));
+    CHECK(!OccupancyEdge("OnEntering", "BlendIn"));
+    CHECK(!OccupancyEdge("OnLeft", "Poll"));
+}
+
+TEST(Script_PresenceRemoteOccupancyDoesNotEchoOrReleaseTheOtherPlayer) {
+    MissionPresence::State seat;
+    CHECK(seat.SetPeer(true));
+    CHECK(!seat.TakeLocal(seat.LocalOccupancy(true, std::nullopt)));
+    CHECK(seat.SetPeer(false));
+    CHECK(!seat.Active());
+    CHECK(seat.SetPeer(true));
+    CHECK(seat.TakeLocal(seat.LocalOccupancy(true, true)));
+    CHECK(!seat.SetPeer(false));
+    CHECK(seat.Active());
+    CHECK(!seat.SetPeer(true));
+    CHECK(seat.TakeLocal(seat.LocalOccupancy(true, false)));
+    CHECK(seat.Active());
+    CHECK(!seat.TakeLocal(seat.LocalOccupancy(true, std::nullopt)));
+    CHECK(seat.SetPeer(false));
+    CHECK(!seat.Active());
 }
 
 TEST(Script_PresenceRemainsSatisfiedAsEitherPlayerEntersAndLeaves) {
@@ -525,7 +561,178 @@ TEST(Script_ConversationCompletionFollowsTemplateForwardsToTheNativeValue) {
     CHECK(s_Graph.Values() == std::unordered_set<const void*>{ &s_Bool });
 }
 
-TEST(Script_TalkToKeepsTheRequestLocalAndSharesTheFinishedConversation) {
+TEST(Script_OnlyTheHostGrantReleasesTheRequestedActivation) {
+    int s_Root, s_Press, s_Activated, s_Done, s_Reset, s_Unrelated;
+    SetWatched({
+        { .object = &s_Root, .key = 1, .shared = true, .source = Source::StoryScene },
+        { .object = &s_Activated, .key = 2, .source = Source::LocalStoryActivation }
+    });
+    BindTalks({ { 1, &s_Root, &s_Activated, &s_Press, &s_Done, &s_Reset } });
+    CHECK(!GateTalk(&s_Activated, PinId("SetTrue"), true));
+    EnableTalks(true, true);
+    CHECK(GateTalk(&s_Press, PinId("Completed"), false));
+    CHECK(GateTalk(&s_Activated, PinId("SetTrue"), true));
+    CHECK(GateTalk(&s_Activated, PinId("SetValue"), true, true));
+    CHECK(!GateTalk(&s_Activated, PinId("SetValue"), true, false));
+    CHECK(!GateTalk(&s_Activated, PinId("SetFalse"), true));
+    CHECK(!GateTalk(&s_Unrelated, PinId("SetTrue"), true));
+    {
+        const TalkGrant s_Only(&s_Activated);
+        CHECK(!GateTalk(&s_Activated, PinId("SetTrue"), true));
+    }
+    {
+        const ReplayScope s_Replay;
+        CHECK(GateTalk(&s_Press, PinId("Completed"), false));
+    }
+    const auto s_Requests = TakeTalks();
+    REQUIRE(s_Requests.size() == 3);
+    for (const auto& s_Event : s_Requests)
+        CHECK(s_Event.key == 1 && s_Event.signal == TalkSignal::Request);
+    CHECK(!GateTalk(&s_Done, PinId("Out02"), false));
+    CHECK(!GateTalk(&s_Reset, PinId("In"), true));
+    const auto s_Finished = TakeTalks();
+    REQUIRE(s_Finished.size() == 2);
+    CHECK(s_Finished[0].signal == TalkSignal::Done && s_Finished[1].signal == TalkSignal::Reset);
+    SetShared(false);
+    CHECK(!GateTalk(&s_Press, PinId("Completed"), false));
+    SetShared(true);
+    Clear();
+    CHECK(!GateTalk(&s_Press, PinId("Completed"), false));
+}
+
+TEST(Script_ConcurrentRequestsHaveOneOwnerAndOldFinishesCannotConsumeANewAttempt) {
+    using namespace StorySync;
+    for (auto s_First : { Phase::Guest, Phase::Host }) {
+        const auto s_Other = s_First == Phase::Guest ? Phase::Host : Phase::Guest;
+        Interaction s_Host, s_Replica;
+        CHECK(s_Host.Grant(s_First, 0));
+        CHECK(!s_Host.Grant(s_Other, 0));
+        CHECK(!s_Host.Finish(s_Other, 1, true));
+        const Talk s_Grant { 42, s_Host.revision, s_Host.phase };
+        CHECK(s_Replica.Apply(s_Grant));
+        CHECK(!s_Replica.Apply(s_Grant));
+        REQUIRE(s_Host.Finish(s_First, 1, false));
+        CHECK(!s_Host.Grant(s_Other, 0));
+        CHECK(s_Host.Grant(s_Other, 2));
+        CHECK(!s_Host.Finish(s_Other, 1, true));
+        CHECK(s_Host.Finish(s_Other, 3, true));
+        CHECK(!s_Host.Finish(s_Other, 3, true));
+        CHECK(!s_Host.Grant(s_First, 4));
+        const Talk s_Snapshot { 42, s_Host.revision, s_Host.phase };
+        CHECK(s_Replica.Apply(s_Snapshot));
+        CHECK(!s_Replica.Apply(s_Grant));
+        CHECK(s_Replica.phase == Phase::Used && s_Snapshot.command == Command::None);
+    }
+}
+
+TEST(Script_StateReconciliationIsIdempotentAndDoesNotReplayVoiceOrInactiveStages) {
+    using namespace StorySync;
+    CHECK(Sample(Source::MissionValue, false) == Value::False);
+    CHECK(!Sample(Source::StoryState, false));
+    CHECK(!Sample(Source::ProgressFlag, false));
+    CHECK(!Sample(Source::Conversation, true));
+    CHECK(!Sample(Source::Action, true));
+    CHECK(Correction(Source::MissionValue, true, Value::False) == PinId("SetFalse"));
+    CHECK(Correction(Source::MissionValue, false, Value::False) == 0);
+    CHECK(Correction(Source::StoryState, false, Value::Current) == PinId("SetCurrent"));
+    CHECK(Correction(Source::StoryState, true, Value::Current) == 0);
+    CHECK(Correction(Source::StoryState, false, Value::True) == 0);
+    CHECK(Correction(Source::StoryReveal, false, Value::Revealed) == PinId("Unlock"));
+    CHECK(Correction(Source::ProgressFlag, false, Value::Completed) == PinId("SetTrue"));
+    CHECK(Correction(Source::ProgressFlag, std::nullopt, Value::Completed) == 0);
+    CHECK(Correction(Source::LocalStoryActivation, false, Value::True) == 0);
+    CHECK(Correction(Source::Conversation, false, Value::True) == 0);
+    Interaction s_Alias;
+    CHECK(s_Alias.SetConsumed(true));
+    CHECK(!s_Alias.Grant(Phase::Host, 1));
+    CHECK(!s_Alias.SetConsumed(true));
+    CHECK(s_Alias.SetConsumed(false));
+    CHECK(!s_Alias.Grant(Phase::Guest, 0));
+    CHECK(s_Alias.Grant(Phase::Guest, 2));
+    CHECK(!s_Alias.SetConsumed(true));
+}
+
+TEST(Script_StoryPacketsRejectBadDirectionsAndPartialOrOversizeSnapshots) {
+    using namespace StorySync;
+    const auto s_Request = StorySync::Encode(Talk { 23, 11, Phase::Ready, Command::Request });
+    const auto s_State = StorySync::Encode(Talk { 23, 12, Phase::Guest });
+    CHECK(StorySync::Decode(s_Request, true).has_value());
+    CHECK(!StorySync::Decode(s_Request, false));
+    CHECK(!StorySync::Decode(s_State, true));
+    CHECK(StorySync::Decode(s_State, false)->revision == 12);
+    CHECK(!StorySync::Decode(s_State + "x", false));
+    CHECK(!StorySync::Decode(s_State.substr(1), false));
+    CHECK(!StorySync::Decode(StorySync::Encode(Talk { 0, 0, Phase::Ready }), false));
+    std::vector<Entry> s_Entries(c_EntriesPerPacket, Entry { 77, Value::Current });
+    s_Entries.front() = { 0xA12300456789ABCD, Value::False };
+    const auto s_Packet = EncodeValues(s_Entries);
+    CHECK(s_Packet.size() <= coop::kMaxEventJson);
+    const auto s_Back = DecodeValues(s_Packet);
+    REQUIRE(s_Back.size() == s_Entries.size());
+    CHECK(s_Back.front().key == s_Entries.front().key && s_Back.front().value == Value::False);
+    CHECK(s_Back.back().value == Value::Current);
+    CHECK(DecodeValues(s_Packet.substr(1)).empty());
+    CHECK(DecodeValues(s_Packet + s_Packet).empty());
+    auto s_Invalid = s_Packet;
+    s_Invalid.back() = 99;
+    CHECK(DecodeValues(s_Invalid).empty());
+    s_Entries.push_back({ 44, Value::True });
+    CHECK(EncodeValues(s_Entries).empty());
+}
+
+TEST(Script_EquivalentPromptsResolveTheSameControllerThroughDifferentSetters) {
+    using namespace MissionGraph;
+    int a, b, c, proxy1, proxy2, stage, later, scratch;
+    const Pin s_A { &a, PinId("OnDone"), Side::Output }, s_B { &b, PinId("OnDone"), Side::Output };
+    const Pin s_C { &c, PinId("Success"), Side::Output };
+    const Pin s_One { &proxy1, PinId("SetTrue"), Side::Input }, s_Two { &proxy2, PinId("SetTrue"), Side::Input };
+    const Pin s_Reset { &scratch, PinId("SetFalse"), Side::Input }, s_Next { &later, PinId("SetCurrent"), Side::Input };
+    OutcomeGraph g;
+    g.Connect(s_A, s_One);
+    g.Connect(s_B, s_Two);
+    g.Connect(s_B, s_Reset);
+    g.Connect(s_C, s_Next);
+    g.Writes(s_One, &stage);
+    g.Writes(s_Two, &stage);
+    g.Writes(s_Reset, &scratch);
+    g.Writes(s_Next, &later);
+    CHECK(g.ValuesFrom({ s_A }, true) == g.ValuesFrom({ s_B }, true));
+    CHECK(g.ValuesFrom({ s_B }, true).contains(&stage));
+    CHECK(!g.ValuesFrom({ s_C }, true).contains(&stage));
+    CHECK(g.ValuesFrom({ s_B }).contains(&scratch));
+    CHECK(StorySync::SameTarget(&a, &a, &proxy1, &proxy2));
+    CHECK(!StorySync::SameTarget(&a, &b, &proxy1, &proxy1));
+    CHECK(StorySync::SameTarget(nullptr, nullptr, &proxy1, &proxy1));
+    CHECK(!StorySync::SameTarget(nullptr, nullptr, nullptr, nullptr));
+}
+
+TEST(Script_GuestDefersOnlyMissionOutputsAndCanApplyTheApprovalOnce) {
+    int a, b;
+    SetWatched({
+        { .object = &a, .key = 7, .shared = true, .missionOutputs = { PinId("Completed") } },
+        { .object = &b, .key = 8, .missionOutputs = { PinId("Completed") } }
+    });
+    EnableTalks(true, true);
+    CHECK(RequestAction(&a, PinId("Completed"), Value_None, 0));
+    CHECK(!RequestAction(&a, PinId("Activated"), Value_None, 0));
+    CHECK(!RequestAction(&b, PinId("Completed"), Value_None, 0));
+    std::vector<Fired> s_Pending;
+    REQUIRE(Take(s_Pending) && s_Pending.size() == 1);
+    std::string s_Name;
+    uint32_t s_Pin;
+    CHECK(PrepareReplay(s_Pending[0], s_Name, s_Pin) == Replay::Output);
+    {
+        const ReplayScope s_Replay;
+        CHECK(!RequestAction(&a, PinId("Completed"), Value_None, 0));
+        CommitReplay(s_Pending[0]);
+    }
+    CHECK(PrepareReplay(s_Pending[0], s_Name, s_Pin) == Replay::Skip);
+    EnableTalks(true, false);
+    CHECK(!RequestAction(&a, PinId("Completed"), Value_None, 0));
+    Clear();
+}
+
+TEST(Script_UnmanagedTalkToKeepsTheRequestLocalAndSharesTheFinishedConversation) {
     int s_Activation, s_Conversation, s_Camera;
     const std::vector<Watched> s_Watched {
         { .object = &s_Activation, .key = 1, .source = Source::LocalStoryActivation },
