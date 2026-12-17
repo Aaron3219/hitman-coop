@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "_dist" / "drag-test"
 BOT = DATA / "DragTest.exe"
 TAPE = DATA / "real30.bin"
-PAIRED = DATA / "paired44.bin"
+PAIRED = DATA / "paired45.bin"
 SHA = "00f54dffa7e7872c41a92a5d1dd1b96ccae6aaf4f7e7214c56b1beab39e8c2a9"
 XYZ = r"\(([-.\d]+), ([-.\d]+), ([-.\d]+)\)"
 
@@ -165,10 +165,11 @@ def record(bot, command, botlog, actor, name):
         if bot.poll() is not None or "CAPTURE ERROR" in log:
             raise RuntimeError("Aufnahme zu kurz oder unterbrochen. Bitte erneut aufnehmen.")
         if "CAPTURE START" in log and not started:
-            print("Griff erkannt. Aufnahme läuft.")
+            print("Nativer Griffpunkt erkannt. Aufnahme läuft." if "CAPTURE START NATIVE" in log else
+                  "Hand und Körperteil erkannt. Aufnahme mit berechnetem Griffpunkt läuft.")
             started = True
         if log.count("WAITING FOR CONTACT") > 150 and not started:
-            raise RuntimeError("Keine gemessenen Griffdaten vom Spiel. Bitte Mod und Körper prüfen.")
+            raise RuntimeError("Kein gemeinsamer Griffpunkt vom Spiel. Bitte Mod und Körper prüfen.")
         return re.search(r"CAPTURED (\d+) ([\d.]+)", log)
 
     result = wait(finished, 120, "Keine vollständige Aufnahme des gewählten Körpers.")
@@ -200,7 +201,8 @@ def monitor(channel, bot, seconds, report):
                 out.flush()
                 m = re.search(r"drag residual ([0-9.]+) cm, ([0-9.]+) deg", line)
                 if m:
-                    label = ("Abstand Handgriff zum Körperteil" if "arm grip" in line else
+                    label = ("Abstand zum nativen Griffpunkt" if "native anchor" in line else
+                             "Abstand Handgriff zum Körperteil" if "arm grip" in line else
                              "Knöchel zum Fingergriff" if "finger gap" in line else "Abweichung vom aufgenommenen Griff")
                     gaps.setdefault(label, []).append(float(m[1]))
                     print(f"{label} {m[1]} cm, {m[2]}°")
@@ -218,8 +220,9 @@ def run(args):
         if hashlib.sha256(TAPE.read_bytes()).hexdigest() != SHA:
             raise RuntimeError("Die Referenzaufnahme ist beschädigt.")
         subprocess.run([BOT, "--check-drag"], cwd=DATA, check=True, stdout=subprocess.DEVNULL, timeout=10)
-    if not args.record and (not args.check or PAIRED.exists()):
-        if subprocess.run([BOT, "--check-paired", PAIRED.name], cwd=DATA, timeout=10).returncode:
+    clip = PAIRED if PAIRED.exists() else DATA / "paired44.bin"
+    if not args.record and (not args.check or clip.exists()):
+        if subprocess.run([BOT, "--check-paired", clip.name], cwd=DATA, timeout=10).returncode:
             raise RuntimeError("Griffaufnahme fehlt oder ist ungültig. Bitte zuerst mit -Record starten.")
     channel = Channel(args.game)
     actor, name, _ = channel.identify()
@@ -258,11 +261,13 @@ def run(args):
                 raise RuntimeError("Bot beendet. " + (details[-1] if details else str(bot.returncode)))
             state = channel.read()
             return state.get("synced") and state.get("partnerSpawned")
-        wait(synced, 35, "Bot konnte nicht synchronisieren. Die Mod muss Protokoll 44 verwenden.")
+        wait(synced, 35, "Bot konnte nicht synchronisieren. Die Mod muss Protokoll 45 verwenden.")
         if args.record:
             record(bot, command, botlog, actor, name)
             return
-        send(command, "paired")
+        if clip != PAIRED:
+            print("Vorhandene Aufnahme ohne nativen Griffpunkt wird verwendet.")
+        send(command, "paired" if clip == PAIRED else "paired44")
         wait(lambda: "PAIRED READY" in botlog.read_text(errors="replace"), 5, "Griffaufnahme nicht geladen.")
         print("Bot verbunden. Körper wird vor dir platziert. Bitte kurz stehen bleiben.")
         send(command, "stage " + actor)

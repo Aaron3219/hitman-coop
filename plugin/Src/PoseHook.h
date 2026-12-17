@@ -86,7 +86,6 @@ bool WatchedPose(void* p_Animator, const coop::Transform& p_Frame, std::vector<B
 // The outer animator publishes the blended result, including ragdoll and paired animation.
 // The Morpheme hook alone sees the pose before those systems have run.
 void* BodyAnimator(const void* p_Character);
-bool PlayingBody(const void* p_Character);
 void WatchAvatar(void* p_Animator);
 void WatchBody(void* p_Animator);
 void AdvanceFrame();
@@ -99,9 +98,12 @@ bool TakeLooseBodyPose(void* p_Animator, const coop::Vec3& p_Near, uint64_t& p_L
 // Copy the evaluated local pose. With no expected count, copy the complete rig
 // only if it fits p_Copy. Otherwise require a match and copy the requested prefix.
 size_t LinkedBodyPose(const void* p_Geometry, size_t p_Count, Bone* p_Out, size_t p_Copy) noexcept;
-// A pose already expressed in the rendered model's space needs no world pin.
+// A world hip is resolved against the actual model frame in the final
+// pose job. Only loose bodies accept a local pose for the drag handoff.
+enum class BodyPoseMode { Root, FadingRoot, Loose, Container };
 void SetBodyPose(void* p_Animator, const std::optional<coop::Transform>& p_Frame, const std::vector<Bone>& p_Pose,
-    bool p_Release = false, std::optional<coop::BodyPlacement> p_Placement = {}, bool p_Dragging = false);
+    BodyPoseMode p_Mode = BodyPoseMode::Root, std::optional<coop::BodyPlacement> p_Placement = {},
+    const coop::Pose* p_From = nullptr);
 std::optional<coop::BodyPlacement> TakeEvaluatedPlacement(void* p_Animator);
 void ClearBodyPose(void* p_Animator);
 void ClearBodyPoses();

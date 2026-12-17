@@ -563,11 +563,7 @@ private:
     PoseBuffer m_RemotePose;
     std::optional<double> m_RemotePlaybackTime;
     std::optional<Transform> m_RemotePairedFrame;
-    std::optional<Transform> m_RemoteGripFrame;
-    Vec3 m_RemoteGripOffset;
-    double m_RemoteGripAt = -100.0;
     Transform m_LocalAvatarFrame;
-    bool m_LocalGripSent = false;
     bool m_AvatarSentThisTick = false;
     Pose m_PoseScratch;
     uint64_t m_PosesReceived = 0;
@@ -746,17 +742,6 @@ private:
     std::string m_OwnerCheck;
     std::vector<ItemChange> m_ItemScratch;
     BodyUpdates m_BodyUpdates;
-    struct BodyAnimation {
-        Pose pose;
-        bool atGrip = false;
-        DragLimb limb = DragLimb::None;
-
-        friend BodyAnimation Lerp(const BodyAnimation& a, const BodyAnimation& b, float t) {
-            if (a.atGrip != b.atGrip || a.limb != b.limb || a.pose.dragContact.has_value() != b.pose.dragContact.has_value())
-                return t < 1.f ? a : b;
-            return { coop::Lerp(a.pose, b.pose, t), a.atGrip, a.limb };
-        }
-    };
     struct PeerBodyPhase {
         BodyChange change;
         uint32_t sequence;
@@ -767,12 +752,12 @@ private:
         bool applied = false;
         Pose pose;
         TimedBuffer<BodyChange> motion { 0.1, 24 };
-        TimedBuffer<BodyAnimation> poses { 0.1, 24 };
+        TimedBuffer<Pose> poses { 0.1, 24 };
         TimedBuffer<BodyFrame> loose { 0.1, 24 };
     };
     std::unordered_map<uint64_t, std::deque<PeerBodyPhase>> m_PeerBodies;
     std::unordered_map<uint64_t, uint32_t> m_SentBodyPhases;
-    BodyAnimation m_BodyAnimationScratch;
+    Pose m_BodyAnimationScratch;
     BodyFrame m_LooseBodyScratch;
     double m_NextLooseBodySend = 0.0;
     size_t m_NextLooseBody = 0;

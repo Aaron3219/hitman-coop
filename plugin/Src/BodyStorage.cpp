@@ -2,7 +2,6 @@
 
 #include "BlackBox.h"
 #include "Globals.h"
-#include "PoseHook.h"
 #include "HeroMovement.h"
 #include "Log.h"
 #include "WoundedFlag.h"
@@ -532,29 +531,6 @@ bool TranslateParts(const ZRagdollHandler* p_Handler, const RagdollPlacement& p_
 
 }
 
-// Immediately before HUD projection, the engine has filled the icon anchor from
-// its AI head cache. That cache doesn't follow the pose applied by PoseHook.
-// Only replace XYZ of the display point. Leave distance, visibility and AI alone.
-void BodyStorage::AlignBodyIcons(float p_Height) {
-    if (!Globals::ActorManager)
-        return;
-    for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
-        auto* s_Actor = s_Entry.m_pInterfaceRef;
-        if (!s_Actor || !s_Actor->m_bEnabled)
-            continue;
-        auto* s_Record = reinterpret_cast<uint8_t*>(s_Actor) + 0x1280;
-        if (!s_Record[0x55] || *reinterpret_cast<const EActorAIDot*>(s_Record) != EActorAIDot::eAAID_Unconscious ||
-            !PoseHook::PlayingBody(s_Actor))
-            continue;
-
-        coop::BodyJoints s_Joints {};
-        if (WorldJoints(s_Actor, s_Joints)) {
-            const float s_Point[] { s_Joints.head.x, s_Joints.head.y, s_Joints.head.z + p_Height };
-            std::memcpy(s_Record + 0x40, s_Point, sizeof(s_Point));
-        }
-    }
-}
-
 namespace {
 bool WorldBone(const ZHM5BaseCharacter* p_Actor, BoneId p_Id, SMatrix43& p_Out, int32_t* p_Index = nullptr) noexcept {
     // Same ID lookup and world matrix query as ZGetHeroBonePositionEntity.
@@ -631,41 +607,15 @@ bool BodyStorage::HandFrame(const ZHM5BaseCharacter* p_Actor, coop::Transform& p
         !JointFrame(p_Actor, BoneId::RIGHT_HAND, p_Out) || !(coop::Distance(s_Left, p_Out.pos) < 1.25f))
         return false;
     p_Out.pos = (p_Out.pos + s_Left) * 0.5f;
+    // Prefer the centre of the closed fingers. Some outfits only expose wrists.
+    coop::Vec3 lt, lm, rt, rm;
+    if (WorldPoint(p_Actor, BoneId::LEFT_FINGER_02, lt) && WorldPoint(p_Actor, BoneId::LEFT_FINGER_21, lm) &&
+        WorldPoint(p_Actor, BoneId::RIGHT_FINGER_02, rt) && WorldPoint(p_Actor, BoneId::RIGHT_FINGER_21, rm)) {
+        const auto centre = (lt + lm + rt + rm) * .25f;
+        if (coop::Distance(centre, p_Out.pos) < .25f)
+            p_Out.pos = centre;
+    }
     return true;
-}
-
-bool BodyStorage::ReadArmRig(const ZActor* p_Actor, bool p_Left, ArmRig& p_Rig, coop::Vec3& p_Pinch) {
-    coop::Vec3 unused, thumb, middle;
-    if (!WorldPoint(p_Actor, p_Left ? BoneId::LEFT_UPPER_ARM : BoneId::RIGHT_UPPER_ARM, unused, &p_Rig.shoulder) ||
-        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_FOREARM : BoneId::RIGHT_FOREARM, unused, &p_Rig.elbow) ||
-        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_HAND : BoneId::RIGHT_HAND, unused, &p_Rig.wrist) ||
-        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_FINGER_02 : BoneId::RIGHT_FINGER_02, thumb, &p_Rig.thumb) ||
-        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_FINGER_21 : BoneId::RIGHT_FINGER_21, middle, &p_Rig.middle) ||
-        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_FINGER_1 : BoneId::RIGHT_FINGER_1, unused, &p_Rig.index) ||
-        !WorldPoint(p_Actor, p_Left ? BoneId::LEFT_FINGER_4 : BoneId::RIGHT_FINGER_4, unused, &p_Rig.little))
-        return false;
-    p_Pinch = (thumb + middle) * .5f; // previous displayed pose, diagnostics only
-    return true;
-}
-
-std::optional<coop::Vec3> BodyStorage::LimbAxis(const ZActor* p_Body, coop::DragLimb p_Limb,
-    const coop::Pose& p_Pose, coop::Quat p_EndRotation) {
-    if (!p_Body || p_Limb <= coop::DragLimb::None || p_Limb >= coop::DragLimb::Head)
-        return {};
-    int32_t index;
-    coop::Vec3 unused;
-    if (!WorldPoint(p_Body, c_GripBones[static_cast<size_t>(p_Limb)], unused, &index))
-        return {};
-    const auto count = p_Pose.rotations.size();
-    PoseHook::Bone bones[coop::kMaxPoseBones];
-    const auto* mesh = p_Body->m_pGeomLinkedEntityInterface.m_pInterfaceRef;
-    if (count > coop::kMaxPoseBones || static_cast<size_t>(index) >= count ||
-        PoseHook::LinkedBodyPose(mesh, count, bones, index + 1) != static_cast<size_t>(index + 1))
-        return {};
-    // Only the length and local offset come from the rig. Undo the received
-    // wrist/ankle rotation to get the forearm/shin direction in this sample.
-    const auto& v = bones[index].pos;
-    return coop::Rotate(coop::Normalize(coop::Multiply(p_EndRotation, p_Pose.rotations[index])), { -v[0], -v[1], -v[2] });
 }
 
 bool BodyStorage::WorldGrip(const ZActor* p_Body, coop::DragLimb p_Limb, coop::Transform& p_Out) {
@@ -673,18 +623,12 @@ bool BodyStorage::WorldGrip(const ZActor* p_Body, coop::DragLimb p_Limb, coop::T
         JointFrame(p_Body, c_GripBones[static_cast<size_t>(p_Limb)], p_Out);
 }
 
-coop::DragGrip BodyStorage::DragContact(const ZActor* p_Body) {
-    const auto s_Offset = ConstraintOffset();
-    coop::DragGrip s_Grip;
-    coop::Transform s_Contact;
-    if (!s_Offset || !p_Body || ReadDragGrip(p_Body, s_Offset, &s_Grip.limb) < 0 ||
-        !WorldGrip(p_Body, s_Grip.limb, s_Contact))
-        return {};
-    s_Grip.rotation = s_Contact.rot;
-    coop::BodyJoints s_Joints;
-    if (WorldJoints(p_Body, s_Joints))
-        s_Grip.joints = s_Joints;
-    return s_Grip;
+coop::DragLimb BodyStorage::DraggedLimb(const ZActor* p_Body) {
+    const auto offset = ConstraintOffset();
+    coop::DragLimb limb {};
+    if (offset && p_Body && ReadDragGrip(p_Body, offset, &limb) >= 0)
+        return limb;
+    return coop::DragLimb::None;
 }
 
 bool BodyStorage::Available() {

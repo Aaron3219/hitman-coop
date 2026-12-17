@@ -34,12 +34,13 @@ namespace coop {
 // 42: drag motion identifies the constrained limb and its world rotation.
 // 43: measured torso joints during native dragging and world-space release.
 // 44: paired hand-space contact and body root for dragging.
-constexpr uint32_t kProtocolVersion = 44;
+// 45: the hero movement's drag target accompanies the evaluated joint.
+constexpr uint32_t kProtocolVersion = 45;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
 constexpr size_t kMaxPacketSize = 1200;
-constexpr size_t kMaxMessageSize = 1140; // full drag pose, torso measurements and hand-space contact
+constexpr size_t kMaxMessageSize = 1160; // full drag pose, torso measurements, hand-space contact and target
 constexpr size_t kMaxStringLen = 512;
 constexpr size_t kMaxBricks = 64;
 constexpr size_t kMaxEventJson = 900;

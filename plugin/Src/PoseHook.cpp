@@ -49,9 +49,10 @@ std::vector<int32_t> g_GripParents;
 std::array<int32_t, 2> g_Hands { -1, -1 };
 std::atomic<int> g_BodyWorldLayout { 0 };
 struct BodyPlayback {
-    bool dragging = false;
     std::vector<PoseHook::Bone> bones;
-    std::optional<PoseHook::Pin> pin;
+    std::optional<coop::Transform> frame;
+    PoseHook::BodyPoseMode mode = PoseHook::BodyPoseMode::Root;
+    std::optional<coop::DragRelease> release;
     std::optional<coop::BodyPlacement> requested, evaluated;
     uint64_t releasedAt = 0;
 };
@@ -556,26 +557,44 @@ void UpdateBody(void* p_This, void* p_In, uint8_t* p_Out, const void* p_World, u
     // The local ragdoll still supplies the physics and its own bounds. Replace the evaluated
     // skeleton in the frame it is rendered in, including the offset from its local ragdoll.
     auto s_Root = s_Body.bones.front();
-    if (s_Body.pin && !ApplyPin(s_Root, *s_Body.pin, p_World, g_BodyWorldLayout, true))
-        return;
-
-    // ApplyPin returns an active model-local rotation. Fold it into the
-    // pelvis so the ragdoll root carries translation only, as on the sender.
     auto s_Hip = s_Body.bones[1];
-    if (s_Body.dragging) {
-        const coop::Quat root { s_Root.rot[0], s_Root.rot[1], s_Root.rot[2], s_Root.rot[3] };
-        const auto hip = coop::Conjugate(coop::DragJointRotation(root,
-            { s_Hip.rot[0], s_Hip.rot[1], s_Hip.rot[2], s_Hip.rot[3] }));
-        const auto offset = coop::Rotate(root, { s_Hip.pos[0], s_Hip.pos[1], s_Hip.pos[2] });
-        s_Hip = { { hip.x, hip.y, hip.z, hip.w }, { offset.x, offset.y, offset.z, s_Hip.pos[3] } };
-        s_Root.rot[0] = s_Root.rot[1] = s_Root.rot[2] = 0.f;
-        s_Root.rot[3] = 1.f;
+    float s_Progress = 1.f;
+    if (s_Body.frame && (s_Body.mode == PoseHook::BodyPoseMode::Loose || s_Body.requested)) {
+        auto hip = *s_Body.frame;
+        if (s_Body.release) {
+            s_Progress = s_Body.release->Weight(GetTickCount64());
+            if (s_Progress < 1.f)
+                hip = coop::Lerp(s_Body.release->hip, hip, s_Progress);
+            else
+                s_Body.release.reset();
+        }
+        // The model frame may change between the game thread and this
+        // job (drag -> dump, or a new slot). Convert the measured hip at
+        // draw time. ApplyPin returns an active rotation, bone 1 is passive.
+        PoseHook::Bone local { { 0.f, 0.f, 0.f, 1.f }, {} };
+        if (ApplyPin(local, MakePin(p_This, hip), p_World, g_BodyWorldLayout, true)) {
+            for (int j = 0; j < 3; ++j) {
+                s_Hip.pos[j] = local.pos[j];
+                s_Hip.rot[j] = -local.rot[j];
+            }
+            s_Hip.rot[3] = local.rot[3];
+        }
+        else if (s_Body.mode == PoseHook::BodyPoseMode::Loose)
+            return; // let the native pose stand if this job has no world frame
     }
+    else if (s_Body.frame && !ApplyPin(s_Root, MakePin(p_This, *s_Body.frame), p_World, g_BodyWorldLayout, true))
+        return;
 
     for (uint32_t i = 0; i < s_Count; ++i) {
         const auto& s_From = i == 0 ? s_Root : i == 1 ? s_Hip : s_Body.bones[i];
         auto& s_To = s_Bones[i];
-        if (s_Weight < 1.f) {
+        if (i >= 2 && s_Body.release) {
+            const auto& q = s_From.rot;
+            const auto r = coop::Nlerp(s_Body.release->rotations[i], { q[0], q[1], q[2], q[3] }, s_Progress);
+            const float components[] { r.x, r.y, r.z, r.w };
+            WriteRotation(s_To, components);
+        }
+        else if (s_Weight < 1.f) {
             const auto s_Rot = coop::Nlerp({ s_To.rot[0], s_To.rot[1], s_To.rot[2], s_To.rot[3] },
                 { s_From.rot[0], s_From.rot[1], s_From.rot[2], s_From.rot[3] }, s_Weight);
             const float s_Components[] { s_Rot.x, s_Rot.y, s_Rot.z, s_Rot.w };
@@ -713,16 +732,6 @@ void** BodyAnimatorTable(const void* p_Character, uint32_t p_Offset, void*& p_An
         return nullptr;
     }
 }
-}
-
-bool PoseHook::PlayingBody(const void* p_Character) {
-    if (!g_BodyTable)
-        return false;
-    auto* s_Animator = BodyAnimator(p_Character);
-    if (!s_Animator || !BodyBucket(s_Animator).load(std::memory_order_relaxed))
-        return false;
-    std::lock_guard s_Lock(g_BodyMutex);
-    return g_BodyPlayback.contains(s_Animator);
 }
 
 void* PoseHook::BodyAnimator(const void* p_Character) {
@@ -886,7 +895,7 @@ std::optional<coop::BodyPlacement> PoseHook::TakeEvaluatedPlacement(void* p_Anim
 }
 
 void PoseHook::SetBodyPose(void* p_Animator, const std::optional<coop::Transform>& p_Frame, const std::vector<Bone>& p_Pose,
-    bool p_Release, std::optional<coop::BodyPlacement> p_Placement, bool p_Dragging) {
+    BodyPoseMode p_Mode, std::optional<coop::BodyPlacement> p_Placement, const coop::Pose* p_From) {
     if (!p_Animator || p_Pose.size() < 2)
         return;
 
@@ -903,12 +912,17 @@ void PoseHook::SetBodyPose(void* p_Animator, const std::optional<coop::Transform
         BodyBucket(p_Animator).fetch_add(1, std::memory_order_relaxed);
     auto& s_Body = s_Entry->second;
     s_Body.bones = p_Pose;
-    s_Body.dragging = p_Dragging;
     s_Body.requested = p_Placement;
     if (!p_Placement)
         s_Body.evaluated.reset();
-    s_Body.pin = p_Frame ? std::optional(MakePin(p_Animator, *p_Frame)) : std::nullopt;
-    s_Body.releasedAt = p_Release ? s_Now : 0;
+    s_Body.frame = p_Frame;
+    s_Body.mode = p_Mode;
+    s_Body.releasedAt = p_Mode == BodyPoseMode::FadingRoot ? s_Now : 0;
+    if (p_Mode != BodyPoseMode::Loose || !p_Frame ||
+        (s_Body.release && s_Body.release->rotations.size() != p_Pose.size()))
+        s_Body.release.reset();
+    else if (p_From && p_From->rotations.size() == p_Pose.size())
+        s_Body.release = coop::DragRelease { coop::BodyWorldHip(*p_From), p_From->rotations, s_Now };
 }
 
 void PoseHook::ClearBodyPose(void* p_Animator) {

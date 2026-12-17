@@ -2589,7 +2589,7 @@ TEST(Session_ItemChangesReachPeer) {
     CHECK(d.clientWorld.peerItems[1].flags == ItemFlag_Rest && Distance(d.clientWorld.peerItems[1].xf.pos, s_Rest.xf.pos) < 0.01f);
 }
 
-TEST(Session_DragContactTracksPoseAndClearsOnFallback) {
+TEST(Session_LocalDragIgnoresHeldPoseAndMotion) {
     Duo d(105);
     d.HostLoads(c_Miami, 0);
     d.ClientLoads(c_Miami, 0, 0.f);
@@ -2605,21 +2605,18 @@ TEST(Session_DragContactTracksPoseAndClearsOnFallback) {
     pose.rotations[5] = Normalize({ .1f, .4f, .2f, .9f });
     pose.rootPos = { .5f, -.3f, .1f };
     pose.dragContact = Transform { { -.08f, .05f, .02f }, Normalize({ .1f, .2f, .4f, .8f }) };
+    pose.dragAnchor = Transform { { -.04f, .01f, .03f }, Normalize({ .1f, .3f, .3f, .8f }) };
     d.Step(.4);
     REQUIRE(!d.clientWorld.peerBodyFrames.empty());
-    const auto& seen = d.clientWorld.peerBodyFrames.back().pose;
-    REQUIRE(seen.dragContact);
-    REQUIRE(seen.rotations.size() == kMaxPoseBones);
-    CHECK(AngleBetween(seen.rotations[5], pose.rotations[5]) < .01f);
-    CHECK(Distance(seen.dragContact->pos, pose.dragContact->pos) < .001f);
-    CHECK(AngleBetween(seen.dragContact->rot, pose.dragContact->rot) < .01f);
-    CHECK(Distance(seen.rootPos, pose.rootPos) < .001f);
-
-    pose.dragContact.reset();
-    pose.rootPos.x = -1.f;
+    body.xf.pos.x = 2.f;
+    d.hostWorld.heldBodies = { body };
     d.Step(.4);
-    CHECK(!d.clientWorld.peerBodyFrames.back().pose.dragContact);
-    CHECK(d.clientWorld.peerBodyFrames.back().pose.rootPos.x == -1.f);
+    for (const auto& seen : d.clientWorld.peerBodyFrames) {
+        CHECK(seen.change.grip.limb == DragLimb::RightFoot);
+        CHECK(seen.change.xf.pos.x == 0.f);
+        CHECK(seen.pose.rotations.empty());
+        CHECK(!seen.pose.dragContact && !seen.pose.dragAnchor);
+    }
 }
 
 TEST(Session_BodyReleaseWinsOverLateDragPositions) {
@@ -2640,9 +2637,10 @@ TEST(Session_BodyReleaseWinsOverLateDragPositions) {
     REQUIRE(!d.clientWorld.peerBodies.empty());
     CHECK(d.clientWorld.peerBodies.back().Held());
     REQUIRE(!d.clientWorld.peerBodyFrames.empty());
-    CHECK(d.clientWorld.peerBodyFrames.back().change.xf.pos.x == 1.f);
+    CHECK(d.clientWorld.peerBodyFrames.back().change.xf.pos.x == 0.f);
     CHECK(d.clientWorld.peerBodyFrames.back().change.grip.limb == DragLimb::LeftFoot);
-    CHECK(d.clientWorld.peerBodyFrames.back().change.grip.joints.has_value());
+    CHECK(!d.clientWorld.peerBodyFrames.back().change.grip.joints);
+    CHECK(AngleBetween(d.clientWorld.peerBodyFrames.back().change.grip.rotation, {}) < .01f);
     CHECK(d.clientWorld.peerBodyFrames.back().pose.rotations.empty());
 
     d.net->config.minLatency = d.net->config.maxLatency = 0.6;
@@ -2773,6 +2771,17 @@ TEST(Session_ContainerAnimationAndStoredPoseSurviveLostMotion) {
     CHECK(stored.change.Stored() && stored.change.container == frame.change.container);
     CHECK(stored.pose.pelvisPos.y == -1.52f);
     CHECK(d.clientWorld.peerBodyFrames.empty());
+
+    // A settled skeleton for the same occupied slot is a new reliable
+    // endpoint. A duplicated packet must not play it twice.
+    frame.change.xf.pos = frame.pose.rootPos;
+    frame.pose.joints = BodyJoints { { 29.f, 3.f, 5.f }, { 29.f, 3.f, 5.3f }, { 29.f, 3.f, 5.6f } };
+    d.hostWorld.bodyChanges.push_back(frame);
+    d.Step(.5);
+    REQUIRE(d.clientWorld.peerBodyKeyframes.size() == 3);
+    const auto& finalSlot = d.clientWorld.peerBodyKeyframes.back();
+    REQUIRE(finalSlot.change.Stored() && finalSlot.pose.joints);
+    CHECK(Distance(finalSlot.pose.joints->head, frame.pose.joints->head) < .001f);
 }
 
 TEST(Session_LedgeDisposalReplaysTheWorldPoseThroughLanding) {
@@ -2907,9 +2916,8 @@ TEST(Session_BodyDragAndDumpFollowTheAvatarClock) {
     REQUIRE(watch.remoteAnimatedRoot);
     CHECK(AngleBetween(watch.remoteAnimatedRoot->rot, { 0.f, 0.f, 1.f, 0.f }) < 0.01f);
     CHECK(std::count_if(watch.peerBodyFrames.begin(), watch.peerBodyFrames.end(), [](const auto& frame) {
-        return frame.change.phase == BodyPhase::Dragging && frame.change.grip.limb == DragLimb::RightHand && !frame.pose.rotations.empty() &&
-            std::abs(frame.avatar.pos.x - frame.change.xf.pos.x - 3.15f) < 0.025f &&
-            std::abs(frame.avatar.pos.y - 0.65f) < 0.005f && std::abs(frame.avatar.pos.z - 0.2f) < 0.005f;
+        return frame.change.phase == BodyPhase::Dragging && frame.change.grip.limb == DragLimb::RightHand &&
+            frame.pose.rotations.empty() && frame.change.xf.pos.x == 0.f;
     }) > 15);
 
     d.Step(0.3);

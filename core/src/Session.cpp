@@ -244,7 +244,6 @@ void Session::ResetSceneState() {
     m_LastRemoteAvatarMs.reset();
     m_LastAvatarRootMs.reset();
     m_RemotePlaybackTime.reset();
-    m_RemoteGripAt = -100.0;
     m_RemotePose.Clear();
     ResetVictimStream();
     m_HostNpcAlive.clear();
@@ -1372,7 +1371,6 @@ void Session::OnSyncChanged(bool p_Synced) {
     m_LastRemoteAvatarMs.reset();
     m_LastAvatarRootMs.reset();
     m_RemotePlaybackTime.reset();
-    m_RemoteGripAt = -100.0;
     m_RemotePose.Clear();
     ResetVictimStream();
     m_NpcOutcomes.clear();
@@ -1436,9 +1434,7 @@ void Session::UpdateSkeleton(double p_Now) {
 
 void Session::UpdateAvatar(double p_Now) {
     m_AvatarSentThisTick = false;
-    m_LocalGripSent = false;
     m_RemotePairedFrame.reset();
-    m_RemoteGripFrame.reset();
     if (!IsSynced()) {
         if (m_PairOut.Id()) {
             m_World.HoldLocalPair(0);
@@ -1467,7 +1463,6 @@ void Session::UpdateAvatar(double p_Now) {
                 const auto s_Root = PoseRootInWorld(s_State.xf, s_Pose.pose);
                 if (Distance(s_State.xf.pos, s_Root.pos) <= 10.f) {
                     s_State.animatedRoot = s_Root;
-                    m_LocalGripSent = s_State.gripOffset.has_value();
                 }
             }
             m_Conn->SendUnreliable(MsgType::AvatarState, Encode(s_State));
@@ -1507,14 +1502,6 @@ void Session::UpdateAvatar(double p_Now) {
             m_World.ShowRemotePose(m_PoseScratch);
 
         m_RemotePairedFrame = s_State.animatedRoot.value_or(s_State.xf);
-        if (s_State.gripOffset) {
-            m_RemoteGripOffset = *s_State.gripOffset;
-            m_RemoteGripAt = p_Now;
-        }
-        if (p_Now - m_RemoteGripAt <= 0.25) {
-            m_RemoteGripFrame = m_RemotePairedFrame;
-            m_RemoteGripFrame->pos = m_RemoteGripFrame->pos + Rotate(m_RemoteGripFrame->rot, m_RemoteGripOffset);
-        }
     }
 
     // The partner's victim, played back on the same delay as the partner. Its end lets it go when
@@ -1869,8 +1856,13 @@ void Session::UpdateBodies(double p_Now) {
             s_Phase->second = s_SendTransition(s_Held, {});
 
         MsgBody s_Frame { m_Epoch, s_Phase->second, s_Held, s_TimeMs, MsgBody::Motion };
-        const bool s_UseGrip = s_Held.phase == BodyPhase::Dragging && m_LocalGripSent;
-        if (!m_World.GetLocalBodyPose(s_Held.id, m_LocalAvatarFrame, s_UseGrip, s_Held.grip.limb, s_Frame.pose, s_Frame.atGrip)) {
+        if (s_Held.phase == BodyPhase::Dragging) {
+            // Protocol 45 heartbeat. The reliable pickup establishes the body.
+            // Only the limb may become known later. Never sample a held pose.
+            s_Frame.change.xf = {};
+            s_Frame.change.grip = { s_Held.grip.limb };
+        }
+        else if (!m_World.GetLocalBodyPose(s_Held.id, m_LocalAvatarFrame, false, DragLimb::None, s_Frame.pose, s_Frame.atGrip)) {
             s_Frame.pose = {};
             s_Frame.atGrip = false;
         }
@@ -1903,9 +1895,16 @@ void Session::ReceiveBody(const MsgBody& p_Body, double p_Now) {
                 break;
             }
 
+            if (s_Change.phase == BodyPhase::Dragging) {
+                // Even a peer with the previous wire format cannot steer our ragdoll.
+                auto pickup = s_Phase.change;
+                pickup.grip = { s_Change.grip.limb };
+                s_Phase.motion.Push(p_Now, p_Body.timeMs, pickup);
+                break;
+            }
             s_Phase.motion.Push(p_Now, p_Body.timeMs, s_Change);
-            if (!p_Body.pose.rotations.empty()) {
-                s_Phase.poses.Push(p_Now, p_Body.timeMs, { p_Body.pose, p_Body.atGrip, p_Body.change.grip.limb });
+            if (!p_Body.atGrip && !p_Body.pose.rotations.empty()) {
+                s_Phase.poses.Push(p_Now, p_Body.timeMs, p_Body.pose);
                 s_Phase.lastPose = p_Now;
             }
             break;
@@ -1984,20 +1983,15 @@ void Session::PlayPeerBodies(double p_Now) {
             auto s_Change = s_Phase.change;
             if (m_RemotePlaybackTime && p_Now - s_Phase.lastMotion <= 0.75 &&
                 s_Phase.motion.SampleAt(*m_RemotePlaybackTime, s_Change)) {
-                // A short packet gap may hold the grip, but don't push the
-                // torso back to a sample that has stopped advancing.
-                if (p_Now - s_Phase.lastMotion > 0.15)
-                    s_Change.grip.joints.reset();
-                if (p_Now - s_Phase.lastPose > 0.75 || !s_Phase.poses.SampleAt(*m_RemotePlaybackTime, m_BodyAnimationScratch)) {
+                if (s_Change.phase == BodyPhase::Dragging) {
+                    m_World.ShowPeerBody(s_Change, m_RemotePairedFrame.value_or(Transform {}), {});
+                    break;
+                }
+                if (m_RemotePairedFrame && p_Now - s_Phase.lastPose <= 0.75 &&
+                    s_Phase.poses.SampleAt(*m_RemotePlaybackTime, m_BodyAnimationScratch))
+                    m_World.ShowPeerBody(s_Change, *m_RemotePairedFrame, m_BodyAnimationScratch);
+                else
                     m_World.ShowPeerBody(s_Change, {}, {});
-                }
-                else {
-                    const auto& s_Frame = m_BodyAnimationScratch.atGrip ? m_RemoteGripFrame : m_RemotePairedFrame;
-                    if (s_Frame && (!m_BodyAnimationScratch.pose.dragContact || m_BodyAnimationScratch.limb == s_Change.grip.limb))
-                        m_World.ShowPeerBody(s_Change, *s_Frame, m_BodyAnimationScratch.pose);
-                    else
-                        m_World.ShowPeerBody(s_Change, {}, {});
-                }
             }
             break;
         }

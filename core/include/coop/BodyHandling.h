@@ -24,7 +24,8 @@ inline Transform FromDragFrame(Transform frame, Transform local) {
     return { frame.pos + Rotate(frame.rot, local.pos), Normalize(Multiply(frame.rot, local.rot)) };
 }
 
-inline bool CaptureDragPose(Pose& world, Transform hands, Transform limb) {
+inline bool CaptureDragPose(Pose& world, Transform hands, Transform limb,
+    std::optional<Transform> native = {}) {
     if (world.rotations.size() < 2)
         return false;
     const auto contact = InDragFrame(hands, limb);
@@ -32,6 +33,14 @@ inline bool CaptureDragPose(Pose& world, Transform hands, Transform limb) {
     if (!(Length(contact.pos) <= 1.5f && Length(root.pos) <= 4.f))
         return false;
     world.dragContact = contact;
+    world.dragAnchor.reset();
+    if (native && Distance(native->pos, limb.pos) < .5f && Distance(native->pos, hands.pos) < 1.5f) {
+        // A position-only solver update still gives us a pivot. Never send
+        // an invalid quaternion or replace the evaluated limb with identity.
+        if (!(std::abs(Dot(native->rot, native->rot) - 1.f) < .02f))
+            native->rot = limb.rot;
+        world.dragAnchor = InDragFrame(hands, *native);
+    }
     world.rootPos = root.pos;
     world.rotations.front() = root.rot;
     return true;
@@ -42,6 +51,57 @@ inline Quat DragJointRotation(Quat parent, Quat stored) {
     return Normalize(Multiply(parent, Conjugate(stored)));
 }
 
+// A verified path from a model joint to the pelvis. No game pointers.
+struct BodyJointPath {
+    std::array<uint16_t, 24> path {};
+    size_t count = 0;
+    bool Bind(const std::vector<int32_t>& parents, int32_t joint) {
+        count = 0;
+        while (joint > 0) {
+            if (static_cast<size_t>(joint) >= parents.size() || joint >= kMaxPoseBones ||
+                count == path.size() || parents[joint] < 0 || parents[joint] >= joint) {
+                count = 0;
+                return false;
+            }
+            path[count++] = static_cast<uint16_t>(joint);
+            joint = parents[joint];
+        }
+        if (count < 2 || path[count - 1] != 1)
+            count = 0;
+        return count != 0;
+    }
+
+    // Current bone lengths and inverse child rotations, in model space.
+    template<class Joint>
+    std::optional<Vec3> Position(size_t bones, Transform root, Joint joint) const {
+        if (!count || count > path.size())
+            return {};
+        Vec3 offset {};
+        for (size_t i = 0; i < count; ++i) {
+            if (path[i] >= bones)
+                return {};
+            const auto part = joint(path[i]);
+            offset = part.pos + Rotate(Conjugate(part.rot), offset);
+        }
+        return root.pos + Rotate(root.rot, offset);
+    }
+};
+
+struct DragPin : BodyJointPath {
+    Vec3 target;
+    template<class Joint>
+    std::optional<Vec3> Root(size_t bones, Transform root, Joint joint) const {
+        const auto offset = Position(bones, { {}, root.rot }, joint);
+        if (!offset)
+            return {};
+        const auto corrected = target - *offset;
+        if (!(Distance(corrected, root.pos) < .5f))
+            return {};
+        return corrected;
+    }
+};
+
+// Fallback when no native movement sample is available.
 // All inputs are from one *uncorrected* avatar sample in world space.
 // Move the two hands as a pair so their spacing, wrist orientation and
 // finger curl survive retargeting. The dragged skeleton is read-only.
@@ -140,6 +200,82 @@ inline std::optional<Vec3> DragGripPoint(const DragArm& left, const DragArm& rig
     if (2.f * inset > length)
         return {};
     return end + axis * inset;
+}
+
+// A midpoint can be perfectly centred while both palms miss the limb.
+// Keep the signed spacing along the shin/forearm, removing only the
+// perpendicular separation. The two corrections cancel at the midpoint.
+inline Vec3 DragPalmCorrection(Vec3 left, Vec3 right, Vec3 limb) {
+    const auto half = (right - left) * .5f;
+    const auto length2 = Dot(limb, limb);
+    if (!(length2 > .01f && length2 < .64f && Length(half) < .15f))
+        return {};
+    return half - limb * (Dot(half, limb) / length2);
+}
+
+inline Vec3 DragPalmContact(Vec3 palm, Vec3 end, Vec3 parent) {
+    const auto segment = parent - end;
+    const float t = Dot(palm - end, segment) / std::max(.000001f, Dot(segment, segment));
+    return end + segment * std::clamp(t, 0.f, 1.f);
+}
+
+inline float DragPalmDistance(Vec3 palm, Vec3 end, Vec3 parent) {
+    return Distance(palm, DragPalmContact(palm, end, parent));
+}
+
+// Each palm has its own contact. Limit the shared displacement together
+// so reaching the end of one arm cannot split the grip.
+inline std::optional<std::array<DragArmPose, 2>> ReachDragPair(const DragArm& left, const DragArm& right, Vec3 shift,
+    Vec3 palmCorrection = {}) {
+    const auto length = Length(shift);
+    if (!(length < .3f))
+        return {};
+    // When one wrist is already fully extended, moving the palms
+    // sideways may require bringing the limb closer to both shoulders.
+    // Translate both targets by the larger reach deficit, keeping their
+    // separation fixed. The residual below moves the NPC by that amount.
+    if (Length(palmCorrection) > .0005f) {
+        auto step = shift;
+        for (int i = 0; i < 4; ++i) {
+            const auto dl = step + palmCorrection, dr = step - palmCorrection;
+            auto l = ReachDragGrip(left, dl);
+            auto r = ReachDragGrip(right, dr);
+            if (!l || !r)
+                break;
+            const auto el = l->reached - (left.wrist.pos + dl);
+            const auto er = r->reached - (right.wrist.pos + dr);
+            const auto error = Length(el) > Length(er) ? el : er;
+            if (Length(error) <= .0005f)
+                return std::array { *l, *r };
+            step = step + error;
+            if (!(Distance(step, shift) < .3f))
+                break;
+        }
+    }
+    std::optional<std::array<DragArmPose, 2>> best;
+    float low = 0.f, high = 1.f;
+    for (float scale = 1.f; ; scale = .5f * (low + high)) {
+        const auto step = shift * scale;
+        const auto dl = step + palmCorrection, dr = step - palmCorrection;
+        auto l = ReachDragGrip(left, dl);
+        auto r = ReachDragGrip(right, dr);
+        if (l && r && Distance(l->reached, left.wrist.pos + dl) <= .0005f &&
+            Distance(r->reached, right.wrist.pos + dr) <= .0005f) {
+            best = std::array { *l, *r };
+            low = scale;
+        }
+        else
+            high = scale;
+        if ((high - low) * length <= .001f)
+            return best;
+    }
+}
+
+// Both palms move with their wrists because the arm solve preserves wrist
+// orientation. Only shift the body by the part of the reach the arms missed.
+// Keep the body-side point on the shin/forearm, not on the ankle/wrist pivot.
+inline Vec3 DragGripResidual(Vec3 requested, Vec3 wristMidpoint, Vec3 leftReached, Vec3 rightReached) {
+    return (leftReached + rightReached) * .5f - wristMidpoint - requested;
 }
 
 // Two independent corrections can turn a trailing torso as well as translate
@@ -309,8 +445,33 @@ inline Transform ContainerPelvis(const Pose& p_Pose, const Transform& p_WorldRoo
     const auto s_Inverse = Conjugate(p_WorldRoot.rot);
     const auto s_Hip = p_Pose.joints ? p_Pose.joints->hip : p_Pose.rootPos + Rotate(p_Pose.rotations.front(), p_Pose.pelvisPos);
     return { Rotate(s_Inverse, s_Hip - p_WorldRoot.pos),
-        Normalize(Multiply(s_Inverse, Multiply(p_Pose.rotations.front(), p_Pose.rotations[1]))) };
+        Normalize(Multiply(Conjugate(DragJointRotation(p_Pose.rotations.front(), p_Pose.rotations[1])), p_WorldRoot.rot)) };
 }
+
+// The trajectory (bone 0) may differ between the local ragdoll and a
+// received pose. Bone 1 is the common origin of the rendered skeleton
+// and the game's own bone queries. Keep this transform in world space.
+inline Transform BodyWorldHip(const Pose& pose) {
+    const auto pos = pose.joints ? pose.joints->hip : pose.rootPos + Rotate(pose.rotations[0], pose.pelvisPos);
+    return { pos, DragJointRotation(pose.rotations[0], pose.rotations[1]) };
+}
+
+// Start once from the observer's last local pose. Subsequent falling
+// samples replace the destination without resetting the blend clock.
+struct DragRelease {
+    Transform hip;
+    std::vector<Quat> rotations;
+    uint64_t started = 0;
+
+    static constexpr uint64_t DurationMs = 240;
+
+    float Weight(uint64_t now) const {
+        if (now <= started)
+            return 0.f;
+        const auto t = std::min(1.f, static_cast<float>(now - started) / DurationMs);
+        return t * t * (3.f - 2.f * t);
+    }
+};
 
 // Correct a shared displacement, never stretch a limb or chase a different
 // animation frame. Keep the correction paired with the pose that was evaluated.
@@ -348,6 +509,23 @@ inline bool LooseBodyMoved(const BodyFrame& p_Last, const BodyFrame& p_Now) {
         if (std::fabs(Dot(s_A.rotations[i], s_B.rotations[i])) < c_RotationDot)
             return true;
     return false;
+}
+
+// Inventory insertion may precede the last animation job. A later sample
+// can refine that slot but never erase a measured pose or move another NPC.
+inline bool StoredPoseChanged(const BodyFrame& last, const BodyFrame& next) {
+    if (!last.change.Stored() || !next.change.Stored() || last.change.id != next.change.id ||
+        last.change.container != next.change.container || next.pose.rotations.size() < 2)
+        return false;
+    const auto& a = last.pose.joints;
+    const auto& b = next.pose.joints;
+    if (a && !b)
+        return false;
+    if (b && (!a || Distance(a->hip, b->hip) > .01f || Distance(a->chest, b->chest) > .01f ||
+              Distance(a->head, b->head) > .01f))
+        return true;
+    return Distance(last.change.xf.pos, next.change.xf.pos) > .01f ||
+        AngleBetween(last.change.xf.rot, next.change.xf.rot) > .01f || LooseBodyMoved(last, next);
 }
 
 // During a ledge action the model can already be on the next floor while the
