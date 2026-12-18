@@ -1,9 +1,10 @@
 # Story sync validation
 
-Use protocol 49 on both PCs. SceneInfo and SceneReady now negotiate script
+Use protocol 50 on both PCs. SceneInfo and SceneReady negotiate script
 sharing as part of the reliable mission handshake. The host initializes world
 sync while handling SceneReady so a press in the same receive batch is valid.
-Protocol 49 combines the extended drag format from main with the story handshake. Earlier development builds reused protocol numbers with different formats.
+Protocol 50 changes NPC claims and ownership packets. Both players need the
+same build for their game version.
 
 ## What changed
 
@@ -72,7 +73,35 @@ The largest sampled discrepancy was 26.3 m. The receiving game reported a
 placement target within 0.1 m of the driver's position and subsequent motion.
 The logs do not identify which native code moved the actor.
 
-## Host authority in protocol 49
+## NPC movement and ownership in protocol 50
+
+The host chooses one driver per actor. Physical interactions and a guest
+chase have priority, followed by a host-directed conversation or escort,
+local conversations, active screenplay roles, investigations and proximity.
+Noise and general game events can request an investigation without waking
+a puppet. A shared prompt within eight metres of both players keeps its
+driver. Busy actors and recent transfers also resist proximity changes.
+
+For a voluntary transfer, the host offers a new generation. The guest
+returns readiness or refuses. The outgoing driver continues simulating
+until commit. The host checks claims again and uses the latest driver
+sample. The incoming game checks placement while the actor is still a
+puppet. A refusal after commit restores host authority in a newer
+generation. Contact, chase and recovery can skip negotiation. Each handoff
+invalidates earlier motion and pose samples. The new driver prioritizes a
+reliable full pose for one second, subject to the pose budget and a
+readable skeleton. Estimated linear and angular speeds are diagnostic.
+The plugin does not overwrite AI path or velocity fields.
+
+The receiving game checks native movement again late in the frame. The
+initial tuning requires 350 ms of stable samples, gaps at most 250 ms,
+drift at most 0.5 m, residual error at most 15 mm and no observed pending
+component translation after correction. Final placement can revoke readiness.
+Compare `driver` and `checkpoint` entries for the same actor. `surfaceZ`
+is the first static collision below the sample when `surface=1`. It can
+be furniture or another floor. It is never used to place the actor.
+
+## Story authority in protocol 50
 
 Both players must enable scripted actions before scene synchronization. The
 session passes their joint decision into BeginWorldSync. A live conversation
@@ -98,16 +127,31 @@ cleanup and Lambic termination. The host allows up to 1.5 seconds for
 delayed effects. Native cleanup is required. A branch may skip a reachable
 flag or write its existing value, so unchanged public state alone cannot
 cancel a completed conversation. Only a single observed inactive-to-active
-destination transition can retain control and suppress a prompt. Ambiguous
-transitions fall back to normal ownership. A matching output after a different start of the
+destination transition records a choice. Prompts on the same actor leading
+to that destination stay blocked until their own native Reset. The host
+includes these choices in full revisions so that a guest can restore them
+without replaying dialogue. Other questions remain eligible. Ambiguous
+transitions add no new choice. A matching output after a different start of the
 same underlying scene cannot always be attributed by the engine.
+
+An active grant reserves the resolved screenplay cast. The host retains
+direction through the selected destination, active scenes and subsequent
+movement. Five seconds of observed idle time end this continuation hold
+without reopening completed choices. Missing samples and time spent as a
+puppet do not count as idle.
 
 Full gate snapshots carry the latest result per actor. They are assembled
 before application and refreshed every five seconds. Guest correction skips
-controllers and values involved in an active interaction. The rest of the
-mission can continue to converge. A writer that dispatched without effect
+controllers, nested predicates and values involved in an active interaction.
+The rest of the mission can continue to converge. If a state cannot receive
+`SetCurrent`, a native proxy proven to select only that state can receive
+`SetTrue`. A writer that dispatched without effect
 gets six attempts, followed by a cooldown and a retry on a subsequent full
-snapshot. A missing input is not retried for the same target. Successful
+snapshot. A passive shared boolean reached by completion wiring can use the
+SDK property setter if no input dispatches. The guest verifies the value
+by reading it back. This fallback excludes controller states, private prompt
+flags and conditions known only as prerequisites. A missing input is not
+retried for the same target. Successful
 direct and indirect outcomes still require in-game checks.
 
 ## Protocol 48 solo observations (e74eefc)
@@ -204,7 +248,8 @@ The second game-loop callback checks and corrects drift after an accepted
 placement. A rejected placement clears the pin before the checkpoint. The
 next placement logs residual error. The hexadecimal row bits 01, 02, 04, 08 and 10 indicate
 alignment, root motion, input, output and cached translation respectively.
-These samples narrow down when native movement changes. They cannot identify
+The checkpoint includes local height before correction and the owner's
+playback height in `localZ` and `ownerZ`. These samples narrow down when native movement changes. They cannot identify
 the exact writer by themselves.
 
 ## Historical paired Dartmoor run on protocol 47 (fc1ab6d)
@@ -217,6 +262,20 @@ did not establish convergence in that build. A handoff reversed in 5 ms,
 followed by measured drift of up to 39.1 metres on the host. A two-second
 story claim grace now reduces ownership changes during stalls. Whether the
 same walking drift remains in protocol 49 needs a runtime check.
+
+## Paired Dartmoor run on protocol 49 before the ownership fix
+
+Both PCs resolved 34 of 34 prompts. The host verified the guest's first
+conversation at 22:58:34. It released the actor at 23:00:01 when the
+destination stopped being current. Six ownership transfers followed between
+23:00:45 and 23:01:44. The guest measured 9.216 m of movement before
+correction 25 ms before taking ownership. The checkpoint read back zero
+error after correction. The log did not separate vertical from horizontal
+movement or establish whether the actor stood on navigable ground.
+
+The guest also reported 79 failed corrections across 25 gate keys. The old
+log does not identify which of these were passive booleans. Compare missing
+inputs and verified corrections separately on the next paired run.
 
 ## Remaining multiplayer checks
 
@@ -240,7 +299,7 @@ same walking drift remains in protocol 49 needs a runtime check.
    Profile repeated factory resolution and catalog memory across restarts
    before optimizing. These single-run timings cover the scan, not frame time.
 
-## Protocol 49 paired run checklist
+## Protocol 50 paired run checklist
 
 Use the same `HitmanCoop.dll` on both PCs (compare its SHA-256), with debug
 logging on both. Keep the Steam host and Epic client roles for comparison.
@@ -252,7 +311,7 @@ readable.
 
 Check the following lines before interpreting results.
 
-- Both startups log `protocol 49`, `input pin hook: on` and `log level debug`,
+- Both startups log `protocol 50`, `input pin hook: on` and `log level debug`,
   and both report the same game version. Look for `negotiated story authority: on` after sync.
 - The mission loads; `script` lines show `talk prompt gates: n of n`,
   `talk actors: n of n resolved` (allow a few seconds for actor resolution),
@@ -280,15 +339,21 @@ Let the conversation finish without skipping, then follow the escort.
   The host switches to `talk director ... active reason=completed destination`
   when a destination state is known, and sibling prompts stay blocked.
 - Walk the host away after the destination ends. Expect
-  `talk director ... released reason=destination left current` (or
-  `destination missing` / `no active grant`), followed by a normal `npc`
-  ownership handoff if the client is now closer.
-- If the actor stays forced to the host, or a stale sibling prompt remains,
-  record the actor/prompt key and approximate time.
+  `talk director ... active reason=story progress`. Approach with the guest,
+  cross the eight-metre boundary several times and take the next question.
+  Check that the old introductions stay closed and the NPC remains reachable
+  through stairs and floor changes. Contact and chase safety can still take
+  priority over the story.
+- Once the actor is idle and the destination has ended, allow five seconds
+  for direction to release. Confirm that completed choices remain blocked.
+  Compare the generation, driver, reason and height on both sides of any
+  transfer. Check the peak drift for this actor even when the ten-second
+  sync check reports no error. Repeat on another mission with the opposite
+  player initiating, including a prompt that shares a secondary speaker.
 
 ### 4. Optional cancellation and gates
 
-- Cancel one conversation (or move away during the grant) and check for
+- Cancel a first conversation (or move away during the grant) and check for
   `talk C ...`, `talk director ... released reason=no active grant`, and the
   prompt returning after the mission resets it.
 - When a mission gate converges, expect

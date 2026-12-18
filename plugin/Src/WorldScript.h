@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Scripted interactions, shared between the two games.
@@ -161,6 +163,9 @@ void SetTalkAuthority(bool p_On);
 void SetTalkResolved(void* p_Activation, bool p_Resolved);
 std::vector<uint64_t> TakeTalkRequests();
 void BindTalkPress(void* p_Button, void* p_Activation);
+void BindTalkReset(void* p_Root, void* p_Fork, uint64_t p_Key);
+void ObserveTalkReset(void* p_Object, uint32_t p_Pin, bool p_Input);
+std::unordered_map<uint64_t, uint64_t> TakeTalkResets(); // last native event sequence per prompt
 bool InterceptTalkPress(void* p_Button, uint64_t* p_Key = nullptr);
 void ObserveTalkPlaying(uint64_t p_Scene, uint32_t p_Serial);
 void ArmTalk(uint64_t p_Scene, uint32_t p_Serial);

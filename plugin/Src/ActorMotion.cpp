@@ -56,12 +56,12 @@ bool ActorMotion::PendingMove(ZActor* p_Actor, const SMatrix& p_Target) {
     return PendingRows(p_Actor, p_Target) != 0;
 }
 
-unsigned ActorMotion::PendingRows(ZActor* p_Actor, const SMatrix& p_Target) {
+unsigned ActorMotion::PendingRows(ZActor* p_Actor, const SMatrix& p_Target, ActorMotionCode::Heights* p_Heights) {
     if (!g_SetRotation || !p_Actor || !p_Actor->m_pAnimatedActor)
         return false;
     const auto* s_Component = reinterpret_cast<const uint8_t*>(p_Actor->m_pAnimatedActor);
     return *reinterpret_cast<void* const*>(s_Component + ActorMotionCode::c_OwnerOffset) == p_Actor ?
-        ActorMotionCode::PendingRows(s_Component, p_Target) : 0;
+        ActorMotionCode::PendingRows(s_Component, p_Target, p_Heights) : 0;
 }
 
 void ActorMotion::Place(ZSpatialEntity* p_Spatial, ZActor* p_Actor, const SMatrix& p_Matrix) {

@@ -1,0 +1,39 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "windows-base",
+      "hidden": true,
+      "generator": "Visual Studio 17 2022",
+      "architecture": { "value": "x64", "strategy": "set" },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    },
+    {
+      "name": "game-3290",
+      "displayName": "Game 3.290 (ZHMModSDK 4.2.1)",
+      "description": "The main build, with the tests. Run tools/fetch-sdk.ps1 first.",
+      "inherits": "windows-base",
+      "binaryDir": "${sourceDir}/_build",
+      "cacheVariables": {
+        "ZHMMODSDK_DEVPKG_DIR": "${sourceDir}/_deps/devpkg",
+        "COOP_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "game-3280",
+      "displayName": "Game 3.280 (ZHMModSDK 4.1.1)",
+      "description": "The build for players on game 3.280. Run tools/fetch-sdk.ps1 first.",
+      "inherits": "windows-base",
+      "binaryDir": "${sourceDir}/_build-3280",
+      "cacheVariables": {
+        "ZHMMODSDK_DEVPKG_DIR": "${sourceDir}/_deps/old-4.1.1/devpkg",
+        "COOP_SDK": "4.1.1"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "game-3290", "displayName": "Game 3.290 RelWithDebInfo", "configurePreset": "game-3290", "configuration": "RelWithDebInfo" },
+    { "name": "game-3280", "displayName": "Game 3.280 RelWithDebInfo", "configurePreset": "game-3280", "configuration": "RelWithDebInfo" }
+  ]
+}

@@ -1,4 +1,5 @@
 #include "coop/Session.h"
+#include "coop/NpcAuthority.h"
 
 #include <algorithm>
 #include <cmath>
@@ -321,6 +322,21 @@ void Session::SendMissionEvent(const std::string& p_Name, const std::string& p_J
 void Session::SendWorldEvent(const std::string& p_Name, const std::string& p_Data) {
     if (IsSynced() && m_Conn && p_Data.size() <= kMaxEventJson)
         m_Conn->SendReliable(MsgType::MissionEvent, Encode(MsgMissionEvent { p_Name, p_Data, m_Epoch }));
+}
+
+void Session::InvestigateNpc(uint64_t p_Id, double p_Now, double p_Seconds) {
+    if (!p_Id || !IsSynced() || !m_Conn || !std::isfinite(p_Seconds))
+        return;
+    const double s_For = std::clamp(p_Seconds, 0.5, 120.0);
+    auto& s_Until = m_Investigating[p_Id];
+    if (s_Until > p_Now && s_Until + 1.0 >= p_Now + s_For)
+        return;
+    s_Until = p_Now + s_For;
+    if (m_Role == SessionRole::Client)
+        m_Conn->SendReliable(MsgType::NpcClaim, Encode(MsgNpcClaim { m_Epoch, p_Id,
+            static_cast<uint16_t>(s_For * 10.0), NpcClaim_Investigation }));
+    else
+        m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
 }
 
 void Session::ClaimNpc(uint64_t p_Id, double p_Now, double p_Seconds, const char* p_Why) {
@@ -935,7 +951,10 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                 if (s_Puppet.hasMotionTime && static_cast<int32_t>(s_Snapshot.timeMs - s_Puppet.motionTimeMs) <= 0)
                     continue;
 
+                if (m_Role == SessionRole::Host)
+                    m_NpcOwner.at(s_Npc.id).Observe(!(s_Npc.flags & NpcFlag_Absent));
                 if (s_Npc.flags & NpcFlag_Absent) {
+                    m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
                     s_Puppet = {};
                     s_Puppet.poseTimeMs = s_Snapshot.timeMs;
                     s_Puppet.hasPoseTime = true;
@@ -1045,8 +1064,8 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::NpcOwners: {
             MsgNpcOwners s_Owners;
 
-            if (m_Role == SessionRole::Client && Decode(p_Msg.payload, s_Owners) && s_Owners.epoch == m_Epoch && IsSynced())
-                SetOwners(s_Owners.owners);
+            if (Decode(p_Msg.payload, s_Owners) && s_Owners.epoch == m_Epoch && IsSynced())
+                ReceiveOwners(s_Owners, p_Now);
 
             break;
         }
@@ -1152,11 +1171,9 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
         case MsgType::NpcClaim: {
             MsgNpcClaim s_Claim;
 
-            // The client's game has a reason to run this one (its 47 hit it, or it is looking into
-            // something only that game knows of): the client's game runs it that long (as for a
-            // takedown), unless our own 47 is on it too.
+            // Record the reason independently so a noise cannot extend a physical claim.
             if (m_Role == SessionRole::Host && Decode(p_Msg.payload, s_Claim) && s_Claim.epoch == m_Epoch && IsSynced()) {
-                if (s_Claim.kind != NpcClaim_Contact) {
+                if (s_Claim.kind == NpcClaim_StoryScene || s_Claim.kind == NpcClaim_StoryTalk) {
                     const auto s_Previous = m_ClientStoryClaims.find(s_Claim.id);
                     const bool s_Changed = s_Previous == m_ClientStoryClaims.end() || s_Previous->second.kind != s_Claim.kind;
                     m_ClientStoryClaims[s_Claim.id] = { p_Now + std::clamp(s_Claim.tenths / 10.0, 0.5, 3.0) + c_StoryClaimGrace,
@@ -1168,7 +1185,7 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                     m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
                     break;
                 }
-                double& s_Until = m_ClientChasedUntil[s_Claim.id];
+                double& s_Until = (s_Claim.kind == NpcClaim_Investigation ? m_ClientInvestigating : m_ClientContactUntil)[s_Claim.id];
                 s_Until = std::max(s_Until, p_Now + std::clamp(s_Claim.tenths / 10.0, 0.5, 120.0));
                 m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
                 Log(LogLevel::Debug, "npc", "%016llx claimed by the client's game for %.1f s", static_cast<unsigned long long>(s_Claim.id),
@@ -1601,7 +1618,8 @@ void Session::OnPeerVictim(const MsgVictimPose& p_Msg, double p_Now) {
         m_VictimInStats.bones = std::max(m_VictimInStats.bones, p_Msg.body.pose.rotations.size());
         m_VictimMotion.Push(p_Now, p_Msg.body.timeMs, { p_Msg.xf, p_Msg.body.pose, p_Msg.flags });
         if (m_Role == SessionRole::Host && (p_Msg.flags & NpcFlag_Alive) && !(p_Msg.flags & NpcFlag_Pacified)) {
-            m_ClientChasedUntil[p_Msg.id] = p_Now + 1.5;
+            auto& s_Until = m_ClientContactUntil[p_Msg.id];
+            s_Until = std::max(s_Until, p_Now + 1.5);
             if (s_Begin)
                 m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
         }
@@ -2237,6 +2255,116 @@ void Session::UpdatePause() {
     }
 }
 
+NpcOwnership Session::SampleOwner(const NpcState& p_Npc, uint8_t p_Owner, uint32_t p_Version,
+    OwnerReason p_Reason, double p_Now) const {
+    NpcOwnership s_Result { p_Npc.id, p_Owner, p_Version, p_Npc.xf };
+    s_Result.reason = p_Reason;
+    s_Result.sampleMs = static_cast<uint32_t>(static_cast<uint64_t>(p_Now * 1000.0));
+    if (const auto s_Last = m_NpcSent.find(p_Npc.id); s_Last != m_NpcSent.end() && OwnerOf(p_Npc.id) == MyOwner())
+        EstimateMotion(s_Result, s_Last->second.xf, p_Now - s_Last->second.time);
+    if ((p_Npc.flags & NpcFlag_AnimatedRoot) && Length(p_Npc.rootOffset) <= 10.f)
+        s_Result.root = Transform { p_Npc.xf.pos + p_Npc.rootOffset, p_Npc.rootRotation };
+    return s_Result;
+}
+
+void Session::SendOwners(HandoffPhase p_Phase, const std::vector<NpcOwnership>& p_Entries) {
+    for (size_t i = 0; i < p_Entries.size(); i += kMaxOwnershipsPerMsg) {
+        MsgNpcOwners s_Msg;
+        s_Msg.epoch = m_Epoch;
+        s_Msg.phase = p_Phase;
+        s_Msg.owners.assign(p_Entries.begin() + i, p_Entries.begin() + std::min(p_Entries.size(), i + kMaxOwnershipsPerMsg));
+        m_Conn->SendReliable(MsgType::NpcOwners, Encode(s_Msg));
+    }
+}
+
+bool Session::CanDirectStoryActor(uint64_t p_Id) const {
+    const auto s_Active = [&](const auto& p_Claims) {
+        const auto s_It = p_Claims.find(p_Id);
+        return s_It != p_Claims.end() && s_It->second > m_TickNow;
+    };
+    return p_Id && m_Role == SessionRole::Host && IsSynced() && OwnerOf(p_Id) == NpcOwner_Host &&
+        !m_Puppeted.contains(p_Id) && !InContact(p_Id) && !s_Active(m_ClientContactUntil) && !s_Active(m_ClientChasedUntil);
+}
+
+bool Session::PrepareNpc(const NpcOwnership& p_Change) {
+    // The placement itself can expose native movement since the last checkpoint.
+    return !InContact(p_Change.id) && m_Puppeted.contains(p_Change.id) && m_World.CanResumeNpc(p_Change.id) &&
+        m_World.SetNpcTransform(p_Change.id, p_Change.xf, p_Change.root) == NpcPlacement::Applied &&
+        m_World.CanResumeNpc(p_Change.id);
+}
+
+void Session::ReceiveOwners(const MsgNpcOwners& p_Message, double p_Now) {
+    if (m_Role == SessionRole::Host) {
+        if (p_Message.phase != HandoffPhase::Ready && p_Message.phase != HandoffPhase::Refused)
+            return;
+        std::vector<NpcOwnership> s_Recover;
+        for (const auto& s_Reply : p_Message.owners) {
+            const auto s_It = m_NpcOwner.find(s_Reply.id);
+            if (s_It == m_NpcOwner.end() || !s_It->second.Matches(s_Reply))
+                continue;
+            auto& s_Transfer = s_It->second;
+            auto& s_Offer = s_Transfer.offer;
+            if (p_Message.phase == HandoffPhase::Refused) {
+                // The receiver became unavailable between Ready and Commit.
+                // Restore the last host seed under a fresh generation.
+                if (s_Transfer.phase == NpcDriver::Phase::AwaitingSnapshot) {
+                    s_Offer.owner = NpcOwner_Host;
+                    s_Offer.authority = ++m_NextAuthority;
+                    s_Offer.reason = OwnerReason::Recovery;
+                    s_Recover.push_back(s_Offer);
+                }
+                s_Transfer.phase = NpcDriver::Phase::Stable;
+                continue;
+            }
+            if (s_Transfer.expires <= p_Now || s_Offer.authority <= AuthorityOf(s_Reply.id))
+                continue;
+            if (s_Offer.owner == NpcOwner_Host) {
+                // Only a current guest driver may supply a position.
+                s_Offer.xf = s_Reply.xf;
+                s_Offer.root = s_Reply.root;
+                s_Offer.sampleMs = s_Reply.sampleMs;
+                s_Offer.velocity = s_Reply.velocity;
+                s_Offer.angularVelocity = s_Reply.angularVelocity;
+            }
+            s_Transfer.phase = NpcDriver::Phase::Ready;
+            m_NextOwnerCheck = std::min(m_NextOwnerCheck, p_Now);
+        }
+        SendOwners(HandoffPhase::Commit, s_Recover);
+        SetOwners(s_Recover);
+        return;
+    }
+    if (p_Message.phase != HandoffPhase::Offer && p_Message.phase != HandoffPhase::Commit)
+        return;
+
+    std::vector<NpcOwnership> s_Ready, s_Refused, s_Changes;
+    for (const auto& s_Item : p_Message.owners) {
+        if (s_Item.authority <= AuthorityOf(s_Item.id))
+            continue;
+        if (p_Message.phase == HandoffPhase::Commit) {
+            if (s_Item.owner == MyOwner() && NeedsPreparation(s_Item.reason) && !PrepareNpc(s_Item))
+                s_Refused.push_back(s_Item);
+            else
+                s_Changes.push_back(s_Item);
+            continue;
+        }
+        const auto& s_Npcs = Npcs();
+        const auto s_Npc = std::ranges::find(s_Npcs, s_Item.id, &NpcState::id);
+        if (s_Item.owner == OwnerOf(s_Item.id) || !NeedsPreparation(s_Item.reason) ||
+            s_Npc == s_Npcs.end() || !s_Npc->Alive() || KnockedOut(*s_Npc) || InContact(s_Item.id) ||
+            (s_Item.reason == OwnerReason::Proximity && ((s_Npc->flags & NpcFlag_StoryScene) ||
+                s_Npc->tension >= m_Config.ownerBusyTension)) ||
+            (s_Item.owner == MyOwner() && !PrepareNpc(s_Item))) {
+            s_Refused.push_back(s_Item);
+            continue;
+        }
+        s_Ready.push_back(s_Item.owner == MyOwner() ? s_Item :
+            SampleOwner(*s_Npc, s_Item.owner, s_Item.authority, s_Item.reason, p_Now));
+    }
+    SendOwners(HandoffPhase::Ready, s_Ready);
+    SendOwners(HandoffPhase::Refused, s_Refused);
+    SetOwners(s_Changes);
+}
+
 void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
     m_LogCount.ownerChanges += static_cast<uint32_t>(p_Changes.size());
 
@@ -2263,13 +2391,7 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
         if (s_Change.authority <= AuthorityOf(s_Id))
             continue;
 
-        m_NpcOwner[s_Id] = { s_Change.owner, s_Change.authority };
-        // Forced story ownership lasts for the grant. If it is cancelled,
-        // let proximity decide immediately, even for an initially guest-owned NPC.
-        if (m_Role == SessionRole::Host && s_Change.owner == NpcOwner_Host && m_World.HostDirectsStoryActor(s_Id))
-            m_OwnerChangedAt.erase(s_Id);
-        else
-            m_OwnerChangedAt[s_Id] = m_TickNow;
+        m_NpcOwner[s_Id].Commit(s_Change, s_Change.owner == MyOwner(), m_TickNow);
         m_World.ClearNpcPose(s_Id);
         m_Puppets.erase(s_Id);
         m_PoseSent.erase(s_Id);
@@ -2280,14 +2402,21 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
         const auto& s_Npcs = Npcs();
         const auto s_Npc = std::ranges::find(s_Npcs, s_Id, &NpcState::id);
         const bool s_RunningScene = s_Change.owner == MyOwner() && s_Npc != s_Npcs.end() && (s_Npc->flags & NpcFlag_StoryScene);
-        if (!InContact(s_Id) && !s_RunningScene && m_World.SetNpcTransform(s_Id, s_Change.xf) != NpcPlacement::Applied)
+        const bool s_Prepared = s_Change.owner == MyOwner() && NeedsPreparation(s_Change.reason);
+        if (!s_Prepared && !InContact(s_Id) && !s_RunningScene &&
+            m_World.SetNpcTransform(s_Id, s_Change.xf, s_Change.root) != NpcPlacement::Applied)
             Log(LogLevel::Debug, "npc", "handoff placement blocked for %016llx", static_cast<unsigned long long>(s_Id));
+        Log(LogLevel::Debug, "npc", "handoff %016llx version=%u driver=%u reason=%s sample=%u xyz=%.2f,%.2f,%.2f "
+            "root=%d rootZ=%.2f speed=%.2f angular=%.2f",
+            static_cast<unsigned long long>(s_Id), s_Change.authority, unsigned(s_Change.owner), OwnerReasonName(s_Change.reason),
+            s_Change.sampleMs, s_Change.xf.pos.x, s_Change.xf.pos.y, s_Change.xf.pos.z, int(!!s_Change.root),
+            s_Change.root ? s_Change.root->pos.z : 0.f, Length(s_Change.velocity), Length(s_Change.angularVelocity));
         if (s_Change.owner == MyOwner()) {
             m_NpcSent.emplace(s_Id, SentNpc { s_Change.xf, -100.0, 0, {}, m_NpcTick, {} });
         }
         else {
             auto& s_Puppet = m_Puppets[s_Id];
-            s_Puppet.latest.xf = s_Change.xf;
+            s_Puppet.latest = { s_Change.xf, s_Change.root };
             s_Puppet.present = true;
         }
     }
@@ -2362,7 +2491,9 @@ void Session::ReleasePuppets() {
     m_Puppeted.clear();
     m_Puppets.clear();
     m_NpcOwner.clear();
-    m_OwnerChangedAt.clear();
+    m_Investigating.clear();
+    m_ClientInvestigating.clear();
+    m_ClientContactUntil.clear();
     m_ClientChasedUntil.clear();
     m_ClientStoryClaims.clear();
     m_SentStoryClaims.clear();
@@ -2380,12 +2511,10 @@ void Session::UpdateSharedNpcs(double p_Now) {
     if (!IsSynced())
         return;
 
-    // Host: who runs what. An NPC goes to the client once the client is clearly nearer (some
-    // slack, so NPCs don't flip back and forth) and comes back once it is only a little nearer, so
-    // players standing together leave everything with the host. An alert NPC stays with the game
-    // it is alert in (its search or fight goes on there), and a body with the game it fell in.
+    // Re-evaluate the same policy for new offers and for replies in flight.
     if (p_Now >= m_NextOwnerCheck) {
         m_NextOwnerCheck = p_Now + m_Config.ownerCheckInterval;
+        std::erase_if(m_Investigating, [p_Now](const auto& p_Claim) { return p_Claim.second <= p_Now; });
         Transform s_Local;
 
         if (m_Role == SessionRole::Client) {
@@ -2404,98 +2533,97 @@ void Session::UpdateSharedNpcs(double p_Now) {
 
         if (m_Role == SessionRole::Host && m_HaveRemoteAvatar && m_World.GetLocalAvatar(s_Local)) {
             const auto& s_Npcs = Npcs();
-            std::vector<NpcOwnership> s_Changes;
+            std::vector<NpcOwnership> s_Changes, s_Offers;
+            const auto s_Expired = [p_Now](const auto& p_Claim) { return p_Claim.second <= p_Now; };
+            std::erase_if(m_ClientContactUntil, s_Expired);
+            std::erase_if(m_ClientChasedUntil, s_Expired);
+            std::erase_if(m_ClientInvestigating, s_Expired);
             std::erase_if(m_ClientStoryClaims, [p_Now](const auto& p_Claim) { return p_Claim.second.until <= p_Now; });
 
             for (const auto& s_Npc : s_Npcs) {
-                if (!s_Npc.Alive() || KnockedOut(s_Npc))
+                const auto s_Id = s_Npc.id;
+                auto& s_State = m_NpcOwner[s_Id];
+                if (!s_Npc.Alive() || KnockedOut(s_Npc)) {
+                    if (s_State.Negotiating())
+                        s_State.phase = NpcDriver::Phase::Stable;
                     continue;
-
-                const auto s_ChangeOwner = [&](uint8_t p_Owner) {
-                    if (OwnerOf(s_Npc.id) == p_Owner)
-                        return;
-                    const auto s_Driver = m_Puppets.find(s_Npc.id);
-                    const auto& s_Seed = OwnerOf(s_Npc.id) != MyOwner() && s_Driver != m_Puppets.end() && s_Driver->second.present
-                        ? s_Driver->second.latest.xf : s_Npc.xf;
-                    s_Changes.push_back({ s_Npc.id, p_Owner, AuthorityOf(s_Npc.id) + 1, s_Seed });
+                }
+                // Explicit withdrawal has no donor to negotiate with. Keep the
+                // live host actor where it is and fence out the old generation.
+                if (s_State.phase == NpcDriver::Phase::Absent) {
+                    const auto& p = s_Npc.xf.pos;
+                    if (std::abs(p.x) <= 1e5f && std::abs(p.y) <= 1e5f && std::abs(p.z) <= 1e5f &&
+                        std::isfinite(Dot(s_Npc.xf.rot, s_Npc.xf.rot)) && Dot(s_Npc.xf.rot, s_Npc.xf.rot) > 1e-6f)
+                        s_Changes.push_back(SampleOwner(s_Npc, NpcOwner_Host, ++m_NextAuthority, OwnerReason::Recovery, p_Now));
+                    continue;
+                }
+                const auto s_Owner = s_State.owner;
+                const auto s_Driver = m_Puppets.find(s_Id);
+                const auto* s_Remote = s_Owner == NpcOwner_Client && s_Driver != m_Puppets.end() && s_Driver->second.present
+                    ? &s_Driver->second.latest : nullptr;
+                const auto& s_At = s_Remote ? s_Remote->xf.pos : s_Npc.xf.pos;
+                const auto s_Client = m_ClientStoryClaims.find(s_Id);
+                const NpcClaims s_Claims {
+                    .hostContact = InContact(s_Id),
+                    .clientContact = m_ClientContactUntil.contains(s_Id),
+                    .clientChase = m_ClientChasedUntil.contains(s_Id),
+                    .directed = m_World.HostDirectsStoryActor(s_Id),
+                    .hostTalk = m_World.IsLocalStoryTalkActive(s_Id),
+                    .clientTalk = s_Client != m_ClientStoryClaims.end() && s_Client->second.kind == NpcClaim_StoryTalk,
+                    .hostScene = (s_Npc.flags & NpcFlag_StoryScene) != 0,
+                    .clientScene = s_Client != m_ClientStoryClaims.end(),
+                    .hostInvestigation = m_Investigating.contains(s_Id),
+                    .clientInvestigation = m_ClientInvestigating.contains(s_Id),
+                    .held = s_Npc.tension >= m_Config.ownerBusyTension ||
+                        (s_State.changedAt >= 0 && p_Now - s_State.changedAt < m_Config.ownerHoldTime),
+                    .talkTarget = m_World.IsStoryTalkTarget(s_Id)
                 };
+                const auto [s_Wanted, s_Reason] = ChooseNpcOwner(s_Claims, s_Owner,
+                    Distance(s_Local.pos, s_At), Distance(m_RemoteAvatarLast.pos, s_At), m_Config);
+                s_State.Reconsider(s_Wanted, s_Reason, p_Now);
+                if (s_Wanted == s_Owner)
+                    continue;
 
-                // Our own 47 is on it: ours.
-                if (InContact(s_Npc.id)) {
-                    s_ChangeOwner(NpcOwner_Host);
-
+                if (!NeedsPreparation(s_Reason)) {
+                    auto s_Change = SampleOwner(s_Npc, s_Wanted, ++m_NextAuthority, s_Reason, p_Now);
+                    if (s_Remote) {
+                        s_Change.xf = s_Remote->xf;
+                        s_Change.root = s_Remote->root;
+                        s_Change.sampleMs = s_Driver->second.motionTimeMs;
+                    }
+                    s_Changes.push_back(s_Change);
                     continue;
                 }
-
-                // After the client's 47 in the client's game (arresting them, say): the client's
-                // game runs it, wherever the players stand. Run here it was a puppet there, frozen
-                // halfway through the arrest, and the client's game crashed (seen with both
-                // players standing together, when everything else stays with the host).
-                if (const auto s_It = m_ClientChasedUntil.find(s_Npc.id); s_It != m_ClientChasedUntil.end() && s_It->second > p_Now) {
-                    s_ChangeOwner(NpcOwner_Client);
-
+                if (s_State.phase == NpcDriver::Phase::Stable) {
+                    auto s_Offer = SampleOwner(s_Npc, s_Wanted, ++m_NextAuthority, s_Reason, p_Now);
+                    s_State.Propose(s_Offer, p_Now);
+                    s_Offers.push_back(s_Offer);
                     continue;
                 }
-
-                const uint8_t s_Owner = OwnerOf(s_Npc.id);
-                // Keep the accepted conversation and its follow-up AI on the host.
-                // Physical contact and chase safety above still take precedence.
-                if (m_World.HostDirectsStoryActor(s_Npc.id)) {
-                    s_ChangeOwner(NpcOwner_Host);
+                if (s_State.phase != NpcDriver::Phase::Ready)
                     continue;
+
+                if (s_Wanted == NpcOwner_Host) {
+                    // A snapshot can overtake Ready. Both timestamps are from
+                    // the guest in the same generation, so keep its newer sample.
+                    auto& s_Seed = s_State.offer;
+                    if (s_Remote && s_Driver->second.hasMotionTime &&
+                        static_cast<int32_t>(s_Driver->second.motionTimeMs - s_Seed.sampleMs) > 0) {
+                        const auto s_Previous = s_Seed.xf;
+                        s_Seed.xf = s_Remote->xf;
+                        s_Seed.root = s_Remote->root;
+                        EstimateMotion(s_Seed, s_Previous, (s_Driver->second.motionTimeMs - s_Seed.sampleMs) * .001);
+                        s_Seed.sampleMs = s_Driver->second.motionTimeMs;
+                    }
+                    if (PrepareNpc(s_Seed))
+                        s_Changes.push_back(s_Seed);
+                    else
+                        s_State.phase = NpcDriver::Phase::Stable;
                 }
-                const bool s_HostScene = (s_Npc.flags & NpcFlag_StoryScene) != 0;
-                const auto s_ClientClaim = m_ClientStoryClaims.find(s_Npc.id);
-                const bool s_ClientScene = s_ClientClaim != m_ClientStoryClaims.end();
-                const bool s_HostTalk = m_World.IsLocalStoryTalkActive(s_Npc.id);
-                const bool s_ClientTalk = s_ClientScene && s_ClientClaim->second.kind == NpcClaim_StoryTalk;
-                if (s_HostTalk || s_ClientTalk) {
-                    // A player's accepted Talk To request takes precedence over an ambient screenplay.
-                    s_ChangeOwner(s_HostTalk == s_ClientTalk ? s_Owner : s_HostTalk ? NpcOwner_Host : NpcOwner_Client);
-                    continue;
+                else {
+                    // Refresh at commit after re-evaluating every claim.
+                    s_Changes.push_back(SampleOwner(s_Npc, s_Wanted, s_State.offer.authority, s_Reason, p_Now));
                 }
-                if (s_HostScene || s_ClientScene) {
-                    // A scene can start twice when its prerequisites are shared. Keep its
-                    // current driver if both copies are active.
-                    const uint8_t s_Driver = s_HostScene && s_ClientScene ? s_Owner :
-                        s_HostScene ? NpcOwner_Host : NpcOwner_Client;
-                    s_ChangeOwner(s_Driver);
-                    continue;
-                }
-
-                if (s_Npc.tension >= m_Config.ownerBusyTension)
-                    continue;
-
-                // Changed hands a moment ago: it stays put a while (see ownerHoldTime).
-                if (const auto s_It = m_OwnerChangedAt.find(s_Npc.id);
-                    s_It != m_OwnerChangedAt.end() && p_Now - s_It->second < m_Config.ownerHoldTime)
-                    continue;
-
-                const auto s_Driver = m_Puppets.find(s_Npc.id);
-                const auto& s_At = s_Owner == NpcOwner_Client && s_Driver != m_Puppets.end() && s_Driver->second.present
-                    ? s_Driver->second.latest.xf.pos : s_Npc.xf.pos;
-                const float s_ToHost = Distance(s_Local.pos, s_At);
-                const float s_ToClient = Distance(m_RemoteAvatarLast.pos, s_At);
-
-                // Conversation actors need to run locally while the approaching player is
-                // still waiting for the native prompt. Apply a smaller ownership radius here.
-                if (m_World.IsStoryTalkTarget(s_Npc.id) && std::min(s_ToHost, s_ToClient) <= 8.f) {
-                    if (s_ToHost + 1.5f < s_ToClient)
-                        s_ChangeOwner(NpcOwner_Host);
-                    else if (s_ToClient + 1.5f < s_ToHost)
-                        s_ChangeOwner(NpcOwner_Client);
-                    continue;
-                }
-
-                // The host leads (see ownerHostKeepRange): the client only runs what is near its own
-                // 47 and away from the host's, and nearer the client by a margin.
-                const bool s_HostKeeps = s_ToHost <= m_Config.ownerHostKeepRange;
-
-                if (s_Owner == NpcOwner_Host && !s_HostKeeps && s_ToClient <= m_Config.ownerClaimRange &&
-                    s_ToClient + m_Config.ownerHysteresis < s_ToHost)
-                    s_ChangeOwner(NpcOwner_Client);
-                else if (s_Owner == NpcOwner_Client && (s_ToClient > m_Config.ownerReleaseRange || s_ToHost <= m_Config.ownerHostTakeRange))
-                    s_ChangeOwner(NpcOwner_Host);
             }
 
             {
@@ -2524,12 +2652,8 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 m_OwnerCheck = s_Text;
             }
 
-            for (size_t i = 0; i < s_Changes.size(); i += kMaxOwnershipsPerMsg) {
-                MsgNpcOwners s_Msg;
-                s_Msg.epoch = m_Epoch;
-                s_Msg.owners.assign(s_Changes.begin() + i, s_Changes.begin() + std::min(s_Changes.size(), i + kMaxOwnershipsPerMsg));
-                m_Conn->SendReliable(MsgType::NpcOwners, Encode(s_Msg));
-            }
+            SendOwners(HandoffPhase::Offer, s_Offers);
+            SendOwners(HandoffPhase::Commit, s_Changes);
 
             SetOwners(s_Changes);
         }
@@ -2629,7 +2753,9 @@ void Session::UpdateSharedNpcs(double p_Now) {
             const bool s_Had = s_Before.count(s_Npc.id) != 0;
             const float s_D = Distance(m_RemoteAvatarLast.pos, s_Npc.xf.pos);
 
-            if (s_D < m_Config.npcPoseRange + (s_Had ? 5.f : 0.f))
+            if (const auto s_State = m_NpcOwner.find(s_Npc.id); s_State != m_NpcOwner.end() && s_State->second.poseUntil > p_Now)
+                s_Near.emplace_back(-1.f, i);
+            else if (s_D < m_Config.npcPoseRange + (s_Had ? 5.f : 0.f))
                 s_Near.emplace_back(s_Had ? std::max(0.f, s_D - 3.f) : s_D, i);
         }
 
@@ -2710,7 +2836,13 @@ void Session::UpdateSharedNpcs(double p_Now) {
 
             s_Last.time = p_Now;
 
-            m_Conn->SendUnreliable(MsgType::NpcPose, Encode(m_NpcPoseSend));
+            const auto s_State = m_NpcOwner.find(s_Id);
+            if (s_Full && s_State != m_NpcOwner.end() && s_State->second.poseUntil > p_Now) {
+                s_State->second.poseUntil = 0;
+                m_Conn->SendReliable(MsgType::NpcPose, Encode(m_NpcPoseSend));
+            }
+            else
+                m_Conn->SendUnreliable(MsgType::NpcPose, Encode(m_NpcPoseSend));
             ++m_LogCount.posesOut;
             m_LogCount.posesFullOut += s_Full ? 1 : 0;
             m_LogCount.poseBonesOut += static_cast<uint32_t>(m_NpcPoseSend.rotations.size());
@@ -2734,7 +2866,7 @@ void Session::UpdatePuppets(double p_Now) {
 
     for (auto& [s_Id, s_Puppet] : m_Puppets) {
         // The partner's takedown victim is placed by that stream (see UpdateAvatar).
-        if ((s_Id == m_VictimId && m_VictimShown) || !m_Puppeted.count(s_Id))
+        if (!s_Puppet.present || (s_Id == m_VictimId && m_VictimShown) || !m_Puppeted.count(s_Id))
             continue;
 
         NpcMotion s_Motion = s_Puppet.latest;

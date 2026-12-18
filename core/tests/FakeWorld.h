@@ -135,12 +135,21 @@ public:
 
     std::unordered_set<uint64_t> talkTargets;
     std::unordered_set<uint64_t> directed;
+    std::unordered_set<uint64_t> unstable;
+    uint64_t driftDuringPlacement = 0;
+    mutable uint64_t preparing = 0;
+    bool CanResumeNpc(uint64_t p_Id) const override {
+        preparing = p_Id;
+        return !unstable.contains(p_Id);
+    }
     std::unordered_set<uint64_t> activeTalks;
     bool HostDirectsStoryActor(uint64_t p_Id) const override { return directed.contains(p_Id); }
     bool IsStoryTalkTarget(uint64_t p_Id) const override { return talkTargets.contains(p_Id); }
     bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return activeTalks.contains(p_Id); }
 
     coop::NpcPlacement SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Transform> p_Root = {}) override {
+        if (driftDuringPlacement == p_Id && preparing == p_Id)
+            unstable.insert(p_Id);
         if (unplaceable.count(p_Id))
             return coop::NpcPlacement::Rejected;
 

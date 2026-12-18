@@ -925,6 +925,180 @@ TEST(Session_ClientStoryClaimSurvivesAStallWithoutBouncingOwnership) {
     CHECK(d.clientWorld.puppets.contains(id));
 }
 
+TEST(Session_InvestigationCannotWakeReplicaOrOverrideEscort) {
+    Duo d(203);
+    d.HostLoads(c_Sapienza, 3);
+    d.ClientLoads(c_Sapienza, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.hostWorld.directed.insert(id);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    REQUIRE(d.clientWorld.puppets.contains(id));
+    d.client.InvestigateNpc(id, d.t, 30);
+    CHECK(d.clientWorld.puppets.contains(id));
+    d.Step(2.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+    d.client.ClaimNpc(id, d.t);
+    CHECK(!d.clientWorld.puppets.contains(id));
+    d.Step(1.0, false);
+    CHECK(d.hostWorld.puppets.contains(id));
+    d.Step(4.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+}
+
+TEST(Session_InvestigationNeedsApprovalAndExpiresIndependently) {
+    Duo d(204);
+    d.HostLoads(c_Paris, 3);
+    d.ClientLoads(c_Paris, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    d.client.InvestigateNpc(id, d.t, 12);
+    CHECK(d.clientWorld.puppets.contains(id));
+    d.Step(10.0, false);
+    CHECK(d.hostWorld.puppets.contains(id));
+    d.Step(5.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+}
+
+TEST(Session_StorySceneCannotResumeAnActorWithUnstableNativeMotion) {
+    Duo d(215);
+    d.HostLoads(c_Paris, 3);
+    d.ClientLoads(c_Paris, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    d.clientWorld.unstable.insert(id);
+    d.clientWorld.npcs.at(id).flags |= NpcFlag_StoryScene;
+    d.Step(2.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+    CHECK(!d.hostWorld.puppets.contains(id));
+    d.clientWorld.unstable.clear();
+    d.Step(2.0, false);
+    CHECK(d.hostWorld.puppets.contains(id));
+}
+
+TEST(Session_LastPlacementCanInvalidateReadinessBeforeHostResumes) {
+    Duo d(215);
+    d.HostLoads(c_Paris, 3);
+    d.ClientLoads(c_Paris, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.hostWorld.player.pos.x += 100.f;
+    d.clientWorld.player.pos = d.hostWorld.npcs.at(id).xf.pos;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    REQUIRE(d.hostWorld.puppets.contains(id));
+    d.hostWorld.driftDuringPlacement = id;
+    CHECK(!d.host.CanDirectStoryActor(id));
+    d.hostWorld.directed.insert(id);
+    d.Step(2.0, false);
+    REQUIRE(d.hostWorld.unstable.contains(id));
+    CHECK(!d.host.CanDirectStoryActor(id));
+    CHECK(d.hostWorld.puppets.contains(id));
+    CHECK(!d.clientWorld.puppets.contains(id));
+    d.hostWorld.driftDuringPlacement = 0;
+    d.hostWorld.unstable.clear();
+    d.Step(2., false);
+    CHECK(d.host.CanDirectStoryActor(id));
+    d.host.ClaimNpc(id, d.t);
+    CHECK(!d.host.CanDirectStoryActor(id));
+}
+
+TEST(Session_RefusedCommitAfterNetworkStallRestoresHost) {
+    Duo d(221);
+    d.HostLoads(c_Paris, 3);
+    d.ClientLoads(c_Paris, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.hostWorld.player.pos = d.clientWorld.player.pos = d.hostWorld.npcs.at(id).xf.pos;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    d.hostWorld.player.pos.x += 60.f;
+    for (int i = 0; i < 120 && !d.hostWorld.puppets.contains(id); ++i)
+        d.Step(d.dt, false);
+    REQUIRE(d.hostWorld.puppets.contains(id));
+    REQUIRE(d.clientWorld.puppets.contains(id));
+    d.clientWorld.unplaceable.insert(id);
+    d.net->config.cut = true;
+    d.Step(3.5, false);
+    d.net->config.cut = false;
+    d.Step(2.5, false);
+    REQUIRE(d.host.Synced());
+    CHECK(!d.hostWorld.puppets.contains(id));
+    CHECK(d.clientWorld.puppets.contains(id));
+}
+
+TEST(Session_NewDriverSuppliesFreshPoseOutsideNormalRange) {
+    Duo d(212);
+    d.HostLoads(c_Sapienza, 3);
+    d.ClientLoads(c_Sapienza, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.hostWorld.player.pos = d.clientWorld.player.pos = d.hostWorld.npcs.at(id).xf.pos;
+    d.clientWorld.npcPoses[id].rotations.resize(15);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    d.hostWorld.player.pos.x += 100.f;
+    for (int i = 0; i < 180 && !d.hostWorld.shownNpcPoses.contains(id); ++i)
+        d.Step(d.dt, false);
+    REQUIRE(d.hostWorld.puppets.contains(id));
+    CHECK(d.hostWorld.shownNpcPoses.contains(id));
+}
+
+TEST(Session_UnsafeTransferKeepsTheLastWorkingDriverInBothDirections) {
+    Duo d(119);
+    d.HostLoads(c_Paris, 3);
+    d.ClientLoads(c_Paris, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    const auto at = d.hostWorld.npcs.at(id).xf.pos;
+    d.hostWorld.player.pos = d.clientWorld.player.pos = at;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    REQUIRE(d.clientWorld.puppets.contains(id));
+    d.clientWorld.unplaceable.insert(id);
+    d.hostWorld.player.pos.x += 60.f;
+    d.Step(3.0, false);
+    CHECK(!d.hostWorld.puppets.contains(id));
+    CHECK(d.clientWorld.puppets.contains(id));
+    d.clientWorld.unplaceable.clear();
+    d.Step(10.0, false);
+    REQUIRE(d.hostWorld.puppets.contains(id));
+    d.hostWorld.unplaceable.insert(id);
+    d.hostWorld.player.pos = at;
+    d.Step(3.0, false);
+    CHECK(d.hostWorld.puppets.contains(id));
+    CHECK(!d.clientWorld.puppets.contains(id));
+    d.hostWorld.unplaceable.clear();
+    d.Step(3.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+}
+
+TEST(Session_TalkTargetDoesNotBounceAtPromptRange) {
+    Duo d(48);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    const auto at = d.hostWorld.npcs.at(id).xf.pos;
+    d.hostWorld.talkTargets.insert(id);
+    d.hostWorld.player.pos = at + Vec3 { 16.f, 0.f, 0.f };
+    d.clientWorld.player.pos = at + Vec3 { 7.9f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0, false);
+    REQUIRE(d.hostWorld.puppets.contains(id));
+    d.clientWorld.player.pos.x += 0.2f;
+    d.Step(10.0, false);
+    CHECK(d.hostWorld.puppets.contains(id));
+    d.clientWorld.player.pos.x += 8.f;
+    d.Step(10.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+}
+
 TEST(Session_StoryTalkCanRunNearTheGuestAndTakesPriorityWhenAccepted) {
     Duo d(48);
     d.HostLoads(c_Miami, 3);
@@ -1234,6 +1408,55 @@ TEST(Session_ShortDatagramBlackoutKeepsTheNpcWithItsOwner) {
     d.Step(2.0);
     CHECK(d.clientWorld.puppets.contains(0x1001));
     CHECK(Distance(d.hostWorld.npcs.at(0x1001).xf.pos, d.clientWorld.npcs.at(0x1001).xf.pos) < 1.f);
+}
+
+TEST(Session_AbsentGuestDriverCannotTeleportOrRewindAnEscort) {
+    Duo d(215);
+    d.HostLoads(c_Paris, 3);
+    d.ClientLoads(c_Paris, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.hostWorld.player.pos.x += 100.f;
+    d.clientWorld.player.pos = d.hostWorld.npcs.at(id).xf.pos;
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(3., false);
+    REQUIRE(d.hostWorld.puppets.contains(id));
+    const auto old = d.clientWorld.npcs.at(id);
+    d.clientWorld.npcs.erase(id);
+    d.hostWorld.directed.insert(id);
+    d.Step(.15, false);
+    CHECK(Distance(d.hostWorld.npcs.at(id).xf.pos, old.xf.pos) < .01f);
+    d.Step(1., false);
+    REQUIRE(!d.hostWorld.puppets.contains(id));
+    const auto destination = old.xf.pos + Vec3 { 6, 0, 0 };
+    CHECK(d.host.CanDirectStoryActor(id));
+    d.hostWorld.npcs.at(id).xf.pos = destination;
+    d.Step(2., false);
+    d.clientWorld.npcs.emplace(id, old);
+    d.Step(2., false);
+    CHECK(d.clientWorld.puppets.contains(id));
+    CHECK(Distance(d.hostWorld.npcs.at(id).xf.pos, destination) < .01f);
+    CHECK(Distance(d.clientWorld.npcs.at(id).xf.pos, destination) < .01f);
+}
+
+TEST(Session_AbsentHostDriverNeverPlacesGuestAtOrigin) {
+    Duo d(63);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    constexpr uint64_t id = 0x1001;
+    d.hostWorld.player.pos = d.clientWorld.player.pos = FakeWorld::Center(id);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.));
+    d.Step(2., false);
+    REQUIRE(d.clientWorld.puppets.contains(id));
+    const auto old = d.hostWorld.npcs.at(id);
+    d.hostWorld.npcs.erase(id);
+    d.Step(1., false);
+    CHECK(!d.clientWorld.puppets.contains(id));
+    CHECK(Distance(old.xf.pos, d.clientWorld.npcs.at(id).xf.pos) < .01f);
+    d.hostWorld.npcs.emplace(id, old);
+    d.Step(1., false);
+    CHECK(d.clientWorld.puppets.contains(id));
 }
 
 TEST(Session_ARecreatedReplicaResumesFollowingItsOwner) {

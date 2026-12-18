@@ -282,7 +282,8 @@ void MsgNpcClaim::Write(ByteWriter& w) const {
 }
 
 bool MsgNpcClaim::Read(ByteReader& r) {
-    return r.U32(epoch) && r.U64(id) && r.U16(tenths) && r.U8(kind) && id != 0 && kind <= NpcClaim_StoryTalk;
+    return r.U32(epoch) && r.U64(id) && r.U16(tenths) && r.U8(kind) && id != 0 &&
+        (kind <= NpcClaim_StoryTalk || kind == NpcClaim_Investigation);
 }
 
 void MsgSceneReady::Write(ByteWriter& w) const {
@@ -1004,6 +1005,7 @@ bool MsgNpcCheck::Read(ByteReader& r) {
 
 void MsgNpcOwners::Write(ByteWriter& w) const {
     w.U32(epoch);
+    w.U8(static_cast<uint8_t>(phase));
     const size_t s_Count = std::min(owners.size(), kMaxOwnershipsPerMsg);
     w.U8(static_cast<uint8_t>(s_Count));
 
@@ -1016,14 +1018,29 @@ void MsgNpcOwners::Write(ByteWriter& w) const {
         w.F32(s_Xf.pos.y);
         w.F32(s_Xf.pos.z);
         w.U32(PackQuat(s_Xf.rot));
+        w.U32(owners[i].sampleMs);
+        for (auto v : { owners[i].velocity, owners[i].angularVelocity }) {
+            w.F32(v.x);
+            w.F32(v.y);
+            w.F32(v.z);
+        }
+        w.U8(static_cast<uint8_t>(owners[i].reason));
+        w.U8(owners[i].root ? 1 : 0);
+        if (const auto& s_Root = owners[i].root) {
+            w.F32(s_Root->pos.x);
+            w.F32(s_Root->pos.y);
+            w.F32(s_Root->pos.z);
+            w.U32(PackQuat(s_Root->rot));
+        }
     }
 }
 
 bool MsgNpcOwners::Read(ByteReader& r) {
-    uint8_t s_Count;
+    uint8_t s_Count, s_Phase;
 
-    if (!r.U32(epoch) || !r.U8(s_Count))
+    if (!r.U32(epoch) || !r.U8(s_Phase) || s_Phase > static_cast<uint8_t>(HandoffPhase::Refused) || !r.U8(s_Count))
         return false;
+    phase = static_cast<HandoffPhase>(s_Phase);
 
     if (s_Count > kMaxOwnershipsPerMsg)
         return r.Fail();
@@ -1041,6 +1058,24 @@ bool MsgNpcOwners::Read(ByteReader& r) {
             !(std::fabs(s_Pos.z) <= 1e5f))
             return r.Fail();
         s_Owner.xf.rot = UnpackQuat(s_Rot);
+        uint8_t s_Reason, s_Root;
+        if (!s_Owner.id || !s_Owner.authority || !r.U32(s_Owner.sampleMs))
+            return r.Fail();
+        for (auto* v : { &s_Owner.velocity, &s_Owner.angularVelocity })
+            if (!r.F32(v->x) || !r.F32(v->y) || !r.F32(v->z) || !(Length(*v) <= 100.f))
+                return r.Fail();
+        if (!r.U8(s_Reason) ||
+            s_Reason > static_cast<uint8_t>(OwnerReason::Recovery) || !r.U8(s_Root) || s_Root > 1)
+            return r.Fail();
+        s_Owner.reason = static_cast<OwnerReason>(s_Reason);
+        s_Owner.root.reset();
+        if (s_Root) {
+            auto& s_Frame = s_Owner.root.emplace();
+            if (!r.F32(s_Frame.pos.x) || !r.F32(s_Frame.pos.y) || !r.F32(s_Frame.pos.z) || !r.U32(s_Rot) ||
+                !(Distance(s_Frame.pos, s_Pos) <= 10.f))
+                return r.Fail();
+            s_Frame.rot = UnpackQuat(s_Rot);
+        }
     }
 
     return true;

@@ -46,6 +46,24 @@ namespace ActorMotionCode {
         return false;
     }
 
+    // A successful write can be undone by native movement later in the frame.
+    // Require consecutive late samples before voluntarily waking that AI.
+    struct Stability {
+        double since = -1, last = -1;
+
+        void Observe(double p_Now, float p_Before, float p_After, unsigned p_Pending) {
+            if (!(p_Before <= 0.5f && p_After <= 0.015f) || p_Pending)
+                since = -1;
+            else if (since < 0 || p_Now < last || p_Now - last > 0.25)
+                since = p_Now;
+            last = p_Now;
+        }
+
+        bool Ready(double p_Now) const {
+            return since >= 0 && last - since >= 0.35 && p_Now >= last && p_Now - last <= 0.25;
+        }
+    };
+
     enum class Drift { Skip, Stable, Pending, SpatialOnly, SpatialAndComponent };
     constexpr Drift Classify(float p_Error, bool p_Pending, bool p_Driven) {
         if (!p_Driven)
@@ -58,8 +76,13 @@ namespace ActorMotionCode {
     // The spatial transform can match while a different translation is waiting
     // for the next update. Only inspect the layout verified by the setter.
     // Bits in order: alignment, root motion, input, output and cached position.
+    struct Heights {
+        float input = 0, output = 0, cached = 0;
+        bool valid = false;
+    };
+
     template <class Matrix>
-    unsigned PendingRows(const void* p_Component, const Matrix& p_Target) {
+    unsigned PendingRows(const void* p_Component, const Matrix& p_Target, Heights* p_Heights = nullptr) {
         static_assert(sizeof(Matrix) == 64);
         float s_Target[3];
         std::memcpy(s_Target, reinterpret_cast<const std::byte*>(&p_Target) + 48, sizeof(s_Target));
@@ -67,9 +90,19 @@ namespace ActorMotionCode {
         for (const size_t s_Row : { 0x150, 0x180, 0x1c0, 0x200, 0x240 }) {
             float s_Pos[3];
             std::memcpy(s_Pos, static_cast<const std::byte*>(p_Component) + s_Row, sizeof(s_Pos));
+            if (p_Heights) {
+                if (s_Row == 0x1c0)
+                    p_Heights->input = s_Pos[2];
+                if (s_Row == 0x200)
+                    p_Heights->output = s_Pos[2];
+                if (s_Row == 0x240) {
+                    p_Heights->cached = s_Pos[2];
+                    p_Heights->valid = true;
+                }
+            }
             for (size_t i = 0; i < 3; ++i) {
                 const float s_Wanted = s_Row < 0x1c0 ? 0.f : s_Target[i];
-                if (std::abs(s_Pos[i] - s_Wanted) > 0.015f)
+                if (!(std::abs(s_Pos[i] - s_Wanted) <= 0.015f))
                     s_Mask |= s_Bit;
             }
             s_Bit <<= 1;

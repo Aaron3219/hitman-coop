@@ -33,7 +33,12 @@ add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX)
 # fmt (bundled in the SDK headers) requires it.
 add_compile_options(/utf-8)
 
+# The downloaded dev package declares cmake_minimum_required(VERSION 3.8), which CMake 3.31+ warns
+# about and CMake 4 no longer allows below 3.5. It isn't ours to change, so only while it is read,
+# treat it as 3.10 (the 3.9/3.10 policies cover IPO, macOS rpaths and AUTOMOC: none apply here).
+set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
 add_subdirectory("${ZHMMODSDK_DEVPKG_DIR}" "${CMAKE_BINARY_DIR}/zhmmodsdk")
+unset(CMAKE_POLICY_VERSION_MINIMUM)
 add_subdirectory(core)
 add_subdirectory(plugin)
 

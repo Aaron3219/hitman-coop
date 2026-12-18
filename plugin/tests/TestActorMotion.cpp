@@ -8,6 +8,20 @@
 #include <string>
 #include <vector>
 
+TEST(Motion_ImmediateCorrectionDoesNotProveSafeRelease) {
+    ActorMotionCode::Stability motion;
+    motion.Observe(1., 9.216f, 0.f, 0);
+    CHECK(!motion.Ready(1.01));
+    motion.Observe(1.1, 0.f, 0.f, 0);
+    CHECK(!motion.Ready(1.1));
+    for (int i = 1; i <= 12; ++i)
+        motion.Observe(1.1 + i * 0.05, 0.02f, 0.f, 0);
+    CHECK(motion.Ready(1.71));
+    CHECK(!motion.Ready(3.0));
+    motion.Observe(3.1, 0.f, 0.f, 0x18);
+    CHECK(!motion.Ready(3.1));
+}
+
 namespace {
     // ZAnimatedActor's rotation setter as the game has it, from its first byte past the load of the
     // owning actor (+0xc8): 3.300.1 (+0x3bc920) and 3.300.0 (+0x3606d0). They differ only in the
@@ -180,4 +194,9 @@ TEST(Motion_ComponentTranslationMismatchIsDetectableAfterPlacement) {
     float changed = 16.f;
     std::memcpy(component.data() + 0x200, &changed, 4);
     CHECK(ActorMotionCode::PendingRows(component.data(), target) == 8);
+    float z = 9.216f;
+    std::memcpy(component.data() + 0x208, &z, 4);
+    ActorMotionCode::Heights heights;
+    CHECK(ActorMotionCode::PendingRows(component.data(), target, &heights) == 8);
+    CHECK(heights.valid && heights.input == 0.f && heights.output == z && heights.cached == 0.f);
 }

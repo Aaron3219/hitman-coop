@@ -238,6 +238,9 @@ struct Effects {
     const void* SingleWriter() const {
         return !stage && !incomplete && targets.size() == 1 ? targets.front() : nullptr;
     }
+    const void* SingleState() const {
+        return stage && !incomplete && targets.size() == 1 ? targets.front() : nullptr;
+    }
 };
 
 enum class Relay { None, Fork, Poll, StateProxy };
@@ -355,6 +358,8 @@ inline constexpr uint64_t c_TalkPress = 0x5B7AAE69FD82AC05;
 inline constexpr uint64_t c_LambicPress = 0x3DEE1A10F0DA29E6;
 inline constexpr uint64_t c_TalkFinish = 0x9CB6DB85D2379F35;
 inline constexpr uint64_t c_LambicFinish = 0x75037C164A789C01;
+inline constexpr uint64_t c_TalkReset = 0x2BC202070666D3C2;
+inline constexpr uint64_t c_LambicReset = 0x9F00083C802AE3EB;
 inline constexpr uint64_t c_TalkRole = 0x285F6567E9F4BDDE;
 inline constexpr uint64_t c_LambicRole = 0x80D9A96814743510;
 inline constexpr uint64_t c_TalkToBusy = 0xA07F171E7055C52A;
@@ -400,9 +405,6 @@ constexpr std::optional<bool> DartmoorFootprintUpdate(float p_FeetZ, std::option
 // Set after the foyer greeting or the investigator's next approach, respectively.
 inline constexpr uint64_t c_DartmoorFoyerReply = 0x2B4D67A758DBEFAD;
 inline constexpr uint64_t c_DartmoorInvestigatorReply = 0xC5AE958822A064D9;
-inline constexpr uint64_t c_DartmoorFoyerGreeting = 0xD8854DA46123F9C6;
-inline constexpr uint64_t c_DartmoorReactToInvestigator = 0x265C6585BE4BBE2F;
-inline constexpr uint64_t c_DartmoorButler = 0x031D7B88F0C24755;
 
 constexpr bool TalkTo(uint64_t p_Blueprint) {
     return p_Blueprint == c_TalkTo || p_Blueprint == c_TalkToLambic;

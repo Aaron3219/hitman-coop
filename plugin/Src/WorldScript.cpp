@@ -31,6 +31,8 @@ std::vector<uint64_t> g_TalkRequests;
 std::vector<WorldScript::TalkCompletion> g_TalkCompletions;
 uint64_t g_CompletionSequence = 0;
 std::unordered_map<void*, void*> g_TalkButtons;
+std::unordered_map<void*, uint64_t> g_ResetRoots, g_ResetForks;
+std::unordered_map<uint64_t, uint64_t> g_TalkResets;
 struct TalkAttempt {
     uint32_t serial;
     bool started;
@@ -218,6 +220,9 @@ void WorldScript::SetWatched(std::vector<Watched> p_List) {
     std::unique_lock s_Lock(g_Mutex);
     g_ByObject.clear();
     g_TalkButtons.clear();
+    g_ResetRoots.clear();
+    g_ResetForks.clear();
+    g_TalkResets.clear();
     g_Attempts.clear();
     g_TalkRequests.clear();
     g_TalkCompletions.clear();
@@ -334,6 +339,33 @@ uint64_t WorldScript::TalkActivationKey(void* p_Object) {
     return s_It != g_ByObject.end() && s_It->second.source == Source::LocalStoryActivation ? s_It->second.key : 0;
 }
 
+void WorldScript::BindTalkReset(void* p_Root, void* p_Fork, uint64_t p_Key) {
+    std::unique_lock s_Lock(g_Mutex);
+    if (p_Root)
+        g_ResetRoots[p_Root] = p_Key;
+    if (p_Fork)
+        g_ResetForks[p_Fork] = p_Key;
+}
+
+void WorldScript::ObserveTalkReset(void* p_Object, uint32_t p_Pin, bool p_Input) {
+    const bool s_Root = p_Input && p_Pin == PinId("Reset");
+    if (!s_Root && p_Pin != (p_Input ? PinId("In") : PinId("Out01")))
+        return;
+    std::shared_lock s_Lock(g_Mutex);
+    const auto& s_Map = s_Root ? g_ResetRoots : g_ResetForks;
+    if (const auto s_It = s_Map.find(p_Object); g_TalkAuthority && s_It != s_Map.end()) {
+        std::lock_guard s_QueueLock(g_FiredMutex);
+        g_TalkResets[s_It->second] = ++g_CompletionSequence;
+    }
+}
+
+std::unordered_map<uint64_t, uint64_t> WorldScript::TakeTalkResets() {
+    std::unique_lock s_Lock(g_Mutex);
+    std::unordered_map<uint64_t, uint64_t> s_Result;
+    s_Result.swap(g_TalkResets);
+    return s_Result;
+}
+
 void WorldScript::BindTalkPress(void* p_Button, void* p_Activation) {
     if (!p_Button || !p_Activation)
         return;
@@ -374,6 +406,7 @@ void WorldScript::SetTalkAuthority(bool p_On) {
     std::unique_lock s_Lock(g_Mutex);
     g_TalkAuthority = p_On;
     if (!p_On) {
+        g_TalkResets.clear();
         g_Attempts.clear();
         g_TalkRequests.clear();
         g_TalkCompletions.clear();

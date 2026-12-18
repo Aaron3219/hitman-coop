@@ -39,7 +39,8 @@ namespace coop {
 //     release poses and support for the extended drag contact format.
 // 47-48: development builds of story grants and NPC root offsets with the older drag format.
 // 49: negotiated story authority and NPC root offsets with the extended drag format.
-constexpr uint32_t kProtocolVersion = 49;
+// 50: distinct investigation claims and negotiated NPC transfers with animated roots.
+constexpr uint32_t kProtocolVersion = 50;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -189,7 +190,9 @@ struct MsgSceneInfo {
     bool Read(ByteReader& r);
 };
 
-enum NpcClaimKind : uint8_t { NpcClaim_Contact = 0, NpcClaim_StoryScene = 1, NpcClaim_StoryTalk = 2 };
+enum NpcClaimKind : uint8_t {
+    NpcClaim_Contact = 0, NpcClaim_StoryScene = 1, NpcClaim_StoryTalk = 2, NpcClaim_Investigation = 4
+};
 
 // Client to host: this game is running a reaction or an authored story scene for the actor.
 struct MsgNpcClaim {
@@ -456,23 +459,29 @@ struct MsgSkeleton {
     bool Read(ByteReader& r);
 };
 
-// Shared NPCs: each one is run by one player's game, its owner (whoever is nearer, decided by the
-// host), and played as a puppet in the other's.
+// The host selects the driver. The other game plays that driver's NPC as a puppet.
 enum NpcOwner : uint8_t {
     NpcOwner_Host = 0,
     NpcOwner_Client = 1,
 };
+
+enum class HandoffPhase : uint8_t { Commit, Offer, Ready, Refused };
+enum class OwnerReason : uint8_t { Proximity, Investigation, Scene, Talk, Director, Chase, Contact, Recovery };
 
 struct NpcOwnership {
     uint64_t id = 0;
     uint8_t owner = NpcOwner_Host;
     uint32_t authority = 0;
     Transform xf; // the outgoing driver's last position and rotation
+    std::optional<Transform> root;
+    uint32_t sampleMs = 0;
+    OwnerReason reason = OwnerReason::Proximity;
+    Vec3 velocity, angularVelocity; // estimated from successive driver samples, m/s and radians/s
 };
 
-constexpr size_t kMaxOwnershipsPerMsg = 36;
+// Six header bytes. A record is 59 bytes plus an optional 16-byte animated root.
+constexpr size_t kMaxOwnershipsPerMsg = (kMaxMessageSize - 6) / 75;
 
-// Host -> client: owners that changed (an NPC not listed yet is the host's). Reliable.
 // Every 10 s, where the sender's game has each NPC it lists (those it runs and those it plays as
 // the receiver's puppets), so the receiver can measure how far apart the two games are. Only
 // logged and shown (CO-OP > Diagnostics); unreliable, in parts of kMaxNpcChecksPerMsg.
@@ -500,9 +509,11 @@ struct MsgNpcCheck {
     bool Read(ByteReader& r);
 };
 
+// Reliable. Host sends Offer/Commit, guest replies Ready/Refused.
 struct MsgNpcOwners {
     uint32_t epoch = 0;
     std::vector<NpcOwnership> owners;
+    HandoffPhase phase = HandoffPhase::Commit;
 
     void Write(ByteWriter& w) const;
     bool Read(ByteReader& r);

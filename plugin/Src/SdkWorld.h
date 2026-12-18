@@ -24,6 +24,7 @@
 #include "MissionPresence.h"
 #include "MissionGraph.h"
 #include "StoryAuthority.h"
+#include "ActorMotionCode.h"
 
 #include "Glacier/EntityFactory.h"
 #include "Glacier/Enums.h"
@@ -65,6 +66,7 @@ public:
     void ReleaseRemoteVictim() override;
     void ListNpcs(std::vector<coop::NpcState>& p_Out) const override;
     bool IsStoryTalkTarget(uint64_t p_Id) const override { return m_StoryTalkTargets.contains(p_Id); }
+    bool CanResumeNpc(uint64_t p_Id) const override;
     bool HostDirectsStoryActor(uint64_t p_Id) const override;
     bool IsLocalStoryTalkActive(uint64_t p_Id) const override { return m_ActiveStoryTalks.contains(p_Id); }
     coop::NpcPlacement SetNpcTransform(uint64_t p_Id, const coop::Transform& p_Xf, std::optional<coop::Transform> p_Root = {}) override;
@@ -518,7 +520,8 @@ public:
     std::vector<std::pair<std::string, std::string>> TakeOutgoingEvents();
     void NoteItemPickup(const std::string& p_Json);
     void NoteBodyHidden(const std::string& p_Json);
-    void UpdateMissionSync(bool p_Synced);
+    using DriverReady = std::function<bool(uint64_t)>;
+    void UpdateMissionSync(bool p_Synced, const DriverReady& p_Ready);
     // A body's outfit changed in the partner's game (47 took its clothes): "id repositoryId charset
     // variation nude". Kept and tried again for a while when that body isn't down here yet.
     void ApplyPeerBodyOutfit(const std::string& p_Text);
@@ -547,6 +550,7 @@ public:
     void SampleSoloMotion(const std::vector<coop::NpcState>& p_Npcs);
     void StopSoloMotion();
     struct NpcPin {
+        ActorMotionCode::Stability stability;
         ZActor* actor = nullptr;
         double nextLog = 0;
         double nextStageLog = 0;
@@ -590,7 +594,7 @@ public:
     };
     std::vector<MissionStory> m_MissionStories;
     struct StoryScene {
-        ZEntityRef playing, screenplay, butlerReply;
+        ZEntityRef playing, screenplay;
     };
     std::vector<StoryScene> m_StoryScenes;
     struct StoryTalk {
@@ -604,29 +608,25 @@ public:
         const char* blockReason = nullptr;
         std::vector<void*> conditions;
         uint32_t activationPin = 0;
-        ZEntityRef screenplay, button, finish, role;
+        ZEntityRef screenplay, button, finish, role, reset;
         std::vector<ZEntityRef> destinations;
         std::vector<ZEntityRef> values;
         StoryAuthority::Protection protection;
         bool lambic = false;
         bool observedActive = false;
+        StoryAuthority::Cast cast;
+        uint64_t consumedFor = 0;
     };
     std::vector<StoryTalk> m_StoryTalks;
-    struct DirectedActor : StoryAuthority::Actor {
-        double deadline = 0;
-        double inactiveSince = -1;
-        StoryAuthority::Report report;
-        uint32_t token = 0;
-        double nextGrant = 0, grantExpires = 0;
-        bool verifying = false;
-        double verifyUntil = 0;
+    struct DirectedActor : StoryAuthority::InteractionCoordinator {
         std::vector<std::optional<bool>> before;
-        StoryAuthority::SnapshotResult result;
-        uint64_t timedOutRequest = 0;
         ZEntityRef completedDestination;
+        std::optional<coop::Vec3> lastPosition;
+        double nextMotionLog = 0;
         mutable const char* loggedDirectReason = nullptr;
     };
     std::unordered_map<uint64_t, DirectedActor> m_DirectedActors;
+    bool CastReserved(const StoryTalk& p_Talk) const;
     std::vector<StoryAuthority::Message> m_TalkEvents;
     double m_NextGateRefresh = 0;
     uint32_t m_NextPress = 0;
@@ -636,7 +636,7 @@ public:
         return m_PresenceSynced && WorldScript::Shared() && m_ScriptAuthority;
     }
     void ClearGateExpectations();
-    void UpdateTalkAuthority();
+    void UpdateTalkAuthority(const DriverReady& p_Ready);
     void ResetStoryAuthority();
     struct GateWriter {
         ZEntityRef entity;
@@ -648,6 +648,7 @@ public:
         std::optional<bool> expected;
         std::vector<GateWriter> writers;
         StoryAuthority::GateCorrection correction;
+        bool plainBool = false, outcome = false;
     };
     std::unordered_map<uint64_t, StoryGate> m_StoryGates;
     // Value leaves are passive; their write pins live on setter nodes.
@@ -742,7 +743,7 @@ public:
     void HidePeerQuestItem(const ZRepositoryID& p_Id, uint64_t p_Spawner);
     void CompletePeerQuestPickup(const PendingMissionAction& p_Action);
     bool ApplyPeerQuestItem(PendingMissionAction& p_Action);
-    void UpdateScriptSync();
+    void UpdateScriptSync(const DriverReady& p_Ready);
     bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring = false, std::optional<uint64_t> p_VoiceSpeaker = std::nullopt);
     void QueuePeerMissionAction(const std::string& p_Name, const std::string& p_Data, bool p_Restoring);
     void UpdatePeerVoices();
@@ -1159,4 +1160,5 @@ private:
     std::function<void(const std::string&)> m_Trace;
     mutable std::mutex m_ToastMutex;
     std::deque<Toast> m_Toasts;
+    double m_TalkWaitingAt = -1; // transient, never enters notification history
 };

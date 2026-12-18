@@ -36,11 +36,12 @@ game gets switched to the right build by itself.
 ./tools/fetch-sdk.ps1
 
 # 2. Configure, build and install both builds
-cmake -S . -B _build -G "Visual Studio 17 2022" -A x64 -DZHMMODSDK_DEVPKG_DIR="$PWD/_deps/devpkg"
-cmake --build _build --config RelWithDebInfo
+#    (CMakePresets.json: game-3290 configures _build, game-3280 configures _build-3280)
+cmake --preset game-3290
+cmake --build --preset game-3290
 cmake --install _build --config RelWithDebInfo --prefix _build/install
-cmake -S . -B _build-3280 -G "Visual Studio 17 2022" -A x64 -DCOOP_SDK=4.1.1 -DZHMMODSDK_DEVPKG_DIR="$PWD/_deps/old-4.1.1/devpkg"
-cmake --build _build-3280 --config RelWithDebInfo
+cmake --preset game-3280
+cmake --build --preset game-3280
 cmake --install _build-3280 --config RelWithDebInfo --prefix _build-3280/install
 
 # 3. Check the DLL will load next to the shipped SDK (exports, imports, SDK ABI, no VC++ runtime)
@@ -56,6 +57,11 @@ cmake --install _build-3280 --config RelWithDebInfo --prefix _build-3280/install
 core/build22/RelWithDebInfo/coop_tests.exe
 python -I tools/gametest/gametest.py installers netsim
 ```
+
+Editors: VS Code (with the recommended C/C++ and CMake Tools extensions), Visual Studio and CLion
+read `CMakePresets.json`; pick `game-3290` (or `game-3280` to see the 3.280 code paths) and
+IntelliSense uses the build's own flags. Personal presets go in `CMakeUserPresets.json`
+(git-ignored).
 
 Version strings: `core/include/coop/Session.h` (modVersion), `plugin/Src/CoopText.h`
 (c_ModVersion), `core/res/Version.h` (the DLL's and Test-Connection.exe's version resource),

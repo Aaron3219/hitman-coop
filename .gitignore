@@ -11,3 +11,4 @@
 *.user
 __pycache__/
 *.pyc
+CMakeUserPresets.json

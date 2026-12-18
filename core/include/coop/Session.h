@@ -13,6 +13,7 @@
 #include "Connection.h"
 #include "Interpolation.h"
 #include "Log.h"
+#include "NpcDriver.h"
 #include "Protocol.h"
 #include "Socket.h"
 #include "VictimPair.h"
@@ -92,6 +93,7 @@ public:
     // Mission NPCs only; the partner's stand-in must not be listed.
     virtual void ListNpcs(std::vector<NpcState>& p_Out) const = 0;
     virtual bool HostDirectsStoryActor(uint64_t /*p_Id*/) const { return false; }
+    virtual bool CanResumeNpc(uint64_t /*p_Id*/) const { return true; }
     virtual bool IsStoryTalkTarget(uint64_t /*p_Id*/) const { return false; }
     virtual bool IsLocalStoryTalkActive(uint64_t /*p_Id*/) const { return false; }
     virtual NpcPlacement SetNpcTransform(uint64_t p_Id, const Transform& p_Xf, std::optional<Transform> p_Root = {}) = 0;
@@ -326,12 +328,10 @@ public:
     // Our player restarted p_Scene (not one restarted for the partner): theirs restarts too.
     void OnLocalRestart(const std::string& p_Scene);
 
-    // Our game has a reason to run an NPC itself: our 47 hit it (a shot, a thrown item, a blow),
-    // or it started looking into something only our game knows of (a coin our 47 threw). If the
-    // partner's game runs it (a puppet here, whose AI is off and ignores all that), ours runs it
-    // from now on for p_Seconds, and the host is told (a client's claim). One we run already stays
-    // ours that long too, however the players stand. Called again, it keeps the claim.
+    // A physical hit needs a local reaction immediately. An investigation
+    // requests a transfer and leaves the current driver running until commit.
     void ClaimNpc(uint64_t p_Id, double p_Now, double p_Seconds = 3.0, const char* p_Why = "hit by our 47");
+    void InvestigateNpc(uint64_t p_Id, double p_Now, double p_Seconds);
 
     // Client only: the mission the host is in.
     bool GetHostScene(SceneDesc& p_Out) const;
@@ -348,6 +348,7 @@ public:
     void GetHostNpcs(std::vector<NpcState>& p_Out) const;
     bool Active() const { return m_Role != SessionRole::None; }
     bool Synced() const { return IsSynced(); }
+    bool CanDirectStoryActor(uint64_t p_Id) const;
 
     SessionConfig& Config() { return m_Config; }
 
@@ -376,6 +377,11 @@ private:
     // Shared NPCs: ownership (host), sending ours, playing the partner's.
     void UpdateSharedNpcs(double p_Now);
     void SetOwners(const std::vector<NpcOwnership>& p_Changes);
+    void SendOwners(HandoffPhase p_Phase, const std::vector<NpcOwnership>& p_Entries);
+    void ReceiveOwners(const MsgNpcOwners& p_Message, double p_Now);
+    NpcOwnership SampleOwner(const NpcState& p_Npc, uint8_t p_Owner, uint32_t p_Version,
+        OwnerReason p_Reason, double p_Now) const;
+    bool PrepareNpc(const NpcOwnership& p_Change);
     void ReconcilePuppets();
     bool HasRemoteNpc(uint64_t p_Id) const;
     void ReleasePuppets();
@@ -675,8 +681,9 @@ private:
     std::vector<NpcState> m_NpcScratch;
 
     // Shared NPCs
-    struct NpcAuthority { uint8_t owner; uint32_t version; };
-    std::unordered_map<uint64_t, NpcAuthority> m_NpcOwner;
+    std::unordered_map<uint64_t, NpcDriver> m_NpcOwner;
+    uint32_t m_NextAuthority = 0;
+    std::unordered_map<uint64_t, double> m_Investigating, m_ClientInvestigating, m_ClientContactUntil;
     struct NpcMotion {
         Transform xf;
         std::optional<Transform> root;
@@ -711,7 +718,6 @@ private:
         std::optional<NpcPlacement> lastPlacement;
         bool posed = false;
     };
-    std::unordered_map<uint64_t, double> m_OwnerChangedAt; // host: when each NPC last changed hands
     double m_TickNow = 0.0;                                 // the time of the tick under way
     std::unordered_map<uint64_t, Puppet> m_Puppets;   // NPCs the partner runs, as they stream them
     std::unordered_set<uint64_t> m_Puppeted;          // NPCs the world has as puppets now

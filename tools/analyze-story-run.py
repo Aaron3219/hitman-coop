@@ -60,7 +60,7 @@ GATE_CORRECTING_RE = re.compile(
     r"^host gate ([0-9a-fA-F]+) correcting to ([01]), dispatched=([01])$"
 )
 GATE_CORRECTED_RE = re.compile(
-    r"^host gate ([0-9a-fA-F]+) corrected to ([01]) via ([0-9a-fA-F]+) pin (\S+) "
+    r"^host gate ([0-9a-fA-F]+) corrected to ([01]) via ([0-9a-fA-F]+) pin (.+?) "
     r"\(attempt (\d+)\)$"
 )
 GATE_VALUE_RE = re.compile(r"^host gate ([0-9a-fA-F]+) = ([01])$")
@@ -128,6 +128,7 @@ class RunLog:
         self.gate_missing = []
         self.gate_failed = []
         self.owner_events = []
+        self.handoffs = []
         self.checks = []
         self.parse_errors = 0
 
@@ -156,7 +157,7 @@ def parse_log(path: str, index: int) -> RunLog:
                 log.start_ts = ts
             log.end_ts = ts
 
-            if (category == "motion" and msg.startswith(("before ", "checkpoint ", "solo probe "))) or (
+            if (category == "motion" and msg.startswith(("before ", "checkpoint ", "solo probe ", "driver "))) or (
                 category == "script" and msg.startswith((
                     "negotiated story authority", "one-shot solo", "talk button ", "talk verify ",
                     "talk activation ", "talk native ", "talk OnDone ", "talk fork failed",
@@ -346,6 +347,10 @@ def parse_log(path: str, index: int) -> RunLog:
                     continue
 
             if category == "npc":
+                handoff = re.match(r"handoff ([0-9a-fA-F]+) (version=.*)", msg)
+                if handoff:
+                    log.handoffs.append((ts, norm_id(handoff[1]), handoff[2]))
+                    continue
                 match = OWNER_RE.match(msg)
                 if match:
                     changes = [
@@ -653,6 +658,31 @@ def print_ownership(logs, story_actors, max_events):
             print(f"    {ts[11:]} {log.name} {npc} -> {'client' if owner == 'c' else 'host'}")
         if len(story_events) > max_events:
             print(f"    ... {len(story_events) - max_events} more story-actor handoffs")
+    for log in logs:
+        details = [(ts, actor, msg) for ts, actor, msg in log.handoffs if actor in story_actors]
+        for ts, actor, msg in details[:max_events]:
+            print(f"    {ts[11:]} {log.name} {actor} {msg}")
+
+
+def print_native(log, story_actors, max_events):
+    if not log.native:
+        return
+    print(f"\n--- Native story and motion events ({log.name}) ---")
+    peaks = {}
+    for ts, msg in log.native:
+        match = re.match(r"(?:checkpoint|before) ([0-9a-fA-F]+) .*?\bdrift=(\d+(?:\.\d+)?)", msg)
+        if match:
+            actor = norm_id(match[1])
+            peaks[actor] = max(peaks.get(actor, (-1, "")), (float(match[2]), ts))
+    if peaks:
+        actor = max(peaks, key=peaks.get)
+        drift, ts = peaks[actor]
+        print(f"  peak pre-correction drift {drift:.3f} m at {ts[11:]} actor={actor}")
+        for actor in sorted(story_actors.intersection(peaks), key=peaks.get, reverse=True)[:max_events]:
+            drift, ts = peaks[actor]
+            print(f"  story actor={actor} peak={drift:.3f} m at {ts[11:]}")
+    for ts, msg in log.native[:max_events]:
+        print(f"  {ts[11:]} {msg}")
 
 
 def print_checks(logs, max_events):
@@ -716,8 +746,8 @@ def print_attention(logs):
                 notes.append(f"{log.name} {ts[11:]} native verification failed: {msg}")
             elif msg == "negotiated story authority: off":
                 notes.append(f"{log.name} {ts[11:]} story authority disabled")
-    if protocols != {49}:
-        notes.append(f"protocol versions seen: {sorted(protocols) or 'missing'} (expected 49 on all logs)")
+    if protocols != {50} or any(not log.protocols for log in logs):
+        notes.append(f"protocol versions seen: {sorted(protocols) or 'missing'} (expected 50 on all logs)")
 
     games = {log.game for log in logs}
     if len(games) > 1 or any(not log.game for log in logs):
@@ -760,6 +790,7 @@ def print_attention(logs):
         notes.append(f"{dropped} local talk request(s) dropped before sending")
 
     for log in logs:
+        final_actors = None
         for _, kind, msg in log.discovery:
             if kind == "talk prompt gates":
                 match = TALK_PROMPT_GATES_RE.match(msg)
@@ -770,9 +801,9 @@ def print_attention(logs):
                 if match and match.group(2) is not None and int(match.group(3)) == 0 and int(match.group(2)) > 0:
                     notes.append(f"{log.name}: host found value gates but none with writable inputs")
             elif kind == "talk actors":
-                match = TALK_ACTORS_RE.match(msg)
-                if match and int(match.group(1)) < int(match.group(2)):
-                    notes.append(f"{log.name}: only {match.group(1)} of {match.group(2)} talk actors resolved")
+                final_actors = TALK_ACTORS_RE.match(msg)
+        if final_actors and int(final_actors.group(1)) < int(final_actors.group(2)):
+            notes.append(f"{log.name}: only {final_actors.group(1)} of {final_actors.group(2)} talk actors resolved")
 
     if any(not log.discovery for log in logs):
         for log in logs:
@@ -833,14 +864,12 @@ def main(argv=None):
     print_header(logs)
     print_discovery(logs)
     print_talk(logs, max_events)
+    story_actors = collect_story_actors(logs)
     for log in logs:
-        if log.native:
-            print(f"\n--- Native story and motion events ({log.name}) ---")
-            for ts, msg in log.native[:max_events]:
-                print(f"  {ts[11:]} {msg}")
+        print_native(log, story_actors, max_events)
     print_directors(logs, max_events)
     print_gates(logs, max_events)
-    print_ownership(logs, collect_story_actors(logs), max_events)
+    print_ownership(logs, story_actors, max_events)
     print_checks(logs, max_events)
     print_attention(logs)
     return 0

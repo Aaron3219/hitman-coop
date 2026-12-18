@@ -645,6 +645,197 @@ TEST(Story_TalkWithoutPresenceBindingStillBlocksWhileGrantedOrAtDestination) {
     CHECK(!StoryAuthority::ShouldBlockTalk(true, true, a.Blocks(21, false, false), false));
 }
 
+TEST(Story_NestedPromptDependenciesProtectOnlyTheirOwnGates) {
+    int prompt, pred, state, flag, other;
+    StoryAuthority::Dependencies graph;
+    graph.Link(&prompt, &pred);
+    graph.Link(&pred, &state);
+    graph.Link(&pred, &flag);
+    graph.Link(&state, &pred);
+    StoryAuthority::Protection active;
+    graph.Protect(&prompt, { { &state, 7 } }, active);
+    CHECK(active.Protects(&other, 7));
+    CHECK(active.Protects(&flag, 0));
+    CHECK(!active.Protects(&other, 8));
+    CHECK(!active.Protects(&other, 0));
+}
+
+TEST(Story_ControllerWriterMustSelectOnePublicMember) {
+    int member, other;
+    MissionGraph::Effects e;
+    e.Add(&member, true);
+    CHECK(e.SingleState() == &member);
+    CHECK(!e.SingleWriter());
+    e.Add(&other, true);
+    CHECK(!e.SingleState());
+    MissionGraph::Effects unknown;
+    unknown.Add(&member, true);
+    unknown.Add(nullptr, true);
+    CHECK(!unknown.SingleState());
+}
+
+TEST(Story_OverlappingCastsReserveOnlyTheirSharedParticipants) {
+    StoryAuthority::Cast a, b, separate;
+    a.Include(0);
+    b.Include(0);
+    CHECK(!a.Overlaps(b));
+    a.Include(10);
+    a.Include(11);
+    b.Include(11);
+    b.Include(12);
+    separate.Include(15);
+    CHECK(a.Overlaps(b));
+    CHECK(!a.Overlaps(separate));
+    CHECK(!a.Contains(12));
+}
+
+TEST(Story_PromptSnapshotRequiresAValidActorAndKey) {
+    using StoryAuthority::ConsumedPrompt;
+    const ConsumedPrompt p { 11, 42 };
+    const auto decoded = ConsumedPrompt::Parse(p.Encode());
+    REQUIRE(decoded);
+    CHECK(decoded->actor == 11 && decoded->key == 42);
+    CHECK(!ConsumedPrompt::Parse("U 11 -1"));
+    CHECK(!ConsumedPrompt::Parse("U 0 42"));
+    CHECK(!ConsumedPrompt::Parse("U 11 42 extra"));
+}
+
+TEST(Story_ProgressOutlivesMovementButNeverReopensConsumedPrompts) {
+    StoryAuthority::Actor a;
+    a.Consume(11);
+    a.ObserveContinuation(1., true);
+    a.ObserveContinuation(6., false);
+    CHECK(a.Directs(false));
+    a.ObserveContinuation(7., true);
+    a.ObserveContinuation(8., false);
+    CHECK(a.Directs(false));
+    a.ObserveContinuation(14., false);
+    CHECK(!a.Directs(false));
+    CHECK(a.Blocks(11, true, false));
+    CHECK(!a.Blocks(12, true, false));
+}
+
+TEST(Story_SharedReachabilityDoesNotConsumeAnUnplayedAlternative) {
+    StoryAuthority::InteractionCoordinator c;
+    REQUIRE(c.Begin(10, false, 0));
+    c.ObserveDone(3);
+    REQUIRE(c.Commit(10, 1, [] { return true; }));
+    c.ConfirmChoice(10);
+    CHECK(c.Blocks(10, true, false));
+    // Both prompts can reach D, but only 11 can also reach E.
+    CHECK(!c.Blocks(11, true, false));
+    REQUIRE(c.Begin(11, true, 1));
+}
+
+TEST(Story_ResetAfterDoneWinsEvenWhenDrainedFirstOrDuringVerification) {
+    int scene, root;
+    SetWatched({ { .object = &scene, .key = 42, .shared = true, .source = Source::StoryScene } });
+    SetTalkAuthority(true);
+    BindTalkReset(&root, nullptr, 10);
+    for (int order = 0; order < 3; ++order) {
+        StoryAuthority::InteractionCoordinator c;
+        REQUIRE(c.Begin(10, false, 0));
+        ArmTalk(42, 1);
+        OnPin(&scene, PinId("OnStart"), Value_None, 0, nullptr, false);
+        if (order == 0)
+            ObserveTalkReset(&root, PinId("Reset"), true);
+        OnPin(&scene, PinId("OnDone"), Value_None, 0, nullptr, false);
+        if (order == 1)
+            ObserveTalkReset(&root, PinId("Reset"), true);
+        for (auto [key, sequence] : TakeTalkResets())
+            c.ObserveReset(key, sequence);
+        const auto done = TakeTalkCompletions();
+        REQUIRE(done.size() == 1 && done.front().ForGrant(42, 1));
+        c.ObserveDone(done.front().sequence);
+        if (order == 2) {
+            ObserveTalkReset(&root, PinId("Reset"), true);
+            for (auto [key, sequence] : TakeTalkResets())
+                c.ObserveReset(key, sequence);
+        }
+        REQUIRE(c.Commit(10, 1, [] { return true; }));
+        c.ConfirmChoice(10);
+        CHECK(c.Blocks(10, true, false) == (order == 0));
+    }
+    SetWatched({});
+}
+
+TEST(Story_GrantReservesCastAndWaitsForEveryDriver) {
+    using namespace StoryAuthority;
+    InteractionCoordinator c;
+    Cast cast;
+    cast.Include(1);
+    cast.Include(2);
+    REQUIRE(c.Request(10, true, 0, 77, cast, 2.));
+    CHECK(c.Reserves(2));
+    CHECK(!c.Request(11, false, 0, 0, cast, 2.1));
+    CHECK(c.Advance(2.2, true, [](uint64_t id) { return id == 1; }) == GrantDecision::Waiting);
+    CHECK(!c.prompt && c.serial == 0);
+    CHECK(c.Advance(2.5, true, [](uint64_t) { return true; }) == GrantDecision::Granted);
+    CHECK(c.prompt == 10 && c.serial == 1 && c.Reserves(2));
+    REQUIRE(c.End(10, 1));
+    CHECK(!c.Reserves(2));
+    REQUIRE(c.Request(12, false, 1, 0, cast, 3.));
+    CHECK(c.Advance(5., true, [](uint64_t) { return true; }) == GrantDecision::Refused);
+    CHECK(!c.Reserves(1) && c.serial == 1);
+    REQUIRE(c.Request(12, false, 1, 0, cast, 6.));
+    CHECK(c.Advance(6.1, false, [](uint64_t) { return true; }) == GrantDecision::Refused);
+    CHECK(c.serial == 1 && !c.prompt);
+}
+
+TEST(Story_RejectionOnlyClearsTheMatchingGuestPress) {
+    using namespace StoryAuthority;
+    CHECK(!Message::Parse("N 10 5 0 42", true));
+    CHECK(!Message::Parse("N 10 5 0 0", false));
+    const auto rejected = Message::Parse("N 10 5 0 42", false);
+    REQUIRE(rejected);
+    InteractionCoordinator c;
+    c.press = { 10, 43, 2., 1.f };
+    CHECK(!c.RejectPress(10, rejected->token));
+    CHECK(!c.RejectPress(11, 43));
+    CHECK(c.RejectPress(10, 43));
+    CHECK(!c.press.key);
+}
+
+TEST(Story_LeavingEscortStateDoesNotRewindProgress) {
+    StoryAuthority::Actor a;
+    REQUIRE(a.Begin(10, true, 0));
+    REQUIRE(a.Commit(10, 1, [] { return true; }));
+    a.Consume(10);
+    a.Consume(11); // another introduction leading to the same transition
+    CHECK(a.Directs(false));
+    CHECK(a.Blocks(10, true, false));
+    CHECK(a.Blocks(11, true, false));
+    CHECK(!a.Blocks(12, true, false));
+    CHECK(!a.Begin(11, false, 1));
+    REQUIRE(a.Begin(12, true, 1));
+    REQUIRE(a.End(12, 2));
+    CHECK(a.Directs(false));
+    CHECK(a.Blocks(11, true, false));
+    a.ResetPrompt(11);
+    CHECK(!a.Blocks(11, true, false));
+    CHECK(a.Blocks(10, true, false));
+    a.ResetPrompt(10);
+    CHECK(!a.Directs(false));
+}
+
+TEST(Story_ResetOnlyRearmsTheBoundPrompt) {
+    int root, fork, other;
+    SetWatched({});
+    SetTalkAuthority(true);
+    BindTalkReset(&root, &fork, 42);
+    ObserveTalkReset(&other, PinId("Reset"), true);
+    ObserveTalkReset(&root, PinId("Reset"), false);
+    ObserveTalkReset(&fork, PinId("In"), false);
+    CHECK(TakeTalkResets().empty());
+    ObserveTalkReset(&root, PinId("Reset"), true);
+    ObserveTalkReset(&fork, PinId("In"), true);
+    ObserveTalkReset(&fork, PinId("Out01"), false);
+    const auto resets = TakeTalkResets();
+    CHECK(resets.size() == 1 && resets.contains(42));
+    CHECK(TakeTalkResets().empty());
+    SetWatched({});
+}
+
 TEST(Story_CancelAndFailedReplayReleaseDirectionButKeepSerial) {
     StoryAuthority::Actor a;
     REQUIRE(a.Begin(10, true, 0));
@@ -804,6 +995,14 @@ TEST(Script_TalkAuthorityDoesNotBlockWhenScriptSharingIsOff) {
     CHECK(BlocksReplay(&s_Request, PinId("SetTrue")));
     CHECK(TakeTalkRequests() == std::vector<uint64_t>{ 13 });
     Clear();
+}
+
+TEST(Story_OnlyPassiveMissionOutcomesUsePropertyFallback) {
+    using StoryAuthority::CanWriteOutcomeProperty;
+    CHECK(CanWriteOutcomeProperty(true, true, false));
+    CHECK(!CanWriteOutcomeProperty(false, true, false)); // derived condition
+    CHECK(!CanWriteOutcomeProperty(true, false, false)); // prerequisite only
+    CHECK(!CanWriteOutcomeProperty(true, true, true));   // native input dispatched
 }
 
 TEST(Story_GateCorrectionIsBoundedAndStopsForAnUnwritableValue) {

@@ -8,6 +8,7 @@
 #include "coop/BodyHandling.h"
 #include "coop/Connection.h"
 #include "coop/Interpolation.h"
+#include "coop/NpcAuthority.h"
 #include "coop/Protocol.h"
 
 using namespace coop;
@@ -289,6 +290,58 @@ TEST(Protocol_PoseFitsAndRoundTrips) {
     CHECK(!Decode(Encode(m), o));
 }
 
+
+TEST(Authority_MotionUsesShortestArcAndIgnoresDiscontinuities) {
+    NpcOwnership seed;
+    seed.xf = { { .2f, 0, -.1f }, { 0, 0, -std::sin(.1f), -std::cos(.1f) } };
+    EstimateMotion(seed, {}, .1);
+    CHECK(std::abs(seed.velocity.x - 2.f) < .001f);
+    CHECK(std::abs(seed.velocity.z + 1.f) < .001f);
+    CHECK(std::abs(seed.angularVelocity.z - 2.f) < .001f);
+    EstimateMotion(seed, {}, 0.);
+    CHECK(Length(seed.velocity) == 0 && Length(seed.angularVelocity) == 0);
+    seed.xf.pos.z = 9.f;
+    EstimateMotion(seed, {}, .05);
+    CHECK(Length(seed.velocity) == 0);
+}
+
+TEST(Authority_ContestedPromptKeepsDriverUnlessHigherPriorityClaimWins) {
+    NpcClaims claims {};
+    claims.talkTarget = true;
+    CHECK(ChooseNpcOwner(claims, NpcOwner_Client, 1, 7, {}).owner == NpcOwner_Client);
+    CHECK(ChooseNpcOwner(claims, NpcOwner_Host, 7, 1, {}).owner == NpcOwner_Host);
+    claims.directed = claims.clientInvestigation = true;
+    CHECK(ChooseNpcOwner(claims, NpcOwner_Client, 7, 1, {}).owner == NpcOwner_Host);
+    claims.clientContact = true;
+    CHECK(ChooseNpcOwner(claims, NpcOwner_Host, 1, 7, {}).owner == NpcOwner_Client);
+}
+
+TEST(Protocol_HandoffChecksVersionRootAndPacketBudget) {
+    MsgNpcOwners m, out;
+    m.epoch = 4;
+    m.phase = HandoffPhase::Offer;
+    NpcOwnership entry { 13, NpcOwner_Client, 2, {} };
+    entry.root = Transform { { 1.f, 2.f, 3.f }, {} };
+    entry.sampleMs = 123;
+    entry.velocity = { 1.f, -2.f, 3.f };
+    entry.angularVelocity = { 0.f, 0.f, 1.5f };
+    m.owners.assign(kMaxOwnershipsPerMsg, entry);
+    const auto bytes = Encode(m);
+    CHECK(bytes.size() <= kMaxMessageSize);
+    REQUIRE(Decode(bytes, out));
+    CHECK(out.phase == HandoffPhase::Offer);
+    REQUIRE(out.owners.back().root.has_value());
+    CHECK(out.owners.back().root->pos.z == 3.f && out.owners.back().sampleMs == 123);
+    CHECK(out.owners.back().velocity.y == -2.f && out.owners.back().angularVelocity.z == 1.5f);
+    m.owners.front().velocity.z = 100000.f;
+    CHECK(!Decode(Encode(m), out));
+    m.owners.front().velocity = {};
+    m.owners.front().root->pos.z = 100.f;
+    CHECK(!Decode(Encode(m), out));
+    m.owners.front().root.reset();
+    m.owners.front().authority = 0;
+    CHECK(!Decode(Encode(m), out));
+}
 
 TEST(Protocol_NpcClaimRoundTripsAndRejectsNoId) {
     MsgNpcClaim m { 7, 0x1234abcdull, 450 }, o;

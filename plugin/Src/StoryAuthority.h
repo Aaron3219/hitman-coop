@@ -1,15 +1,54 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace StoryAuthority {
 
-// R requests a grant. G/H identify the approved initiator. D/C report
+class Cast {
+    std::unordered_set<uint64_t> m_Actors;
+public:
+    void Include(uint64_t p_Id) {
+        if (p_Id)
+            m_Actors.insert(p_Id);
+    }
+    bool Contains(uint64_t p_Id) const { return m_Actors.contains(p_Id); }
+    bool operator==(const Cast&) const = default;
+    template<class Ready>
+    bool AllReady(Ready p_Ready) const {
+        return !m_Actors.empty() && std::ranges::all_of(m_Actors, p_Ready);
+    }
+    bool Overlaps(const Cast& p_Other) const {
+        for (auto s_Id : m_Actors)
+            if (p_Other.Contains(s_Id))
+                return true;
+        return false;
+    }
+};
+
+// Only part of a complete host revision. Restoring a choice never plays a scene.
+struct ConsumedPrompt {
+    uint64_t actor, key;
+    std::string Encode() const { return "U " + std::to_string(actor) + " " + std::to_string(key); }
+    static std::optional<ConsumedPrompt> Parse(const std::string& p_Line) {
+        std::istringstream s_Input(p_Line);
+        ConsumedPrompt s_Item {};
+        char s_Command;
+        if (p_Line.find('-') != std::string::npos || !(s_Input >> s_Command >> s_Item.actor >> s_Item.key) ||
+            s_Command != 'U' || !s_Item.actor || !s_Item.key || !s_Input.eof())
+            return {};
+        return s_Item;
+    }
+};
+
+// R requests a grant. N refuses that press token without advancing the serial.
+// G/H identify the approved initiator. D/C report
 // completion or cancellation. Host results travel inside a full gate revision.
 // S resynchronizes an idle client that missed a grant during scene discovery.
 struct Message {
@@ -25,10 +64,13 @@ struct Message {
             !(s_In >> s_Event.command >> s_Event.request >> s_Event.actor >> s_Event.serial) ||
             !s_Event.request || !s_Event.actor)
             return {};
-        if ((s_Event.command == 'R' || s_Event.command == 'G') && (!(s_In >> s_Event.token) || !s_Event.token))
+        if ((s_Event.command == 'R' || s_Event.command == 'G' || s_Event.command == 'N') &&
+            (!(s_In >> s_Event.token) || !s_Event.token))
             return {};
         if (!s_In.eof())
             return {};
+        if (!p_Host && s_Event.command == 'N')
+            return s_Event;
         if (p_Host && (s_Event.command == 'R' || (s_Event.command == 'A' && s_Event.serial)))
             return s_Event;
         if (s_Event.serial && (s_Event.command == 'D' || s_Event.command == 'C' ||
@@ -126,6 +168,12 @@ constexpr bool WriterValue(uint32_t p_TargetPin, uint32_t p_SetTrue) {
 
 enum class Outcome { Waiting, Complete, Failed };
 
+// A condition can reflect local range or disguise. Only an authored
+// completion target is evidence that the game intends to write this value.
+constexpr bool CanWriteOutcomeProperty(bool p_PlainBool, bool p_Outcome, bool p_Dispatched) {
+    return p_PlainBool && p_Outcome && !p_Dispatched;
+}
+
 // Static reachability includes other controllers and untaken branches.
 // Ambiguous transitions cannot safely retain ownership or suppress a prompt.
 class DestinationChange {
@@ -167,6 +215,34 @@ public:
     }
 };
 
+// Keep the edges even when discovery has already visited a shared predicate
+// through another prompt. Only freeze this prompt's reachable inputs.
+class Dependencies {
+    std::unordered_multimap<const void*, const void*> m_Inputs;
+public:
+    void Link(const void* p_From, const void* p_To) {
+        if (p_From && p_To && p_From != p_To)
+            m_Inputs.emplace(p_From, p_To);
+    }
+
+    void Protect(const void* p_Root, const std::unordered_map<const void*, uintptr_t>& p_Controllers,
+        Protection& p_Protection) const {
+        std::unordered_set<const void*> s_Seen;
+        std::vector<const void*> s_Stack { p_Root };
+        while (!s_Stack.empty()) {
+            const auto* s_Value = s_Stack.back();
+            s_Stack.pop_back();
+            if (!s_Seen.insert(s_Value).second)
+                continue;
+            const auto s_Controller = p_Controllers.find(s_Value);
+            p_Protection.Include(s_Value, s_Controller == p_Controllers.end() ? 0 : s_Controller->second);
+            const auto [s_First, s_End] = m_Inputs.equal_range(s_Value);
+            for (auto s_It = s_First; s_It != s_End; ++s_It)
+                s_Stack.push_back(s_It->second);
+        }
+    }
+};
+
 // A talk prompt is blocked by an active grant/current destination even when
 // discovery did not bind its native busy predicate.
 inline bool ShouldBlockTalk(bool p_Synced, bool p_Share, bool p_Busy, bool p_PeerBlocked) {
@@ -190,7 +266,34 @@ struct Actor {
     }
     Press press;
 
-    bool Directs(bool p_DestinationCurrent) const { return prompt || (completed && p_DestinationCurrent); }
+    // The controller can move on while the same AI is still walking its
+    // route. Only an authored reset undoes a confirmed story choice.
+    std::unordered_set<uint64_t> consumed;
+    bool following = false;
+    double idleSince = -1;
+    void Consume(uint64_t p_Key) {
+        consumed.insert(p_Key);
+        following = true;
+        idleSince = -1;
+    }
+    void ResetPrompt(uint64_t p_Key) {
+        consumed.erase(p_Key);
+        if (consumed.empty())
+            following = false;
+    }
+    void ObserveContinuation(double p_Now, bool p_Active) {
+        if (!following)
+            return;
+        if (p_Active || prompt)
+            idleSince = -1;
+        else if (idleSince < 0)
+            idleSince = p_Now;
+        else if (p_Now - idleSince >= 5.0)
+            following = false;
+    }
+    bool Directs(bool p_DestinationCurrent) const {
+        return prompt || following || (completed && p_DestinationCurrent);
+    }
 
     bool IsRetryOfGrant(bool p_Guest, uint32_t p_Serial) const {
         return prompt && !accepted && guest == p_Guest && p_Serial < serial && p_Serial + 1 == serial;
@@ -229,11 +332,11 @@ struct Actor {
     bool Blocks(uint64_t p_Key, bool p_Host, bool p_AtDestination, bool p_NativeActive = false) const {
         if (prompt)
             return prompt != p_Key || guest == p_Host || p_NativeActive;
-        return p_AtDestination;
+        return p_AtDestination || consumed.contains(p_Key);
     }
 
     bool Begin(uint64_t p_Key, bool p_Guest, uint32_t p_Expected) {
-        if (!p_Key || prompt || serial != p_Expected || serial == UINT32_MAX)
+        if (!p_Key || prompt || consumed.contains(p_Key) || serial != p_Expected || serial == UINT32_MAX)
             return false;
         accepted = false;
         prompt = p_Key;
@@ -261,6 +364,110 @@ struct Actor {
         prompt = 0;
         return true;
     }
+};
+
+enum class GrantDecision { Waiting, Granted, Refused };
+
+// Host requests reserve the resolved cast before any serial is issued. This
+// coordinator owns the attempt lifecycle. The adapter supplies live game
+// conditions and performs native activation only after Granted.
+struct InteractionCoordinator : Actor {
+    struct RequestState {
+        uint64_t key;
+        bool guest;
+        uint32_t expected, token;
+        double at;
+        float distance;
+    };
+    std::optional<RequestState> pending;
+    Cast cast;
+    double deadline = 0, inactiveSince = -1;
+    Report report;
+    uint32_t token = 0;
+    double nextGrant = 0, grantExpires = 0;
+    bool verifying = false;
+    double verifyUntil = 0;
+    SnapshotResult result;
+    uint64_t timedOutRequest = 0;
+
+    uint64_t ReservedKey() const { return pending ? pending->key : prompt; }
+    bool Reserves(uint64_t p_Id) const { return ReservedKey() && cast.Contains(p_Id); }
+    bool Conflicts(uint64_t p_Key, const Cast& p_Cast) const {
+        return ReservedKey() && ReservedKey() != p_Key && cast.Overlaps(p_Cast);
+    }
+
+    bool Request(uint64_t p_Key, bool p_Guest, uint32_t p_Expected, uint32_t p_Token,
+        const Cast& p_Cast, double p_Now, float p_Distance = 0) {
+        if (!p_Key || ReservedKey() || consumed.contains(p_Key) || p_Expected != serial ||
+            (p_Guest && !p_Token) || p_Distance < 0)
+            return false;
+        pending = RequestState { p_Key, p_Guest, p_Expected, p_Token, p_Now, p_Distance };
+        cast = p_Cast;
+        return true;
+    }
+
+    template<class Ready>
+    GrantDecision Advance(double p_Now, bool p_Available, Ready p_Ready) {
+        if (!pending)
+            return GrantDecision::Refused;
+        const auto s_Request = *pending;
+        // Leave time for the grant to reach the guest within its two-second press window.
+        if (p_Available && p_Now >= s_Request.at && p_Now - s_Request.at < 1.5) {
+            if (!cast.AllReady(p_Ready))
+                return GrantDecision::Waiting;
+            pending.reset();
+            if (Begin(s_Request.key, s_Request.guest, s_Request.expected))
+                return GrantDecision::Granted;
+        }
+        pending.reset();
+        return GrantDecision::Refused;
+    }
+
+    void StartAttempt(const Cast& p_Cast, uint32_t p_Token, double p_Now, bool p_Solo) {
+        cast = p_Cast;
+        token = p_Token;
+        accepted = p_Solo;
+        deadline = p_Now + 120.0;
+        nextGrant = p_Now + .4;
+        grantExpires = p_Now + 3.0;
+        timedOutRequest = 0;
+        verifying = false;
+        inactiveSince = -1;
+        report = {};
+        m_Reset = m_Done = 0;
+    }
+
+    bool RejectPress(uint64_t p_Key, uint32_t p_Token) {
+        if (!p_Token || press.token != p_Token || press.key != p_Key)
+            return false;
+        press = {};
+        return true;
+    }
+
+    bool ShowWaiting(double p_Now) const {
+        return (press.key && p_Now - press.at >= .5) ||
+            (pending && !pending->guest && p_Now - pending->at >= .5);
+    }
+
+    bool ExpirePress(double p_Now) {
+        return press.key && p_Now - press.at > 2. && RejectPress(press.key, press.token);
+    }
+
+    void ObserveReset(uint64_t p_Key, uint64_t p_Sequence) {
+        ResetPrompt(p_Key);
+        if (prompt == p_Key)
+            m_Reset = std::max(m_Reset, p_Sequence);
+    }
+    void ObserveDone(uint64_t p_Sequence) { m_Done = p_Sequence; }
+
+    // Reachability alone cannot prove two questions are equivalent. Persist
+    // only the executed choice, unless its authored reset already followed it.
+    void ConfirmChoice(uint64_t p_Key) {
+        if (completed && m_Reset <= m_Done)
+            Consume(p_Key);
+    }
+private:
+    uint64_t m_Reset = 0, m_Done = 0;
 };
 
 // Controller identities are local. Only the stable key of the selected member

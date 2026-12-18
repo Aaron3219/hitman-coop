@@ -1851,9 +1851,9 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
 
         const float s_Dt = static_cast<float>(std::min(p_UpdateEvent.m_RealTimeDelta.ToSeconds(), 0.25));
 
-        // NPCs in earshot of something our 47 threw or fired are ours to run while they look into it.
+        // Request local investigation without interrupting an active encounter.
         for (const uint64_t s_Id : m_World.TakeNoiseClaims())
-            m_Session->ClaimNpc(s_Id, s_Now, 30.0, "heard something our 47 threw or fired");
+            m_Session->InvestigateNpc(s_Id, s_Now, 30.0);
 
         // Whatever goes wrong in the session (out of memory, a bug), the game goes on without it.
         try {
@@ -1931,7 +1931,9 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     m_World.UpdatePauseCap();
     UpdateWaitForPartner(s_Now, m_FrameStatus);
     m_World.UpdateRestart(m_LevelState == static_cast<int>(ZLevelManager::EGameState::EGS_Playing));
-    m_World.UpdateMissionSync(m_FrameStatus.synced);
+    m_World.UpdateMissionSync(m_FrameStatus.synced, [this](uint64_t p_Id) {
+        return m_Session && m_Session->CanDirectStoryActor(p_Id);
+    });
 
     // What the world tells the partner itself (a body's clothes taken, an item dropped). Kept while
     // not synced (the partner loading in): taken then, a stripped body stayed dressed for them.
@@ -2620,6 +2622,7 @@ void HitmanCoop::OnMissionRestarted(const std::string& p_Scene) {
 }
 
 static void NoteScriptPin(const ZEntityRef& p_Entity, uint32_t p_PinId, const ZObjectRef& p_Data, bool p_Input) {
+    WorldScript::ObserveTalkReset(p_Entity.m_pObj, p_PinId, p_Input);
     if (!WorldScript::MightWatch(p_Entity.m_pObj))
         return;
 
@@ -2883,10 +2886,8 @@ DEFINE_PLUGIN_DETOUR(
         // our 47, it turned sick): that goes on in our game only, so ours runs the NPC for the
         // length of it. Run by the partner's game it stood where it was, a "?" over its head.
         if (s_Connected && m_Session->Synced() && !c_PartnerKillEvents.contains(s_Name) && s_Name != "Kill" && s_Name != "Pacify") {
-            for (const uint64_t s_Id : m_World.NpcsNamedIn(s_Json)) {
-                const std::string s_Why = "is in our game's " + s_Name;
-                m_Session->ClaimNpc(s_Id, Now(), 40.0, s_Why.c_str());
-            }
+            for (const uint64_t s_Id : m_World.NpcsNamedIn(s_Json))
+                m_Session->InvestigateNpc(s_Id, Now(), 40.0);
         }
 
         // Ours to count and tell: not a kill made only to mirror the partner's game, nor one of the

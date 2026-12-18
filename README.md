@@ -341,8 +341,8 @@ See [BUILDING.md](BUILDING.md). Short version (Visual Studio 2022, CMake, PowerS
 
 ```powershell
 ./tools/fetch-sdk.ps1
-cmake -S . -B _build -G "Visual Studio 17 2022" -A x64 -DZHMMODSDK_DEVPKG_DIR="$PWD/_deps/devpkg"
-cmake --build _build --config RelWithDebInfo
+cmake --preset game-3290
+cmake --build --preset game-3290
 cmake --install _build --config RelWithDebInfo --prefix _build/install
 ./tools/check-dll.ps1
 ./tools/package.ps1
