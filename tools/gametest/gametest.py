@@ -351,6 +351,11 @@ class Partner:
 
 # --- reading the mod's log ---------------------------------------------------------------------
 
+# Why a puppet whose owner dropped it runs its own AI again. Up to protocol 49 it stayed the
+# partner's and the log said so; from protocol 50 the host takes it back as a recovery hand-over.
+RELEASED_BY_OWNER = r"absent in the owner's game|handoff \S+ .*reason=recovery"
+
+
 def last_line(lines, pattern):
     rx = re.compile(pattern)
     for line in reversed(lines):
@@ -592,7 +597,7 @@ def scenario_npc(g, r, ctx):
     p.send("npcdrop")
     s = g.wait("puppets released", lambda s: s["npc"]["puppets"] < before, 15)
     r.check("NPCs removed by their owner get local AI back", s["npc"]["puppets"] < before, f"{before} -> {s['npc']['puppets']}")
-    r.check("the log says why", g.wait_log(r"absent in the owner's game", 5, start) is not None)
+    r.check("the log says why", g.wait_log(RELEASED_BY_OWNER, 5, start) is not None)
     p.send("npcback")
     s = g.wait("puppets again", lambda s: s["npc"]["puppets"] > 0, 15)
     r.check("they become puppets again when the positions come back", s["npc"]["puppets"] > 0, s["npc"])
@@ -1008,7 +1013,7 @@ def scenario_netsim(r, ctx):
         # A reliable removal releases actors missing from the bot's scene.
         since = len(host_lines())
         partner.send("npcdrop")
-        r.check("netsim: NPCs removed by their owner get local AI back", wait_host(r"absent in the owner's game", 14, since) is not None)
+        r.check("netsim: NPCs removed by their owner get local AI back", wait_host(RELEASED_BY_OWNER, 14, since) is not None)
         since = len(host_lines())
         partner.send("npcback")
         time.sleep(12)
