@@ -16,6 +16,7 @@ import collections
 import os
 import re
 import sys
+from datetime import datetime
 
 LINE_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+[+-]?\d+(?:\.\d+)?\s+"
@@ -714,6 +715,45 @@ def print_checks(logs, max_events):
             print(f"    ... {len(over_events) - max_events} more over-5m checks")
 
 
+def check_minutes(checks):
+    stamp = "%Y-%m-%d %H:%M:%S.%f"
+    try:
+        first = datetime.strptime(checks[0]["ts"], stamp)
+        last = datetime.strptime(checks[-1]["ts"], stamp)
+    except ValueError:
+        return 0.0
+    return (last - first).total_seconds() / 60.0
+
+
+def print_scorecard(logs):
+    """Rates every build by lines all of them log, so runs of different builds compare.
+
+    The shares are per NPC and per check (an NPC apart in three checks counts three times), which
+    keeps runs of different lengths and NPC counts comparable.
+    """
+    print("\n--- Build-neutral scorecard ---")
+    for log in logs:
+        protocols = ",".join(str(p) for p in sorted(log.protocols)) or "?"
+        head = f"  {log.name} protocol {protocols}:"
+        if not log.checks:
+            print(f"{head} no sync checks (not a paired run, or the partner never got in sync)")
+            continue
+        minutes = check_minutes(log.checks)
+        compared = sum(item["compared"] for item in log.checks) or 1
+        few = sum(item["few"] for item in log.checks)
+        over = sum(item["over"] for item in log.checks)
+        peak = max((worst["distance"] for item in log.checks for worst in item["worst"]), default=0.0)
+        hands = sum(item["count"] for item in log.owner_events)
+        rate = f" ({hands / minutes:.1f}/min)" if minutes > 0 else ""
+        print(f"{head} {len(log.checks)} checks over {minutes:.1f} min")
+        print(f"    NPCs 1-5 m apart {100.0 * few / compared:.2f}% | over 5 m {100.0 * over / compared:.2f}% | "
+              f"checks with any NPC over 5 m {sum(1 for item in log.checks if item['over'])} of {len(log.checks)} | "
+              f"peak {peak:.1f} m")
+        print(f"    alive/down mismatches {sum(item['life_differs'] for item in log.checks)} | "
+              f"only in one game {sum(item['only_theirs'] + item['only_ours'] for item in log.checks)} | "
+              f"NPCs changing hands {hands}{rate}")
+
+
 def collect_story_actors(logs):
     actors = set()
     for log in logs:
@@ -746,8 +786,10 @@ def print_attention(logs):
                 notes.append(f"{log.name} {ts[11:]} native verification failed: {msg}")
             elif msg == "negotiated story authority: off":
                 notes.append(f"{log.name} {ts[11:]} story authority disabled")
-    if protocols != {50} or any(not log.protocols for log in logs):
-        notes.append(f"protocol versions seen: {sorted(protocols) or 'missing'} (expected 50 on all logs)")
+    if len(protocols) > 1:
+        notes.append(f"protocol versions differ between logs: {sorted(protocols)} (not one paired run)")
+    elif any(not log.protocols for log in logs):
+        notes.append("protocol version missing from a log (no startup line)")
 
     games = {log.game for log in logs}
     if len(games) > 1 or any(not log.game for log in logs):
@@ -871,6 +913,7 @@ def main(argv=None):
     print_gates(logs, max_events)
     print_ownership(logs, story_actors, max_events)
     print_checks(logs, max_events)
+    print_scorecard(logs)
     print_attention(logs)
     return 0
 

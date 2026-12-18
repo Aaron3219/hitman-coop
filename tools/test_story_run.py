@@ -73,5 +73,57 @@ class StoryDiagnostics(unittest.TestCase):
             self.assertIn("no reachable outcomes", report)
 
 
+    def write_run(self, folder, name, protocol, checks, hands=()):
+        lines = [("start", f"HITMAN Co-op test protocol {protocol}")]
+        lines += [("check", (
+            f"sync check: {compared} NPCs in both games: {compared - few - over} in the same place, "
+            f"{few} 1-5 m apart, {over} over 5 m; 0 only in the partner's game, 0 only in ours, "
+            f"{life} alive in one and down in the other" +
+            (f". Worst: 00000000000000aa {worst} m (we run it; there a puppet)" if worst else "")
+        )) for compared, few, over, life, worst in checks]
+        lines += [("npc", f"1 NPCs change hands ({why}): 00000000000000aa>c") for why in hands]
+        log = Path(folder) / name
+        log.write_text("".join(
+            f"2026-12-18 12:{40 + index:02d}:00.000   +1.00  DEBUG {tag} | {msg}\n"
+            for index, (tag, msg) in enumerate(lines)
+        ), encoding="utf-8")
+        return str(log)
+
+    def report(self, *logs):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(analyzer["main"](list(logs)), 0)
+        return output.getvalue()
+
+    def test_scorecard_rates_any_build_by_its_sync_checks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = self.write_run(folder, "host.log", 47,
+                                 [(100, 4, 0, 0, "2.0"), (100, 0, 2, 1, "8.8"), (100, 0, 0, 0, "")],
+                                 hands=("contact", "claim"))
+            report = self.report(log)
+            self.assertIn("--- Build-neutral scorecard ---", report)
+            self.assertIn("protocol 47", report)
+            self.assertIn("3 checks over 2.0 min", report)
+            self.assertIn("1-5 m apart 1.33%", report)
+            self.assertIn("over 5 m 0.67%", report)
+            self.assertIn("checks with any NPC over 5 m 1 of 3", report)
+            self.assertIn("alive/down mismatches 1", report)
+            self.assertIn("peak 8.8 m", report)
+            self.assertIn("NPCs changing hands 2 (1.0/min)", report)
+            self.assertNotIn("expected 50", report)
+            self.assertNotIn("protocol versions", report)
+
+    def test_scorecard_says_when_a_log_has_no_sync_checks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            report = self.report(self.write_run(folder, "solo.log", 50, []))
+            self.assertIn("no sync checks (not a paired run", report)
+
+    def test_logs_from_different_builds_are_flagged(self):
+        with tempfile.TemporaryDirectory() as folder:
+            host = self.write_run(folder, "host.log", 47, [(100, 0, 0, 0, "")])
+            client = self.write_run(folder, "client.log", 50, [(100, 0, 0, 0, "")])
+            self.assertIn("protocol versions differ between logs: [47, 50]", self.report(host, client))
+
+
 if __name__ == "__main__":
     unittest.main()
