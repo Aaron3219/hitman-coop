@@ -674,6 +674,32 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
             s_Session.SendWorldEvent(s_Name, s_Text);
             Log(s_Synced ? "Sent world event %s '%s'." : "Not in sync: world event %s '%s' not sent.", s_Name.c_str(), s_Text.c_str());
         }
+        else if (p_Command.rfind("worldeventhex ", 0) == 0) {
+            // worldeventhex <name> <hex>: as worldevent, for a payload a command line can't hold
+            // (a zero byte, a line break): protocol 47's talk requests are 14 binary bytes.
+            const std::string s_Rest = p_Command.substr(14);
+            const size_t s_Space = s_Rest.find(' ');
+            const std::string s_Name = s_Rest.substr(0, s_Space);
+            const std::string s_Hex = s_Space == std::string::npos ? std::string() : s_Rest.substr(s_Space + 1);
+            std::string s_Data;
+            bool s_Valid = s_Hex.size() % 2 == 0;
+
+            for (size_t i = 0; s_Valid && i < s_Hex.size(); i += 2) {
+                if (std::isxdigit(static_cast<unsigned char>(s_Hex[i])) && std::isxdigit(static_cast<unsigned char>(s_Hex[i + 1])))
+                    s_Data.push_back(static_cast<char>(std::stoi(s_Hex.substr(i, 2), nullptr, 16)));
+                else
+                    s_Valid = false;
+            }
+
+            if (!s_Valid) {
+                Log("Not hex: world event %s '%s' not sent.", s_Name.c_str(), s_Hex.c_str());
+            }
+            else {
+                const bool s_Synced = s_Session.Status().synced;
+                s_Session.SendWorldEvent(s_Name, s_Data);
+                Log(s_Synced ? "Sent world event %s hex %s." : "Not in sync: world event %s hex %s not sent.", s_Name.c_str(), s_Hex.c_str());
+            }
+        }
         else if (p_Command == "away") {
             // Tabbed out, in green.
             MsgPlayerState s_State;
@@ -1047,8 +1073,28 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
         for (; s_EventsSeen < s_World.peerEvents.size(); ++s_EventsSeen)
             Log("Host event %s", s_World.peerEvents[s_EventsSeen].substr(0, 300).c_str());
 
-        for (; s_WorldEventsSeen < s_World.peerWorldEvents.size(); ++s_WorldEventsSeen)
-            Log("Host world event %s", s_World.peerWorldEvents[s_WorldEventsSeen].substr(0, 300).c_str());
+        for (; s_WorldEventsSeen < s_World.peerWorldEvents.size(); ++s_WorldEventsSeen) {
+            const std::string& s_Event = s_World.peerWorldEvents[s_WorldEventsSeen];
+            // Whole (a payload is 900 bytes at most): a gate revision's entries are read by scripts.
+            Log("Host world event %s", s_Event.c_str());
+
+            // A binary payload (protocol 47's talk and story states) ends at its first zero byte
+            // above: all of it again in hex, for a script to read.
+            const size_t s_Colon = s_Event.find(':');
+            const auto s_Binary = [](char c) { return static_cast<unsigned char>(c) < 0x20 && c != '\n' && c != '\r' && c != '\t'; };
+
+            if (s_Colon != std::string::npos && std::any_of(s_Event.begin() + s_Colon + 1, s_Event.end(), s_Binary)) {
+                std::string s_Hex;
+                char s_Byte[3];
+
+                for (size_t i = s_Colon + 1; i < s_Event.size(); ++i) {
+                    std::snprintf(s_Byte, sizeof(s_Byte), "%02x", static_cast<unsigned char>(s_Event[i]));
+                    s_Hex += s_Byte;
+                }
+
+                Log("Host world event hex %s:%s", s_Event.substr(0, s_Colon).c_str(), s_Hex.c_str());
+            }
+        }
 
         if (const bool s_Busy = s_Session.Status().peerBusy; s_Busy != s_LastBusy) {
             s_LastBusy = s_Busy;

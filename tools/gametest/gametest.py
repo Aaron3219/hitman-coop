@@ -23,6 +23,11 @@ What the scenarios check:
            sync check finds them in place, their AI is skipped; the bot stops sending them:
            they get their own AI back; the bot comes back: they return to the host.
   restart  (after npc) the mission restarted with the bot in it: no crash, in sync again.
+  story    with a person at the game (not part of "all"-style unattended runs): hosts from the
+           title screen, the bot joins, the person loads a story mission and presses one Talk To.
+           Checks that the host found the conversations, that its story state reaches the guest,
+           that a conversation the host starts and ends is told to the guest, and that the host
+           grants and completes one the bot asks for as the guest. Works on protocol 47, 49, 50.
   installers  no game needed: fake 3.290 and 3.280 game folders (with another mod already in),
            the Windows installer and, through WSL, the Linux one: the right build goes in, the
            other mod stays, uninstall puts everything back.
@@ -32,6 +37,7 @@ What the scenarios check:
 """
 
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -46,7 +52,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, HERE)  # (python -I leaves the script's own folder out)
 import gamecfg  # noqa: E402  (the game's encrypted settings file, as the setup reads and writes it)
+import story  # noqa: E402  (each build's story messages and log lines, for the story scenario)
 STEAM_APP_ID = "1659040"
 
 
@@ -165,7 +173,8 @@ class Game:
             else:
                 text = "[sdk]\ncrash_reporting = false\n" + text
             open(ini, "w", encoding="utf-8").write(text)
-        self.set_ini({("general", "test_control"): self.cmd, ("log", "level"): log_level})
+        # (Chat toasts on: the story scenario tells the person at the game what to do through them.)
+        self.set_ini({("general", "test_control"): self.cmd, ("log", "level"): log_level, ("notifications", "chat"): "true"})
         return version, os.path.basename(payload)
 
     def set_ini(self, values):
@@ -944,6 +953,312 @@ def scenario_extras(g, r, ctx):
     g.shot("extras")
 
 
+# --- the story scenario: a person plays the host, the bot is the guest ---------------------------
+
+def poll(find, timeout, g=None, every=0.5, p=None):
+    """Calls find() until it returns something, for up to timeout seconds. None if it never does."""
+    end = time.time() + timeout
+    while True:
+        found = find()
+        if found:
+            return found
+        if time.time() >= end:
+            return None
+        if g is not None and not g.running():
+            raise Failed("the game closed in the middle of the story scenario")
+        if p is not None and p.bot is not None and p.bot.poll() is not None:
+            raise Failed("the bot exited in the middle of the story scenario (see bot.log)")
+        time.sleep(every)
+
+
+def ask(r, p, text):
+    """Tells the person at the game what to do: a chat toast from the bot, a beep, and the report."""
+    r.note("YOU: " + text)
+    p.send("chat " + text)
+    try:
+        import winsound
+        winsound.Beep(880, 250)
+    except Exception:
+        pass
+
+
+def bot_stamp(line):
+    found = re.match(r"\[\s*([\d.]+)\]", line)
+    return float(found.group(1)) if found else None
+
+
+def bot_sent_at(lines, text, since):
+    """When the bot said it sent the event whose command text ends in `text`, in its own seconds."""
+    for line in lines[since:]:
+        if "Sent world event" in line and text in line:
+            return bot_stamp(line)
+    return None
+
+
+def answer_time(lines, text, since, answer_index):
+    """Seconds from the bot sending `text` to the answer on that line of its output, or None."""
+    sent, got = bot_sent_at(lines, text, since), bot_stamp(lines[answer_index])
+    return None if sent is None or got is None else round(got - sent, 2)
+
+
+def scenario_story(g, r, ctx):
+    """Talk To and story state between a person's game (the host) and the bot (the guest).
+
+    The person loads a story mission and presses one Talk To; everything else is the bot's. Each
+    build speaks its own story protocol (see story.py), so the steps are the same and the
+    messages differ. What it checks:
+      - the host found the mission's conversations, and its story state reaches the guest unasked;
+      - a conversation the host starts is announced to the guest, and so is its end;
+      - a conversation the guest asks for is granted or refused by the host, and one the guest
+        reports finished is completed in the host's game.
+    The bot has no game: it cannot play a scene, so "finished" is the bot's word alone, and it
+    does not ask for the conversation's NPC as a real guest's game would.
+    """
+    p = ctx["partner"]
+    if not g.running():
+        g.launch()
+        to_title(g, r)
+    if p.bot is None:
+        relay = p.start_relay()
+        g.command(f"relay {relay}")
+        g.command("host")
+        code = g.wait("a join code", lambda s: s.get("relay", {}).get("code"), 30)["relay"]["code"]
+        p.join(code, relay)
+        # Before the person spends minutes loading: a bot that never connected shows no toasts.
+        g.wait("the bot connected", lambda s: s.get("state") == "Connected", 40)
+    protocol = story.protocol_of(g.log())
+    r.check("story: the log names the protocol", protocol is not None, protocol)
+    old = protocol == 47
+    r.metrics["story protocol"] = protocol
+
+    ask(r, p, "Load a story mission now (Dartmoor is the reference). Waiting up to 15 minutes.")
+    mark = len(g.log())
+    s = g.wait("a story mission with the bot in sync",
+               lambda s: s.get("inScene") and s.get("synced") and s.get("location") not in ("", "thefacility"), 900)
+    r.metrics["story mission"] = s.get("location")
+    time.sleep(12)  # the intro, and the actors of the conversations resolving
+
+    # The bot far from everyone: the host hands NPCs near the partner over, and a conversation
+    # whose NPC the guest runs is another test.
+    here = (g.status() or {}).get("local") or [0, 0, 0]
+    p.send(f"at {here[0] + 300:.1f} {here[1] + 300:.1f} {here[2]:.1f}")
+    time.sleep(4)  # an owner check and a hand-over, should any NPC stand where the bot went
+    away = poll(lambda: (g.status() or {}).get("npc", {}).get("clientOwns") == 0, 45, g)
+    r.check("story: with the bot far away every NPC is the host's", bool(away), (g.status() or {}).get("shared"))
+
+    # --- what the host found in the mission ---
+    log = g.log()
+    if old:
+        found = last_line(log[mark:], r"host-controlled conversations")
+        counts = numbers(found, r"(\d+) host-controlled conversations, (\d+) scripted actions, (\d+) shared mission values")
+        r.check("story: the host found the mission's conversations", bool(counts and counts[0] > 0), (found or "")[-140:])
+        r.metrics["story discovery (conversations, scripted actions, shared values)"] = counts
+    else:
+        # (Logged at sync: before the mark if an earlier scenario left the game in this mission.)
+        authority = g.wait_log(r"negotiated story authority: (on|off)", 20, mark) or last_line(g.log(), r"negotiated story authority: (on|off)")
+        r.check("story: story authority is on with the bot", bool(authority and authority.endswith("on")), (authority or "")[-60:])
+        gates = last_line(g.log()[mark:], r"talk prompt gates: \d+ of \d+")
+        actors = last_line(g.log()[mark:], r"talk actors: \d+ of \d+ resolved")
+        prompts = story.prompts_50(g.log(), mark)
+        r.check("story: the host found the mission's conversations", len(prompts) > 0, f"{len(prompts)} prompts with an actor")
+        r.metrics["story discovery"] = " / ".join(x.split("| ", 1)[-1] for x in (gates, actors) if x)
+
+    # --- the host's story state reaches the guest unasked ---
+    since = len(p.output())
+    if old:
+        got = poll(lambda: story.hex_events(p.output(), "Coop_StoryState", since), 14, g)
+        values = [v for _, data in got or [] for v in (story.unpack_values(data) or [])]
+        r.check("story: the host's mission values reach the guest", bool(values), f"{len(values)} values in {len(got or [])} messages")
+        r.metrics["story snapshot"] = f"{len(values)} values, {sum(1 for _, v in values if v)} not false"
+    else:
+        got = poll(lambda: [x for x in story.gate_revisions(p.output(), since) if x[1] == "full"], 14, g)
+        r.check("story: the host's gate snapshot reaches the guest", bool(got), f"{len(got[0][2])} entries" if got else "")
+        r.metrics["story snapshot"] = f"full revision, {len(got[0][2])} entries" if got else None
+
+    # --- a conversation the host starts ---
+    taken = None  # the key of the conversation the person used
+    ask(r, p, "Press Talk To on an NPC and let the conversation play to its end. Waiting 7 minutes.")
+    log_at, bot_at = len(g.log()), len(p.output())
+    if old:
+        def host_began():
+            logged = [t for t in story.talk_lines_47(g.log(), log_at) if t[3] == story.HOST]
+            if logged:
+                return logged
+            # The host skips the log line when the change falls on a snapshot frame: the bot's copy then.
+            return [(len(g.log()) - 1, t.key, t.revision, t.phase, t.command) for _, d in story.hex_events(p.output(), "Coop_TalkState", bot_at)
+                    for t in [story.unpack_talk(d)] if t and t.phase == story.HOST][:1]
+        began = poll(host_began, 420, g, p=p)
+        if not r.check("story: the host's Talk To is logged as the host's conversation", bool(began), began and f"{began[0][1]:016x} rev {began[0][2]}"):
+            r.note("no Talk To was pressed in time: the host-conversation checks are skipped")
+        else:
+            index, key, revision = began[0][:3]
+            taken = key
+            talk_at = max(bot_at, len(p.output()) - 20)  # (roughly where the conversation began in the bot's output)
+            told = poll(lambda: [t for _, d in story.hex_events(p.output(), "Coop_TalkState", bot_at)
+                                 for t in [story.unpack_talk(d)] if t and t.key == key and t.phase == story.HOST], 6, g)
+            r.check("story: the guest is told the host is in that conversation", bool(told), told and told[0])
+            def host_ended():
+                logged = [t for t in story.talk_lines_47(g.log(), index + 1) if t[1] == key and t[3] != story.HOST]
+                if logged:
+                    return logged
+                return [(0, t.key, t.revision, t.phase, t.command) for _, d in story.hex_events(p.output(), "Coop_TalkState", bot_at)
+                        for t in [story.unpack_talk(d)] if t and t.key == key and t.revision > revision and t.phase != story.HOST][:1]
+            ended = poll(host_ended, 300, g, p=p)
+            how = ended and ("finished" if ended[0][4] in (story.DONE, story.PROCEED, story.SUCCESS) else "cancelled")
+            r.check("story: the host's conversation ends in the log", bool(ended), ended and f"{how}: phase {ended[0][3]} command {ended[0][4]}")
+            r.metrics["story host conversation"] = how
+            if ended:
+                told = poll(lambda: [t for _, d in story.hex_events(p.output(), "Coop_TalkState", bot_at)
+                                     for t in [story.unpack_talk(d)] if t and t.key == key and t.revision >= ended[0][2] and t.phase != story.HOST], 6, g)
+                r.check("story: the guest is told how it ended", bool(told and told[0].command == ended[0][4]), told and told[0])
+            # Changes only: the 5 s snapshot repeats every value, whether it moved or not.
+            before, moved = {}, set()
+            for at, d in story.hex_events(p.output(), "Coop_StoryState", bot_at):
+                for value_key, value in story.unpack_values(d) or []:
+                    if at >= talk_at and before.get(value_key, value) != value:
+                        moved.add(value_key)
+                    before[value_key] = value
+            r.metrics["story values that changed for the guest from the host conversation on"] = len(moved)
+    else:
+        began = poll(lambda: story.talk_sent_50(g.log(), "H", log_at), 420, g, p=p)
+        if not r.check("story: the host's Talk To is announced as the host's conversation", bool(began), began and f"prompt {began[0][2]:016x} actor {began[0][1]:016x} serial {began[0][3]}"):
+            r.note("no Talk To was announced in time (not pressed, or the cast was not the host's within 1.5 s): the host-conversation checks are skipped")
+            dropped = last_line(g.log()[log_at:], r"talk request [0-9a-f]{16} dropped")
+            if dropped:
+                r.note("host: " + dropped.split("| ", 1)[-1])
+        else:
+            index, actor, key, serial = began[0][:4]
+            taken = key
+            talk_at = max(bot_at, len(p.output()) - 20)
+            wire = f"{key} {actor} {serial}"
+            told = poll(lambda: [x for x in story.text_events(p.output(), "Coop_Talk", bot_at) if x[1] == "H " + wire], 6, g)
+            r.check("story: the guest is told the host is in that conversation", bool(told), told and told[0][1])
+            p.send("worldevent Coop_Talk A " + wire)  # as a guest's game answers
+            ended = poll(lambda: [x for x in story.talk_results_50(g.log(), index) if x[2] == actor and x[3] == serial], 300, g, p=p)
+            how = ended and ("finished" if ended[0][1] == "D" else "cancelled")
+            r.check("story: the host's conversation ends in the log", bool(ended), ended and f"{how}: result {ended[0][1]}")
+            r.metrics["story host conversation"] = how
+            if ended:
+                told = poll(lambda: [x for x in story.gate_revisions(p.output(), bot_at) if f"{ended[0][1]} {wire}" in x[2]], 10, g)
+                r.check("story: the guest is told how it ended", bool(told), told and told[0][2][:4])
+            deltas = [x for x in story.gate_revisions(p.output(), talk_at) if x[1] == "delta"]
+            r.metrics["story gate entries that changed for the guest from the host conversation on"] = sum(len(x[2]) for x in deltas)
+
+    # --- conversations the guest asks for ---
+    ask(r, p, "Hands off now: the bot asks for conversations as the guest. Watch the NPCs, about 2 minutes.")
+    limit = 40
+    tally = collections.Counter()
+    granted = None
+    if old:
+        log_at = len(g.log())
+        g.command("script list 1000000")  # all of them: conversations have no place and sort last
+        poll(lambda: story.talk_keys_47(g.log(), log_at), 8, g)
+        time.sleep(0.7)  # the reply is one long line: read it once it is whole
+        keys = story.talk_keys_47(g.log(), log_at)
+        r.check("story: the game lists its conversations for the bot to ask for", bool(keys), f"{len(keys)} keys")
+        keys = [k for k in keys if k != taken]
+        if len(keys) > limit:
+            r.note(f"asking for the first {limit} of {len(keys)} conversations only")
+        for key in keys[:limit]:
+            # Asked at revision 0 first. The host answers a request at its own revision with a
+            # grant or a refusal, both one revision on; any other request with what it has, and
+            # then the bot asks once more at that revision.
+            revision, outcome = 0, "no answer"
+            for attempt in range(2):
+                bot_at = len(p.output())
+                request = story.pack_talk(key, revision, story.READY, story.REQUEST)
+                p.send("worldeventhex Coop_TalkRequest " + request)
+                # (Ready at the revision asked with is the 5 s snapshot's copy, not an answer.)
+                answer = poll(lambda: [(i, t) for i, d in story.hex_events(p.output(), "Coop_TalkState", bot_at)
+                                       for t in [story.unpack_talk(d)]
+                                       if t and t.key == key and not (t.phase == story.READY and t.revision == revision)], 2.5, g, 0.2, p)
+                if not answer:
+                    break
+                at, talk = answer[0]
+                if talk.phase == story.GUEST and talk.revision == revision + 1:
+                    granted = (key, talk.revision, answer_time(p.output(), request, bot_at, at))
+                    break
+                if talk.phase != story.READY:
+                    outcome = "busy or used"
+                    break
+                outcome = "refused"
+                revision = talk.revision
+            if granted:
+                break
+            tally[outcome] += 1
+        r.metrics["story guest requests not granted"] = dict(tally)
+        if r.check("story: the host grants a conversation the guest asks for", bool(granted), granted and f"{granted[0]:016x} rev {granted[1]}, answered in {granted[2]} s"):
+            key, revision = granted[:2]
+            r.metrics["story guest grant answered in (s)"] = granted[2]
+            poll(lambda: (g.status() or {}).get("npc", {}).get("clientOwns"), 3, g)  # (set on the host's next actor scan)
+            r.metrics["story NPCs handed to the guest with the grant"] = (g.status() or {}).get("npc", {}).get("clientOwns")
+            end = None
+            for command in (story.DONE, story.PROCEED, story.SUCCESS, story.CANCEL):
+                bot_at = len(p.output())
+                p.send("worldeventhex Coop_TalkRequest " + story.pack_talk(key, revision, story.READY, command))
+                answer = poll(lambda: [t for _, d in story.hex_events(p.output(), "Coop_TalkState", bot_at)
+                                       for t in [story.unpack_talk(d)] if t and t.key == key and t.revision > revision], 3, g, 0.2, p)
+                if answer:
+                    end = (command, answer[0])
+                    break
+            r.check("story: the host completes a conversation the guest reports finished",
+                    bool(end and end[0] != story.CANCEL and end[1].command == end[0]),
+                    end and f"sent command {end[0]}, host answered phase {end[1].phase} command {end[1].command}")
+            r.metrics["story guest conversation"] = end and ("cancelled only" if end[0] == story.CANCEL else f"command {end[0]}, host phase {end[1].phase}")
+    else:
+        prompts = [x for x in story.prompts_50(g.log(), mark) if x[0] != taken]
+        if len(prompts) > limit:
+            r.note(f"asking for the first {limit} of {len(prompts)} conversations only")
+        for number, (key, actor) in enumerate(prompts[:limit]):
+            serial, token = 0, 1000 + number
+            for _ in range(2):
+                bot_at = len(p.output())
+                request = f"R {key} {actor} {serial} {token}"
+                log_at = len(g.log())  # (before sending: the host's refusal is logged within the send's own wait)
+                p.send("worldevent Coop_Talk " + request)
+                answer = poll(lambda: [(i, x.split()) for i, x in story.text_events(p.output(), "Coop_Talk", bot_at)
+                                       if x[:1] in ("G", "N", "S") and x.split()[1:3] == [str(key), str(actor)]], 3, g, 0.2, p)
+                if not answer:
+                    # Protocol 49 refuses without a message: its log says so.
+                    said_no = last_line(g.log()[log_at:], rf"talk request rejected actor {actor:016x} prompt {key:016x}")
+                    tally["refused" if said_no else "no answer"] += 1
+                    break
+                at, parts = answer[0]
+                if parts[0] == "G":
+                    granted = (key, actor, int(parts[3]), answer_time(p.output(), request, bot_at, at))
+                    break
+                if parts[0] == "N":
+                    tally["refused"] += 1
+                    break
+                serial = int(parts[3])  # the host is further on with this actor: ask again with its serial
+            else:
+                tally["serial never matched"] += 1
+            if granted:
+                break
+        r.metrics["story guest requests not granted"] = dict(tally)
+        if r.check("story: the host grants a conversation the guest asks for", bool(granted),
+                   granted and f"prompt {granted[0]:016x} actor {granted[1]:016x} serial {granted[2]}, answered in {granted[3]} s"):
+            key, actor, serial = granted[:3]
+            wire = f"{key} {actor} {serial}"
+            r.metrics["story guest grant answered in (s)"] = granted[3]
+            log_at, bot_at = len(g.log()), len(p.output())
+            p.send("worldevent Coop_Talk A " + wire)
+            p.send("worldevent Coop_Talk D " + wire)
+            ended = poll(lambda: [x for x in story.talk_results_50(g.log(), log_at) if x[2] == actor and x[3] == serial], 10, g, p=p)
+            verify = last_line(g.log()[log_at:], rf"talk verify {key:016x} serial {serial} ")
+            r.check("story: the host completes a conversation the guest reports finished", bool(ended and ended[0][1] == "D"),
+                    (f"result {ended[0][1]}" if ended else "no result") + (" / " + verify.split("| ", 1)[-1] if verify else ""))
+            r.metrics["story guest conversation"] = ended and f"result {ended[0][1]}"
+            if ended:
+                told = poll(lambda: [x for x in story.gate_revisions(p.output(), bot_at) if f"{ended[0][1]} {wire}" in x[2]], 10, g)
+                r.check("story: the guest is told the host's result", bool(told), told and told[0][2][:4])
+
+    r.check("story: the bot is still in sync at the end", bool((g.status() or {}).get("synced")), (g.status() or {}).get("state"))
+    g.shot("story-end")
+    ask(r, p, "Story test done. The game closes by itself.")
+    time.sleep(4)
+
+
 def scenario_netsim(r, ctx):
     """No game: the bot's host mode (a fake mission, NPCs walking circles) and the bot, through a
     local relay that adds lag, jitter and loss. Checks NPC sharing end to end over a bad link."""
@@ -1169,7 +1484,7 @@ def scenario_installers(r, ctx):
         r.check(f"installers: Linux, game {version}: uninstall leaves only the game", out.returncode == 0 and left == ["HITMAN3.exe"], left[:5])
 
 
-GAME_SCENARIOS = {"extras": scenario_extras, "smoke": scenario_smoke, "npc": scenario_npc, "bodies": scenario_bodies, "bodyprobe": scenario_bodyprobe, "restart": scenario_restart, "pickup": scenario_pickup}
+GAME_SCENARIOS = {"extras": scenario_extras, "smoke": scenario_smoke, "npc": scenario_npc, "bodies": scenario_bodies, "bodyprobe": scenario_bodyprobe, "restart": scenario_restart, "pickup": scenario_pickup, "story": scenario_story}
 SCENARIOS = list(GAME_SCENARIOS) + ["netsim", "installers"]
 
 
@@ -1185,7 +1500,8 @@ def main():
     ap.add_argument("scenarios", nargs="*", default=["smoke"])
     a = ap.parse_args()
 
-    names = SCENARIOS if a.scenarios == ["all"] else a.scenarios
+    # "all" is every scenario that runs unattended: story waits for a person at the game.
+    names = [n for n in SCENARIOS if n != "story"] if a.scenarios == ["all"] else a.scenarios
     for n in names:
         if n not in SCENARIOS:
             sys.exit(f"unknown scenario {n} (have: {', '.join(SCENARIOS)})")

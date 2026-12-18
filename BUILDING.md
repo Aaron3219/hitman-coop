@@ -6,6 +6,9 @@
   ZHMModSDK's headers need C++23. VS 2019 can build and test `core/` but not the plugin.
 - CMake 3.20+ (it comes with Visual Studio).
 - PowerShell 5.1+, Python 3.10+ (tests, relay).
+- [uv](https://docs.astral.sh/uv/) for the Python tools that need packages (`pefile`, `capstone`,
+  `pillow`, listed in `pyproject.toml`): `uv sync` once, then `uv run tools/<script>.py`. The
+  relay and the test runners use only the standard library and also run on a plain `python -I`.
 
 ## Two builds, one download
 
@@ -186,8 +189,8 @@ stack with the mod's own frames by name, and the recorder's last 40 entries. The
 `_dist/symbols/<version>/` (not published). To look into a report:
 
     python tools/symbolize.py x _dist/symbols/0.13.96/game-3.290/HitmanCoop.pdb --crash HitmanCoop-crash.txt
-    python tools/gamedis.py "<game>/Retail/HITMAN3.exe" at 0x16ab68        (the game's code around an address)
-    python tools/check-patterns.py "<game>/Retail/HITMAN3.exe"             (every patch pattern against a game build)
+    uv run tools/gamedis.py "<game>/Retail/HITMAN3.exe" at 0x16ab68        (the game's code around an address)
+    uv run tools/check-patterns.py "<game>/Retail/HITMAN3.exe"             (every patch pattern against a game build)
 
 ### The game's own files
 
@@ -293,6 +296,12 @@ Both halves can be run by one player:
 The bot's `worldevent <name> [text]` sends any mission event as the partner's game does
 (`worldevent Coop_Voice <key> <pin> 0 0 <speaker>`, all decimal; the pin is 2236299602 for a
 line's `OnStart`, 2244332869 for narration's `OnUnlocked`), only while in sync.
+`worldeventhex <name> <hex>` does the same for a payload a command line can't hold (a zero byte),
+and the bot prints such a payload again as `Host world event hex <name>:<hex>`.
+
+`python -I tools/gametest/gametest.py --game <folder> story` runs Talk To and story state with a
+person at the game: it hosts, the bot joins, the person loads a story mission and presses one
+Talk To when the bot's chat toast says so; the bot then asks for conversations as the guest.
 
 ## Notes on the developer packages
 
