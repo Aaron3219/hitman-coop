@@ -24,6 +24,8 @@ std::shared_mutex g_Mutex;
 std::unordered_set<const void*> g_PeerTrue;
 std::unordered_map<const void*, const void*> g_Outputs;
 std::atomic<bool> g_AnyPeer = false;
+std::unordered_map<const void*, bool> g_Forced;
+std::atomic<bool> g_AnyForced = false;
 
 bool PeerTrue(const void* p_Condition) {
     if (!g_AnyPeer.load(std::memory_order_relaxed))
@@ -34,11 +36,17 @@ bool PeerTrue(const void* p_Condition) {
 
 template<Kind K>
 bool Observe(const void* p_Condition) {
+    if (g_AnyForced.load(std::memory_order_relaxed)) {
+        std::shared_lock s_Lock(g_Mutex);
+        if (const auto s_It = g_Forced.find(p_Condition); s_It != g_Forced.end())
+            return s_It->second;
+    }
     return PeerTrue(p_Condition) || g_Bindings[static_cast<size_t>(K)].original(p_Condition);
 }
 
 constexpr std::array<Getter, g_Bindings.size()> c_Hooks {
-    &Observe<Kind::Volume>, &Observe<Kind::Value>, &Observe<Kind::HeroKeyword>, &Observe<Kind::DelayedVolume>, &Observe<Kind::StoryGate>
+    &Observe<Kind::Volume>, &Observe<Kind::Value>, &Observe<Kind::HeroKeyword>, &Observe<Kind::DelayedVolume>, &Observe<Kind::StoryGate>,
+    &Observe<Kind::Probe>
 };
 
 bool Exchange(void** p_Slot, void* p_Expected, void* p_Replacement) {
@@ -137,6 +145,45 @@ void MissionPresence::SetPeer(const void* p_Condition, bool p_Active) {
     g_AnyPeer.store(!g_PeerTrue.empty(), std::memory_order_relaxed);
 }
 
+void MissionPresence::Force(const void* p_Condition, int p_Value) {
+    std::unique_lock s_Lock(g_Mutex);
+    if (p_Value < 0)
+        g_Forced.erase(p_Condition);
+    else
+        g_Forced.insert_or_assign(p_Condition, p_Value != 0);
+    g_AnyForced.store(!g_Forced.empty(), std::memory_order_relaxed);
+}
+
+bool MissionPresence::Hooked(const void* p_Condition) {
+    if (!p_Condition)
+        return false;
+    const void* s_Getter = (*static_cast<void* const* const*>(p_Condition))[5];
+    for (const auto s_Hook : c_Hooks)
+        if (s_Getter == reinterpret_cast<const void*>(s_Hook))
+            return true;
+    return false;
+}
+
+void MissionPresence::Release(Kind p_Kind) {
+    auto& s_Binding = g_Bindings[static_cast<size_t>(p_Kind)];
+    if (!s_Binding.slot)
+        return;
+    Exchange(s_Binding.slot, reinterpret_cast<void*>(c_Hooks[static_cast<size_t>(p_Kind)]), reinterpret_cast<void*>(s_Binding.original));
+    s_Binding = {};
+}
+
+size_t MissionPresence::GetterCode(const void* p_Condition, uint8_t* p_Out, size_t p_Size) noexcept {
+    __try {
+        const auto* s_Code = static_cast<const uint8_t*>((*static_cast<void* const* const*>(p_Condition))[5]);
+        for (size_t i = 0; i < p_Size; ++i)
+            p_Out[i] = s_Code[i];
+        return p_Size;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 void MissionPresence::ClearPeers() {
     std::unique_lock s_Lock(g_Mutex);
     g_PeerTrue.clear();
@@ -148,6 +195,8 @@ void MissionPresence::ClearScene() {
     g_Outputs.clear();
     g_PeerTrue.clear();
     g_AnyPeer.store(false, std::memory_order_relaxed);
+    g_Forced.clear();
+    g_AnyForced.store(false, std::memory_order_relaxed);
 }
 
 void MissionPresence::Uninstall() {

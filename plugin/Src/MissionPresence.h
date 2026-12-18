@@ -34,7 +34,8 @@ struct State {
     }
 };
 
-enum class Kind { Volume, Value, HeroKeyword, DelayedVolume, StoryGate, Count };
+// Probe is the test channel's: one condition class at a time, to try what forcing its result does.
+enum class Kind { Volume, Value, HeroKeyword, DelayedVolume, StoryGate, Probe, Count };
 
 bool Register(void* p_Condition, Kind p_Kind);
 bool Evaluate(void* p_Condition) noexcept;
@@ -42,6 +43,15 @@ bool ReadLocal(const void* p_Condition, Kind p_Kind);
 void RegisterOutput(const void* p_Object, const void* p_Condition);
 bool SuppressFalse(const void* p_Object);
 void SetPeer(const void* p_Condition, bool p_Active);
+// The test channel's experiments: a hooked condition answers p_Value (0 or 1) whatever the game
+// holds, until -1 lets it answer for itself again.
+void Force(const void* p_Condition, int p_Value);
+// Whether this condition's class already answers through one of the hooks (Force then works on it).
+bool Hooked(const void* p_Condition);
+// Takes a kind's hook out again, so another condition class can be bound to it.
+void Release(Kind p_Kind);
+// The first bytes of a condition's getter, to see whether the hook can take it. Bytes copied.
+size_t GetterCode(const void* p_Condition, uint8_t* p_Out, size_t p_Size) noexcept;
 void ClearPeers();
 void ClearScene();
 void Uninstall();

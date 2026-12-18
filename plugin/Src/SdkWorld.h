@@ -22,6 +22,7 @@
 #include "SceneKeys.h"
 #include "WorldScript.h"
 #include "MissionPresence.h"
+#include "SceneHold.h"
 #include "MissionGraph.h"
 #include "StoryAuthority.h"
 #include "ActorMotionCode.h"
@@ -791,6 +792,8 @@ public:
     // "3 of 35 NPCs ..." for the diagnostics.
     std::string DescribeNpcIds() const;
     std::string ScriptTest(const std::string& p_Arg);
+    // Test channel: look at and poke one placed mission entity (see ProbeTest in SdkWorld.cpp).
+    std::string ProbeTest(const std::string& p_Arg);
     std::string PinTest(const std::string& p_Arg);
     std::string GotoTest(const std::string& p_Arg);
     std::string PickupTest(const std::string& p_Arg);

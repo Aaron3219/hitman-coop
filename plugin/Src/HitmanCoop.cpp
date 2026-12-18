@@ -315,6 +315,7 @@ HitmanCoop::~HitmanCoop() {
     PoseHook::Uninstall();
     CrashGuards::Uninstall();
     MissionPresence::Uninstall();
+    SceneHold::Uninstall();
     InteractionWatch::Stop();
 
     if (m_FrameUpdateRegistered) {
@@ -2209,6 +2210,8 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             m_Test.Trace(m_World.StandInItemTest(s_Arg));
         else if (s_Verb == "script")
             m_Test.Trace(m_World.ScriptTest(s_Arg));
+        else if (s_Verb == "probe")
+            m_Test.Trace(m_World.ProbeTest(s_Arg));
         else if (s_Verb == "pins")
             m_Test.Trace(m_World.PinTest(s_Arg));
         else if (s_Verb == "pickup")
