@@ -732,6 +732,12 @@ private:
         uint8_t kind = NpcClaim_StoryScene;
     };
     std::unordered_map<uint64_t, StoryClaim> m_ClientStoryClaims;
+    // Which games' copies of an NPC's story scene have run since either started (host only).
+    struct SceneEpisode {
+        bool host = false;
+        bool client = false;
+    };
+    std::unordered_map<uint64_t, SceneEpisode> m_SceneEpisodes;
     std::unordered_map<uint64_t, StoryClaim> m_SentStoryClaims;
     // The NPC our 47 is in contact with (fighting, choking, subduing), standing, and until when:
     // it must be run by our own game. On the client it was a puppet whose AI the partner's game

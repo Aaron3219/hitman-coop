@@ -882,6 +882,67 @@ TEST(Session_StoryNpcKeepsTheGameRunningItsScene) {
     CHECK(d.clientWorld.puppets.contains(0x1001));
 }
 
+// Both games run a story scene's script, each on its own clock, so one copy ends before the
+// other. The copy that ends later must not pull the NPC over for its last moments.
+TEST(Session_ASceneEndingLaterInOneGameDoesNotMoveItsNpc) {
+    Duo d(47);
+    constexpr uint64_t id = 0x1001;
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = { 500.f, 0.f, 500.f };
+    d.clientWorld.player.pos = { 500.f, 0.f, 500.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    const auto s_ChangeCount = [](const FakeWorld& w) {
+        return std::count_if(w.logLines.begin(), w.logLines.end(), [](const std::string& l) { return l.find("change hands") != std::string::npos; });
+    };
+
+    d.hostWorld.npcs.at(id).flags |= NpcFlag_StoryScene;
+    d.clientWorld.npcs.at(id).flags |= NpcFlag_StoryScene;
+    d.Step(9.05, false);
+    REQUIRE(d.clientWorld.puppets.contains(id));
+    REQUIRE(!d.hostWorld.puppets.contains(id));
+    const auto s_Before = s_ChangeCount(d.hostWorld);
+
+    // The host's copy ends; the client's runs a second longer.
+    d.hostWorld.npcs.at(id).flags &= ~NpcFlag_StoryScene;
+    d.Step(1.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+    d.clientWorld.npcs.at(id).flags &= ~NpcFlag_StoryScene;
+    d.Step(8.0, false);
+    CHECK(d.clientWorld.puppets.contains(id));
+    CHECK(!d.hostWorld.puppets.contains(id));
+    CHECK(s_ChangeCount(d.hostWorld) == s_Before);
+}
+
+// The other way round: the client drives, and its copy of the scene ends first.
+TEST(Session_ASceneEndingLaterOnTheHostDoesNotTakeItsNpcBack) {
+    Duo d(49);
+    constexpr uint64_t id = 0x1001;
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    d.hostWorld.player.pos = { 500.f, 0.f, 500.f };
+    d.clientWorld.player.pos = { 500.f, 0.f, 500.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    const auto s_ChangeCount = [](const FakeWorld& w) {
+        return std::count_if(w.logLines.begin(), w.logLines.end(), [](const std::string& l) { return l.find("change hands") != std::string::npos; });
+    };
+
+    // Only the client's copy runs at first, so the NPC is the client's; then the host's starts too.
+    d.clientWorld.npcs.at(id).flags |= NpcFlag_StoryScene;
+    d.Step(9.05, false);
+    REQUIRE(d.hostWorld.puppets.contains(id));
+    d.hostWorld.npcs.at(id).flags |= NpcFlag_StoryScene;
+    d.Step(2.0, false);
+    const auto s_Before = s_ChangeCount(d.hostWorld);
+
+    d.clientWorld.npcs.at(id).flags &= ~NpcFlag_StoryScene;
+    d.Step(5.0, false);
+    CHECK(d.hostWorld.puppets.contains(id));
+    CHECK(s_ChangeCount(d.hostWorld) == s_Before);
+}
+
 TEST(Session_ClientStoryClaimSurvivesAStallWithoutBouncingOwnership) {
     Duo d(46);
     constexpr uint64_t id = 0x1001;

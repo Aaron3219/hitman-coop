@@ -2496,6 +2496,7 @@ void Session::ReleasePuppets() {
     m_ClientContactUntil.clear();
     m_ClientChasedUntil.clear();
     m_ClientStoryClaims.clear();
+    m_SceneEpisodes.clear();
     m_SentStoryClaims.clear();
     m_ClaimedUntil.clear();
     m_ClaimToldUntil.clear();
@@ -2546,6 +2547,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 if (!s_Npc.Alive() || KnockedOut(s_Npc)) {
                     if (s_State.Negotiating())
                         s_State.phase = NpcDriver::Phase::Stable;
+                    m_SceneEpisodes.erase(s_Id);
                     continue;
                 }
                 // Explicit withdrawal has no donor to negotiate with. Keep the
@@ -2563,6 +2565,22 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     ? &s_Driver->second.latest : nullptr;
                 const auto& s_At = s_Remote ? s_Remote->xf.pos : s_Npc.xf.pos;
                 const auto s_Client = m_ClientStoryClaims.find(s_Id);
+                // Both games run a story scene's script, each on its own clock, so one copy
+                // starts or ends before the other. A one-sided claim says who should drive only
+                // while the other game's copy has not run at all: once both have, the claim
+                // that is left is the same scene's tail, and the NPC stays where it is.
+                const bool s_HostScene = (s_Npc.flags & NpcFlag_StoryScene) != 0;
+                const bool s_ClientScene = s_Client != m_ClientStoryClaims.end();
+                bool s_SceneInBoth = false;
+                if (s_HostScene || s_ClientScene) {
+                    auto& s_Episode = m_SceneEpisodes[s_Id];
+                    s_Episode.host |= s_HostScene;
+                    s_Episode.client |= s_ClientScene;
+                    s_SceneInBoth = s_Episode.host && s_Episode.client;
+                }
+                else {
+                    m_SceneEpisodes.erase(s_Id);
+                }
                 const NpcClaims s_Claims {
                     .hostContact = InContact(s_Id),
                     .clientContact = m_ClientContactUntil.contains(s_Id),
@@ -2570,8 +2588,8 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     .directed = m_World.HostDirectsStoryActor(s_Id),
                     .hostTalk = m_World.IsLocalStoryTalkActive(s_Id),
                     .clientTalk = s_Client != m_ClientStoryClaims.end() && s_Client->second.kind == NpcClaim_StoryTalk,
-                    .hostScene = (s_Npc.flags & NpcFlag_StoryScene) != 0,
-                    .clientScene = s_Client != m_ClientStoryClaims.end(),
+                    .hostScene = s_HostScene || s_SceneInBoth,
+                    .clientScene = s_ClientScene || s_SceneInBoth,
                     .hostInvestigation = m_Investigating.contains(s_Id),
                     .clientInvestigation = m_ClientInvestigating.contains(s_Id),
                     .held = s_Npc.tension >= m_Config.ownerBusyTension ||
