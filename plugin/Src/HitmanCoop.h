@@ -64,6 +64,7 @@ private:
         double modSum = 0.0, modMax = 0.0;
         uint32_t skippedThinks = 0;
         uint32_t heldOrders = 0;
+        uint32_t endedOrders = 0;
     } m_Perf;
     // Each frame: a restart guard's first hit is logged at once, later ones at most every 10 s with
     // their count. In the restart crashes the dump came before the next 10-second performance line,

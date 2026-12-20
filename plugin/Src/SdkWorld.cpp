@@ -294,6 +294,7 @@ void SdkWorld::LetGoOfScene() {
     m_RigBody = m_RigAnimator = m_RigSkeleton = nullptr;
     GamePause::Forget();
     CrashGuards::ClearPuppets();
+    ActorMotion::ForgetHeldOrders();
     m_PendingPuppets.clear();
     m_SessionPuppets.clear();
     m_RaisedForPeer.clear();

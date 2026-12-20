@@ -112,6 +112,7 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
         w.since = p_Now;
         w.skippedThinks = CrashGuards::SkippedThinks();
         w.heldOrders = ActorMotion::HeldOrderUpdates();
+        w.endedOrders = ActorMotion::OrdersEndedAtHandBack();
         return;
     }
 
@@ -133,6 +134,8 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
     const uint32_t s_SkippedNow = s_Skipped - w.skippedThinks;
     const uint32_t s_Held = ActorMotion::HeldOrderUpdates();
     const uint32_t s_HeldNow = s_Held - w.heldOrders;
+    const uint32_t s_Ended = ActorMotion::OrdersEndedAtHandBack();
+    const uint32_t s_EndedNow = s_Ended - w.endedOrders;
     const size_t s_Puppets = CrashGuards::PuppetCount();
     const PoseHook::PinStats s_Pins = PoseHook::TakePinStats();
     char s_PinText[320] = "";
@@ -149,17 +152,18 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
     if (CoopLog::On(coop::LogLevel::Info) && w.frames > 0)
         CoopLog::Fmt(coop::LogLevel::Info, "perf",
             "%.0f fps (frames %.1f ms on average, the slowest %.0f ms), the mod %.2f ms a frame (the slowest %.1f ms)%s | in a mission: %s, "
-            "%zu puppets, their AI skipped %u times%s, their orders held %u times%s%s%s%s",
+            "%zu puppets, their AI skipped %u times%s, their orders held %u times%s, %u held orders ended at a hand-back%s%s%s%s",
             w.frames / s_Span, w.frameSum / w.frames * 1000.0, w.frameMax * 1000.0, w.modSum / w.frames, w.modMax,
             m_SlowMode ? ", slow-PC mode" : "", m_World.IsInScene() ? "yes" : "no", s_Puppets, s_SkippedNow,
             s_Puppets > 0 && s_SkippedNow == 0 ? " (PUPPETS' AI ISN'T BEING SKIPPED: they run their own AI against the partner's positions)" : "",
             s_HeldNow, ActorMotion::OrderHoldInstalled() ? (ActorMotion::OrderHoldOn() ? "" : " (hold switched off)") : " (not held in this game build)",
-            s_PinText, s_Motion.empty() ? "" : " | ", s_Motion.c_str());
+            s_EndedNow, ActorMotion::OrderHoldOn() && !ActorMotion::EndAtHandBack() ? " (switched off: held orders go on)" : "", s_PinText, s_Motion.empty() ? "" : " | ", s_Motion.c_str());
 
     w = {};
     w.since = p_Now;
     w.skippedThinks = s_Skipped;
     w.heldOrders = s_Held;
+    w.endedOrders = s_Ended;
 }
 
 void HitmanCoop::LogGuardHits(double p_Now) {
@@ -2115,9 +2119,13 @@ void HitmanCoop::RunTestChannel(double p_Now) {
         else if (s_Verb == "actorai")
             m_Test.Trace(m_World.DescribeActorAi());
         else if (s_Verb == "orderhold") {
-            // Test: orderhold off lets puppets' movement orders advance again (as before the hold).
+            // Test: orderhold off lets puppets' movement orders advance again (as before the hold);
+            // orderhold keep holds them but lets a held order go on at the hand-back (as before E37).
             ActorMotion::SetOrderHold(s_Arg != "off");
-            m_Test.Trace(std::string("orderhold: ") + (ActorMotion::OrderHoldOn() ? "on" : ActorMotion::OrderHoldInstalled() ? "off" : "not installed"));
+            ActorMotion::SetEndAtHandBack(s_Arg != "keep");
+            m_Test.Trace(std::string("orderhold: ") +
+                (ActorMotion::OrderHoldOn() ? (ActorMotion::EndAtHandBack() ? "on" : "on, held orders go on at a hand-back")
+                    : ActorMotion::OrderHoldInstalled() ? "off" : "not installed"));
         }
         else if (s_Verb == "partner")
             m_World.SetPartnerEnabled(s_Arg != "off");

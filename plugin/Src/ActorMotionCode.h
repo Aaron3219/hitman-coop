@@ -6,6 +6,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 // The game moves a character through its motion component (ZActor::m_pAnimatedActor, a
@@ -48,7 +49,12 @@ namespace ActorMotionCode {
     // every placement (measured 26 m off, 1.6 m/s, on 3.300.1; docs/sync-design.md, E30d to E35).
     // Ending the order with the game's own functions held the body but left the NPC standing for
     // good once its AI was back. So the order is held instead: UpdateCurrentOrder returns at once
-    // for a puppet, the order stays as it is, and it goes on when the NPC is no puppet any more.
+    // for a puppet and the order stays as it is.
+    //
+    // Resumed when the NPC is no puppet any more, a held walking order puts the NPC back where it
+    // was held, in one frame, however far the partner's game has moved it since (E36). So at the
+    // hand-back the held order is ended, on the NPC's first order update with its AI thinking
+    // again: the AI gives it a new order from where it is (E37). See HeldOrders below.
     //
     // The pattern runs from the function's entry through its two calls into the order, so a match
     // also confirms where the current order is kept (+0x68). Its first 14 bytes are four whole
@@ -93,6 +99,61 @@ namespace ActorMotionCode {
         Put({ 0xC3 });                               // skip: ret
         return s_Stub;
     }
+
+    // The game ends a character's movement with two functions, in this order and with the byte at
+    // +0x90 cleared between them (3.300.1 +0x3b7307, +0x3bb7cf):
+    //     void ClearQueuedOrders(ZAnimatedActor* this)   +0x3b5830
+    //     void StopCurrentOrder(ZAnimatedActor* this)    +0x3b5920, result code 2 ("aborted") at +0xd0
+    // The patterns confirm the queue count (+0xb0) and the current order (+0x68); the distance of
+    // each function's first jump is left open.
+    inline constexpr const char* c_ClearQueuedOrdersPattern = "40 55 48 83 EC 20 83 B9 B0 00 00 00 00 48 8B E9 0F 86 ?? ?? ?? ?? 48 89 5C 24 30 48";
+    inline constexpr const char* c_StopCurrentOrderPattern =
+        "48 83 EC 28 48 89 5C 24 30 48 8B D9 48 8B 49 68 48 85 C9 0F 84 ?? ?? ?? ?? 83 BB B0 00 00";
+    inline constexpr std::size_t c_CurrentOrder = 0x68, c_OrderPending = 0x90, c_QueuedOrders = 0xb0;
+
+    inline const void* CurrentOrder(const void* p_Component) {
+        const void* s_Current = nullptr;
+        std::memcpy(&s_Current, static_cast<const std::byte*>(p_Component) + c_CurrentOrder, sizeof(s_Current));
+        return s_Current;
+    }
+
+    // Ends the character's movement the way the game does. False when it had none.
+    template <class ClearQueued, class StopCurrent>
+    bool EndOrders(void* p_Component, ClearQueued&& p_ClearQueued, StopCurrent&& p_StopCurrent) {
+        uint32_t s_Queued = 0;
+        std::memcpy(&s_Queued, static_cast<const std::byte*>(p_Component) + c_QueuedOrders, sizeof(s_Queued));
+        if (!CurrentOrder(p_Component) && !s_Queued)
+            return false;
+        p_ClearQueued();
+        static_cast<std::byte*>(p_Component)[c_OrderPending] = std::byte { 0 };
+        p_StopCurrent();
+        return true;
+    }
+
+    // Which order each held character's component had while it was held, so that exactly that
+    // order is ended once the character is no puppet any more. An order the game gave it since
+    // (a knock-out, a new act) is left alone. Cleared at every scene change, so a component that
+    // went away with its scene is never mistaken for a new one at the same address.
+    class HeldOrders {
+    public:
+        void Hold(const void* p_Component, const void* p_Order) { m_Held[p_Component] = p_Order; }
+
+        // True, once, for a component that was held and still has the order it was held with.
+        bool Release(const void* p_Component, const void* p_CurrentOrder) {
+            const auto s_It = m_Held.find(p_Component);
+            if (s_It == m_Held.end())
+                return false;
+            const bool s_Same = s_It->second && s_It->second == p_CurrentOrder;
+            m_Held.erase(s_It);
+            return s_Same;
+        }
+
+        bool Empty() const { return m_Held.empty(); }
+        void Clear() { m_Held.clear(); }
+
+    private:
+        std::unordered_map<const void*, const void*> m_Held;
+    };
 
     // How many bytes p_Pattern covers ("??" counts as one). The pattern is read the way
     // CrashGuards::FindAll reads it at startup (two characters a byte, spaces skipped), so the
