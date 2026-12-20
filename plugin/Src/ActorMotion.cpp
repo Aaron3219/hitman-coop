@@ -55,19 +55,32 @@ bool ActorMotion::Installed() {
 }
 
 namespace {
+    using OrdersFn = void (*)(void* p_Component);
+
     uint8_t* g_UpdateOrder = nullptr; // the game's UpdateCurrentOrder while its entry is detoured
     uint8_t* g_HoldStub = nullptr;    // kept for good: the game may be inside it when the detour comes out
-    std::atomic<bool> g_HoldOn { true };
-    std::atomic<uint32_t> g_HeldUpdates { 0 };
+    OrdersFn g_ClearQueuedOrders = nullptr, g_StopCurrentOrder = nullptr;
+    std::atomic<bool> g_HoldOn { true }, g_EndAtHandBack { true };
+    std::atomic<uint32_t> g_HeldUpdates { 0 }, g_EndedAtHandBack { 0 };
+    ActorMotionCode::HeldOrders g_Held; // main thread only, like the motion loop
 
     // From the game's motion loop, for every character each frame.
     bool SkipOrderUpdate(void* p_Component) {
         if (!p_Component || !g_HoldOn.load(std::memory_order_relaxed))
             return false;
         void* s_Owner = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(p_Component) + ActorMotionCode::c_OwnerOffset);
-        if (!s_Owner || !CrashGuards::IsPuppet(s_Owner))
+        if (s_Owner && CrashGuards::IsPuppet(s_Owner)) {
+            g_Held.Hold(p_Component, ActorMotionCode::CurrentOrder(p_Component));
+            g_HeldUpdates.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (g_Held.Empty() || !g_Held.Release(p_Component, ActorMotionCode::CurrentOrder(p_Component)) ||
+            !g_EndAtHandBack.load(std::memory_order_relaxed))
             return false;
-        g_HeldUpdates.fetch_add(1, std::memory_order_relaxed);
+        // Handed back: resumed, the held order would put the NPC back where it was held (E36).
+        // Ended, its AI, thinking again, gives it a new order from where it is (E37).
+        ActorMotionCode::EndOrders(p_Component, [&] { g_ClearQueuedOrders(p_Component); }, [&] { g_StopCurrentOrder(p_Component); });
+        g_EndedAtHandBack.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
@@ -89,6 +102,14 @@ std::string ActorMotion::InstallOrderHold() {
     const auto s_Found = CrashGuards::FindAll(ActorMotionCode::c_UpdateCurrentOrderPattern);
     if (s_Found.size() != 1)
         return "off: the order update was found " + std::to_string(s_Found.size()) + " times in this game build";
+    // Without them a held order would put its NPC back where it was held at every hand-back (E36).
+    const auto s_Clear = CrashGuards::FindAll(ActorMotionCode::c_ClearQueuedOrdersPattern);
+    const auto s_Stop = CrashGuards::FindAll(ActorMotionCode::c_StopCurrentOrderPattern);
+    if (s_Clear.size() != 1 || s_Stop.size() != 1)
+        return "off: the functions that end an order were found " + std::to_string(s_Clear.size()) + " and " + std::to_string(s_Stop.size()) +
+            " times in this game build";
+    g_ClearQueuedOrders = reinterpret_cast<OrdersFn>(s_Clear[0]);
+    g_StopCurrentOrder = reinterpret_cast<OrdersFn>(s_Stop[0]);
 
     auto* s_Entry = reinterpret_cast<uint8_t*>(s_Found[0]);
     const auto& s_Replaced = ActorMotionCode::c_UpdateCurrentOrderEntry;
@@ -124,6 +145,24 @@ void ActorMotion::Uninstall() {
 
 void ActorMotion::SetOrderHold(bool p_On) {
     g_HoldOn.store(p_On, std::memory_order_relaxed);
+    if (!p_On)
+        g_Held.Clear();
+}
+
+void ActorMotion::SetEndAtHandBack(bool p_On) {
+    g_EndAtHandBack.store(p_On, std::memory_order_relaxed);
+}
+
+bool ActorMotion::EndAtHandBack() {
+    return g_EndAtHandBack.load(std::memory_order_relaxed);
+}
+
+uint32_t ActorMotion::OrdersEndedAtHandBack() {
+    return g_EndedAtHandBack.load(std::memory_order_relaxed);
+}
+
+void ActorMotion::ForgetHeldOrders() {
+    g_Held.Clear();
 }
 
 bool ActorMotion::OrderHoldOn() {

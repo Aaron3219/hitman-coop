@@ -1,7 +1,9 @@
 #include "ActorMotionCode.h"
 #include "TestFramework.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -27,6 +29,12 @@ namespace {
     const char* const c_UpdateOrder3001 =
         "40 53 48 83 EC 30 48 8B D9 0F 29 74 24 20 48 8B 49 68 0F 28 F1 48 85 C9 74 51 48 8B 01 FF 50 28 48 8B 4B 68 0F 28 CE 48 8B 01 "
         "FF 50 08 84 C0 74 3A 48";
+
+    // ClearQueuedOrders' and StopCurrentOrder's first 40 bytes in 3.300.1 (+0x3b5830, +0x3b5920).
+    const char* const c_ClearQueued3001 =
+        "40 55 48 83 EC 20 83 B9 B0 00 00 00 00 48 8B E9 0F 86 CF 00 00 00 48 89 5C 24 30 48 8D 99 98 00 00 00 48 89 74 24 38 4C";
+    const char* const c_StopCurrent3001 =
+        "48 83 EC 28 48 89 5C 24 30 48 8B D9 48 8B 49 68 48 85 C9 0F 84 D0 00 00 00 83 BB B0 00 00 00 00 48 89 7C 24 20 75 04 33";
 
     std::vector<uint8_t> Bytes(const char* p_Hex) {
         std::vector<uint8_t> s_Out;
@@ -170,4 +178,84 @@ TEST(ActorMotion_WithoutAUsableComponentOnlyTheSpatialIsPlaced) {
     // A component that isn't this actor's (torn down, or another layout): never handed to the game.
     CHECK(Run(&s_Component, &s_Other, true, s_Spatial, s_Rotation) == ActorMotionCode::Rotation::NotItsOwner);
     CHECK(s_Spatial == 1 && s_Rotation == 0);
+}
+
+// The two functions the game ends a character's movement with: found by patterns that confirm the
+// queue count (+0xb0) and the current order (+0x68), whatever the distance of their first jump.
+TEST(ActorMotion_ThePatternsFindTheGamesOrderEndersAndRejectAnotherLayout) {
+    const auto s_Clear = Bytes(c_ClearQueued3001);
+    const auto s_Stop = Bytes(c_StopCurrent3001);
+    CHECK(ActorMotionCode::MatchesAt(s_Clear, ActorMotionCode::c_ClearQueuedOrdersPattern));
+    CHECK(ActorMotionCode::MatchesAt(s_Stop, ActorMotionCode::c_StopCurrentOrderPattern));
+    CHECK(!ActorMotionCode::MatchesAt(s_Clear, ActorMotionCode::c_StopCurrentOrderPattern));
+
+    auto s_OtherJump = s_Clear;
+    s_OtherJump[18] = 0x10;
+    CHECK(ActorMotionCode::MatchesAt(s_OtherJump, ActorMotionCode::c_ClearQueuedOrdersPattern));
+    auto s_OtherQueue = s_Clear;
+    s_OtherQueue[8] = 0xB8; // cmp dword ptr [rcx+0xb8]
+    CHECK(!ActorMotionCode::MatchesAt(s_OtherQueue, ActorMotionCode::c_ClearQueuedOrdersPattern));
+    auto s_OtherOrder = s_Stop;
+    s_OtherOrder[15] = 0x70; // mov rcx,[rcx+0x70]
+    CHECK(!ActorMotionCode::MatchesAt(s_OtherOrder, ActorMotionCode::c_StopCurrentOrderPattern));
+}
+
+// Ending a character's movement the game's way: queued orders first, the pending byte cleared,
+// then the current order; nothing is called for a character that has no order.
+TEST(ActorMotion_EndingOrdersClearsTheQueueThenStopsTheCurrentOne) {
+    std::vector<std::byte> s_Component(0x100, std::byte { 0 });
+    std::vector<std::string> s_Calls;
+    const auto Run = [&] {
+        return ActorMotionCode::EndOrders(s_Component.data(), [&] { s_Calls.push_back("queue"); },
+            [&] { s_Calls.push_back(s_Component[0x90] == std::byte { 0 } ? "current" : "current, pending not cleared"); });
+    };
+
+    CHECK(ActorMotionCode::CurrentOrder(s_Component.data()) == nullptr);
+    CHECK(!Run());
+    CHECK(s_Calls.empty());
+
+    const void* s_Current = &s_Calls;
+    std::memcpy(s_Component.data() + 0x68, &s_Current, sizeof(s_Current));
+    s_Component[0x90] = std::byte { 1 };
+    CHECK(ActorMotionCode::CurrentOrder(s_Component.data()) == s_Current);
+    CHECK(Run());
+    CHECK((s_Calls == std::vector<std::string> { "queue", "current" }));
+
+    // Only queued orders count as well.
+    std::memset(s_Component.data() + 0x68, 0, 8);
+    const uint32_t s_Queued = 2;
+    std::memcpy(s_Component.data() + 0xb0, &s_Queued, sizeof(s_Queued));
+    s_Calls.clear();
+    CHECK(Run());
+    CHECK(s_Calls.size() == 2);
+}
+
+// A held order is ended once its character is no puppet any more, and only if it is still the
+// order that was held: resumed, it would put the character back where it was held.
+TEST(ActorMotion_AHeldOrderIsEndedOnceAtTheHandBackIfItIsStillTheHeldOne) {
+    ActorMotionCode::HeldOrders s_Held;
+    int s_Guard = 0, s_Other = 0, s_Walk = 0, s_Stand = 0;
+
+    CHECK(!s_Held.Release(&s_Guard, &s_Walk)); // never held
+    s_Held.Hold(&s_Guard, &s_Walk);
+    s_Held.Hold(&s_Guard, &s_Walk); // held again the next frame
+    CHECK(s_Held.Release(&s_Guard, &s_Walk));
+    CHECK(!s_Held.Release(&s_Guard, &s_Walk)); // once only
+    CHECK(s_Held.Empty());
+
+    // The game gave it another order in the meantime: that one is left alone.
+    s_Held.Hold(&s_Other, &s_Walk);
+    CHECK(!s_Held.Release(&s_Other, &s_Stand));
+    CHECK(s_Held.Empty());
+
+    // Held without an order: nothing to end.
+    s_Held.Hold(&s_Guard, nullptr);
+    CHECK(!s_Held.Release(&s_Guard, nullptr));
+
+    // A scene change forgets every held character.
+    s_Held.Hold(&s_Guard, &s_Walk);
+    s_Held.Hold(&s_Other, &s_Stand);
+    s_Held.Clear();
+    CHECK(s_Held.Empty());
+    CHECK(!s_Held.Release(&s_Guard, &s_Walk));
 }
