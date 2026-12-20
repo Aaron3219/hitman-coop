@@ -1,0 +1,24 @@
+# The repo's Python tools (tools/, server/, installer/setup/). Not a package: `uv sync` makes
+# .venv with what the scripts import, `uv run <script>` runs one in it. The relay server
+# (server/relay.py) and the test runners use only the standard library and also run on a plain
+# `python -I`, as CI and the Linux service do.
+[project]
+name = "hitman-coop-tools"
+version = "0.0.0" # not released; the mod's version lives in CoopText.h and Session.h
+requires-python = ">=3.10"
+dependencies = [
+    "capstone>=5.0", # tools/gamedis.py
+    "pefile>=2024.8.26", # tools/check-patterns.py, check-sdk-patterns.py, gamedis.py
+    "pillow>=10.0", # installer/setup/make_icon.py
+]
+
+[tool.uv]
+package = false
+
+[tool.pyright]
+include = ["tools", "server", "installer"]
+exclude = ["**/__pycache__", "tools/gametest/results"]
+venvPath = "."
+venv = ".venv"
+# tools/gametest/gametest.py imports tools/gamecfg.py by adding tools/ to sys.path.
+extraPaths = ["tools"]

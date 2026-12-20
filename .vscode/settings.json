@@ -1,0 +1,33 @@
+{
+  // IntelliSense gets each file's flags from the CMake preset picked in the status bar
+  // (CMakePresets.json), so it sees the same includes, defines and C++ standard as the build.
+  "cmake.useCMakePresets": "always",
+  "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+  "C_Cpp.default.cppStandard": "c++23",
+
+  // Python: the uv project's environment (`uv sync` makes it), with its packages, for Pylance.
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/Scripts/python.exe",
+
+  // Agent worktrees hold older copies of the same headers (coop/Session.h, ...): keep them and
+  // the build output out of the C++ index, search and the file watcher.
+  "C_Cpp.files.exclude": {
+    "**/.vscode": true,
+    "**/.vs": true,
+    "**/.claude/worktrees": true,
+    "**/_build*": true,
+    "**/_dist": true,
+    "**/core/build*": true
+  },
+  "search.exclude": {
+    "**/.claude/worktrees": true,
+    "**/_build*": true,
+    "**/_dist": true,
+    "**/core/build*": true
+  },
+  "files.watcherExclude": {
+    "**/.claude/worktrees/**": true,
+    "**/_build*/**": true,
+    "**/_dist/**": true,
+    "**/core/build*/**": true
+  }
+}

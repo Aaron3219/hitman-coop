@@ -1,6 +1,6 @@
 """Check the mod's code patterns against a game executable, without starting the game.
 
-  python tools/check-patterns.py <HITMAN3.exe> [source files...]
+  uv run tools/check-patterns.py <HITMAN3.exe> [source files...]
 
 Every string literal in the sources that looks like a byte pattern ("48 8B ?? 05") is searched for
 in the executable's code section. The patches need exactly one match (FindUnique); a few patterns
