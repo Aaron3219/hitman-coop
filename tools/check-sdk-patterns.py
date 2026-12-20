@@ -1,6 +1,6 @@
 """Check every ZHMModSDK pattern (hooks, functions, globals) against a HITMAN3.exe.
 
-  python tools/check-sdk-patterns.py <HITMAN3.exe> [ZHMModSDK source dir]
+  uv run tools/check-sdk-patterns.py <HITMAN3.exe> [ZHMModSDK source dir]
 
 A pattern that matches 0 times means the SDK can't find that game function or global
 any more (after a game update). One that matches more than once resolves to the first

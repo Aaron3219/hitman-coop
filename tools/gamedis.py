@@ -1,8 +1,8 @@
 """Disassemble the game around an address from a crash report (HITMAN3.exe+0x...).
 
-  python tools/gamedis.py <HITMAN3.exe> func 0x174eb05          the whole function holding it
-  python tools/gamedis.py <HITMAN3.exe> at 0x174eb05 [before] [after]   bytes around it
-  python tools/gamedis.py <HITMAN3.exe> start 0x174eb05         only the function's bounds
+  uv run tools/gamedis.py <HITMAN3.exe> func 0x174eb05          the whole function holding it
+  uv run tools/gamedis.py <HITMAN3.exe> at 0x174eb05 [before] [after]   bytes around it
+  uv run tools/gamedis.py <HITMAN3.exe> start 0x174eb05         only the function's bounds
 """
 import bisect, struct, sys
 import capstone, pefile

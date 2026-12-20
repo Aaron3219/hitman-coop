@@ -1,7 +1,7 @@
 """Writes the setup's icon (setup.ico): a red crosshair on a dark rounded tile.
 
 Pure Python, no imaging libraries: draws 16/32/48/256 px images and stores them as 32-bit
-BMP entries in one .ico. Run: python make_icon.py setup.ico
+BMP entries in one .ico. Run: uv run installer/setup/make_icon.py setup.ico
 """
 import math
 import struct
