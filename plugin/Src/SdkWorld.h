@@ -23,6 +23,7 @@
 #include "WorldScript.h"
 #include "StorySync.h"
 #include "MissionPresence.h"
+#include "SceneHold.h"
 #include "MissionGraph.h"
 
 #include "Glacier/EntityFactory.h"
@@ -545,8 +546,19 @@ public:
         coop::Transform xf;
         std::optional<coop::Quat> animatedRoot;
         double at = -100.0;
+        // Test channel (probe motion puppets): how far the game had the body from where the last
+        // placement put it, read just before the next one.
+        coop::Vec3 placed;
+        bool hasPlaced = false;
+        uint32_t frames = 0, undone = 0;
+        float worst = 0.f;
+        coop::Vec3 worstBody, worstPlaced;
+        float worstRows[3][3] = {};
+        bool worstRowsRead = false;
+        bool worstHadOrder = false; // a movement order was current when the body was found furthest off
     };
     std::unordered_map<uint64_t, NpcPin> m_NpcPins;
+    bool m_PuppetReadout = false; // test channel: placements keep the readout above once probe motion puppets asked
     std::unordered_map<uint64_t, void*> m_NpcPoseAnimators;
     std::vector<PoseHook::Pin> m_PinScratch;
     mutable double m_NextRootSources = 0.0;
@@ -754,6 +766,8 @@ public:
     // "3 of 35 NPCs ..." for the diagnostics.
     std::string DescribeNpcIds() const;
     std::string ScriptTest(const std::string& p_Arg);
+    // Test channel: look at and poke one placed mission entity (see ProbeTest in SdkWorld.cpp).
+    std::string ProbeTest(const std::string& p_Arg);
     std::string PinTest(const std::string& p_Arg);
     std::string GotoTest(const std::string& p_Arg);
     std::string PickupTest(const std::string& p_Arg);
@@ -795,6 +809,15 @@ public:
     PartnerPuppet& Puppet() { return m_Puppet; }
     // Test channel: log every frame of the stand-in's tracking to a CSV for a while.
     void StartTrackLog(const std::string& p_Path, double p_Seconds) { m_TrackPath = p_Path; m_TrackUntil = m_Now + p_Seconds; m_TrackStart = m_Now; }
+    // Test channel: every frame until the time is up, each listed NPC's movement order and position
+    // (ActorMotion::DescribeOrders), one line per NPC: what an NPC does once it is handed back.
+    void StartNpcTrace(const std::string& p_Path, std::vector<uint64_t> p_Ids, double p_Seconds) {
+        m_NpcTracePath = p_Path;
+        m_NpcTraceIds = std::move(p_Ids);
+        m_NpcTraceStart = m_Now;
+        m_NpcTraceUntil = m_Now + p_Seconds;
+    }
+    void RecordNpcTrace();
     // The active camera's position and axes as JSON, for aiming test screenshots.
     std::string DescribeCamera() const;
 
@@ -1118,6 +1141,9 @@ private:
     std::deque<ChatLine> m_Chat; // under m_ToastMutex
 
     double m_Now = 0.0;
+    std::string m_NpcTracePath;
+    std::vector<uint64_t> m_NpcTraceIds;
+    double m_NpcTraceStart = 0.0, m_NpcTraceUntil = 0.0;
     std::function<void(const std::string&)> m_Trace;
     mutable std::mutex m_ToastMutex;
     std::deque<Toast> m_Toasts;

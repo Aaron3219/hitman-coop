@@ -110,6 +110,22 @@ TEST(ActorMotion_APlacementGivesTheMotionComponentTheSameRotation) {
     CHECK(s_Rotation == &s_Wanted);
 }
 
+// Test channel (probe motion puppets): the readout returns the component's input, output and
+// cached positions, each the translation row of its transform.
+TEST(ActorMotion_ThePositionReadoutReturnsInputOutputAndCached) {
+    std::vector<std::byte> s_Component(0x260, std::byte { 0 });
+    const float s_In[3] { 1.f, 2.f, 3.f }, s_Out[3] { 4.f, 5.f, 6.f }, s_Cached[3] { 7.f, 8.f, 9.f };
+    std::memcpy(s_Component.data() + 0x1c0, s_In, sizeof(s_In));
+    std::memcpy(s_Component.data() + 0x200, s_Out, sizeof(s_Out));
+    std::memcpy(s_Component.data() + 0x240, s_Cached, sizeof(s_Cached));
+
+    float s_Rows[3][3];
+    ActorMotionCode::Positions(s_Component.data(), s_Rows);
+    CHECK(s_Rows[0][0] == 1.f && s_Rows[0][1] == 2.f && s_Rows[0][2] == 3.f);
+    CHECK(s_Rows[1][0] == 4.f && s_Rows[1][1] == 5.f && s_Rows[1][2] == 6.f);
+    CHECK(s_Rows[2][0] == 7.f && s_Rows[2][1] == 8.f && s_Rows[2][2] == 9.f);
+}
+
 // The order hold relies on the current order being at +0x68 and on the function's first 14 bytes
 // being whole instructions the stub can run elsewhere: a build with another layout must not match.
 TEST(ActorMotion_ThePatternFindsTheOrderUpdateAndRejectsAnotherLayout) {

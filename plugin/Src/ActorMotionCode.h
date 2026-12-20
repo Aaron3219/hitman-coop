@@ -36,6 +36,18 @@ namespace ActorMotionCode {
     // The component's owning actor.
     inline constexpr std::size_t c_OwnerOffset = 0xc8;
 
+    // The component's own transforms, as the setter's stores lay them out: input at +0x190, output at
+    // +0x1d0, cached at +0x210, each three rotation rows and then the translation row.
+    inline constexpr std::size_t c_InputPosition = 0x1c0, c_OutputPosition = 0x200, c_CachedPosition = 0x240;
+
+    // The three translations the component holds: input, output, cached.
+    inline void Positions(const void* p_Component, float p_Out[3][3]) {
+        const auto* s_Component = static_cast<const std::byte*>(p_Component);
+        std::memcpy(p_Out[0], s_Component + c_InputPosition, 12);
+        std::memcpy(p_Out[1], s_Component + c_OutputPosition, 12);
+        std::memcpy(p_Out[2], s_Component + c_CachedPosition, 12);
+    }
+
     // A character's movement orders. What its AI tells it to do next (walk a path, stand) is an
     // order object held by the motion component: the current one at +0x68, further ones queued at
     // +0x98. Once a frame the motion loop calls, for every character,
@@ -115,6 +127,12 @@ namespace ActorMotionCode {
         const void* s_Current = nullptr;
         std::memcpy(&s_Current, static_cast<const std::byte*>(p_Component) + c_CurrentOrder, sizeof(s_Current));
         return s_Current;
+    }
+
+    inline bool HasOrder(const void* p_Component) {
+        uint32_t s_Queued = 0;
+        std::memcpy(&s_Queued, static_cast<const std::byte*>(p_Component) + c_QueuedOrders, sizeof(s_Queued));
+        return CurrentOrder(p_Component) || s_Queued;
     }
 
     // Ends the character's movement the way the game does. False when it had none.

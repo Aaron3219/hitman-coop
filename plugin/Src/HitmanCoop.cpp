@@ -326,6 +326,7 @@ HitmanCoop::~HitmanCoop() {
     CrashGuards::Uninstall();
     ActorMotion::Uninstall();
     MissionPresence::Uninstall();
+    SceneHold::Uninstall();
     InteractionWatch::Stop();
 
     if (m_FrameUpdateRegistered) {
@@ -1661,6 +1662,7 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     const double s_FrameGap = m_LastFrame > 0.0 ? s_Now - m_LastFrame : 0.0;
     m_LastFrame = s_Now;
     m_World.SetClock(s_Now);
+    m_World.RecordNpcTrace();
     // The first frame after a scene clear: what became of the stand-in in it.
     m_World.FinishSceneClear();
     ActorLifecycle::Poll(m_World.IsInScene() && SdkWorld::IsMissionScene(m_World.CurrentScene().scene), m_LevelState);
@@ -2213,6 +2215,8 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             m_Test.Trace(m_World.StandInItemTest(s_Arg));
         else if (s_Verb == "script")
             m_Test.Trace(m_World.ScriptTest(s_Arg));
+        else if (s_Verb == "probe")
+            m_Test.Trace(m_World.ProbeTest(s_Arg));
         else if (s_Verb == "pins")
             m_Test.Trace(m_World.PinTest(s_Arg));
         else if (s_Verb == "pickup")
@@ -2279,6 +2283,20 @@ void HitmanCoop::RunTestChannel(double p_Now) {
         else if (s_Verb == "tracklog") {
             std::remove((m_Test.Path() + ".track.csv").c_str());
             m_World.StartTrackLog(m_Test.Path() + ".track.csv", s_Arg.empty() ? 10.0 : std::atof(s_Arg.c_str()));
+        }
+        else if (s_Verb == "npctrace") {
+            // npctrace <id>[,<id>...] [seconds]: every frame, those NPCs' orders and positions to <test file>.npctrace.csv.
+            std::istringstream s_Args(s_Arg);
+            std::string s_List, s_One;
+            double s_Seconds = 30.0;
+            s_Args >> s_List >> s_Seconds;
+            std::vector<uint64_t> s_Ids;
+            std::istringstream s_Split(s_List);
+            while (std::getline(s_Split, s_One, ','))
+                if (!s_One.empty())
+                    s_Ids.push_back(std::strtoull(s_One.c_str(), nullptr, 16));
+            std::remove((m_Test.Path() + ".npctrace.csv").c_str());
+            m_World.StartNpcTrace(m_Test.Path() + ".npctrace.csv", std::move(s_Ids), s_Seconds);
         }
         else if (s_Verb == "repromote")
             m_World.Puppet().SetRepromoteEvery(std::atof(s_Arg.c_str()));

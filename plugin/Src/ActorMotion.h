@@ -19,6 +19,16 @@ namespace ActorMotion {
     // rotation with it. Main thread only, like the game's own motion loop.
     void Place(ZSpatialEntity* p_Spatial, ZActor* p_Actor, const SMatrix& p_Matrix);
 
+    // Test channel (probe motion npc, npctrace): the character's order state for the log: current
+    // order (by its type's address), queued orders, the component's state bytes and position.
+    std::string DescribeOrders(ZActor* p_Actor);
+    // Test channel (probe motion puppets): whether the character has a movement order.
+    bool HasOrder(ZActor* p_Actor);
+
+    // Test channel (probe motion puppets): the component's input, output and cached positions. False when it has none of its own or its
+    // layout is not confirmed in this game build.
+    bool Positions(ZActor* p_Actor, float p_Out[3][3]);
+
     // A puppet has no movement of its own: while an NPC is a puppet (CrashGuards::SetPuppet), the
     // game does not advance its movement order (ActorMotionCode.h). When it is handed back, the
     // held order is ended, so its AI gives it a new one from where it is instead of the held order

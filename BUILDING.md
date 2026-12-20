@@ -238,6 +238,29 @@ twice a second (`npc.puppets`, `npc.check`, `npc.skippedThinks`, `log.level`...)
 and a heartbeat to `coop-cmd.txt.trace`, and the first access violations with a stack walk to
 `coop-cmd.txt.crash`.
 
+### Experiments in the real game
+
+For the experiments in `docs/sync-design.md`, where the next step depends on what the last one
+showed, `tools/gametest/session.py` keeps one game open between calls: `start` installs a build
+from `_dist/HitmanCoop-<version>` (the game's files backed up) and launches the game, `mission`
+waits for a loaded mission, `bot` hosts and lets the test bot join, `do "<command>"` sends a test
+channel command and prints the log lines it caused, `stop` closes the game and puts its files back.
+
+Test channel commands made for this, none of them reachable without `test_control`:
+
+- `probe <what> <entity>` looks at and pokes one placed mission entity, named as the game's data
+  names it (`<brick blueprint id>:<member id>`): `find`, `members`, `dump`, `get` and `set` a
+  property, signal a `pin`, read or `force` a condition, and hold a scene's controller (`table`,
+  `hook`, `hold ... on|off|kept|replay`, `tell`). `probe scenes` lists the running scenes, `probe
+  motion npc <id>` an NPC's movement order, `probe motion puppets` how far the game moved each puppet
+  between two placements. The full list is above `SdkWorld::ProbeTest`.
+- `npctrace <id>[,<id>...] [seconds]` writes those NPCs' movement order and position every frame to
+  `coop-cmd.txt.npctrace.csv`.
+- `orderhold on|off|keep` switches the puppet order hold (`ActorMotion.h`), for comparisons.
+
+The bot's commands (`at <x y z>`, `npcstill`, `npcrewind <m>`, `npcshift <dx> <dy>`, and the rest)
+are listed above `RunBot` in `core/nettest/NetTest.cpp`.
+
 The game ignores keyboard and mouse input injected through Windows (SendInput, PostMessage), so
 scripts drive the menus through the mod: `press <action>` makes that input action read as pressed
 for one frame. `KBMButtonA` is Enter, `KBMButtonB` is Back, `KBMButtonR1` is the next tab, and
