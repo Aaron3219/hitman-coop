@@ -63,6 +63,7 @@ private:
         double frameSum = 0.0, frameMax = 0.0;
         double modSum = 0.0, modMax = 0.0;
         uint32_t skippedThinks = 0;
+        uint32_t heldOrders = 0;
     } m_Perf;
     // Each frame: a restart guard's first hit is logged at once, later ones at most every 10 s with
     // their count. In the restart crashes the dump came before the next 10-second performance line,
@@ -229,6 +230,7 @@ private:
     std::unique_ptr<coop::Session> m_Session;
     std::string m_GameVersion;
     std::string m_ActorMotionStatus; // ActorMotion::Install, for the start lines
+    std::string m_OrderHoldStatus;   // ActorMotion::InstallOrderHold, for the start lines
     std::string m_LanAddress;
     std::string m_TailscaleAddress;
     bool m_FrameUpdateRegistered = false;

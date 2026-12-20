@@ -23,6 +23,11 @@ namespace {
         "0F 11 81 F0 01 00 00 0F 10 81 D0 01 00 00 0F 10 89 E0 01 00 00 0F 11 81 10 02 00 00 0F 10 81 F0 01 00 00 "
         "0F 11 89 20 02 00 00 0F 10 89 00 02 00 00 0F 11 81 30 02 00 00 0F 11 89 40 02 00 00 48 8B 89 C8 00 00 00";
 
+    // UpdateCurrentOrder's first 50 bytes in 3.300.1 (+0x3b72b0).
+    const char* const c_UpdateOrder3001 =
+        "40 53 48 83 EC 30 48 8B D9 0F 29 74 24 20 48 8B 49 68 0F 28 F1 48 85 C9 74 51 48 8B 01 FF 50 28 48 8B 4B 68 0F 28 CE 48 8B 01 "
+        "FF 50 08 84 C0 74 3A 48";
+
     std::vector<uint8_t> Bytes(const char* p_Hex) {
         std::vector<uint8_t> s_Out;
         std::istringstream s_In(p_Hex);
@@ -95,6 +100,52 @@ TEST(ActorMotion_APlacementGivesTheMotionComponentTheSameRotation) {
     CHECK((s_Order == std::vector<std::string> { "spatial", "component" }));
     CHECK(s_World == &s_Wanted);
     CHECK(s_Rotation == &s_Wanted);
+}
+
+// The order hold relies on the current order being at +0x68 and on the function's first 14 bytes
+// being whole instructions the stub can run elsewhere: a build with another layout must not match.
+TEST(ActorMotion_ThePatternFindsTheOrderUpdateAndRejectsAnotherLayout) {
+    const auto s_Code = Bytes(c_UpdateOrder3001);
+    CHECK(ActorMotionCode::MatchesAt(s_Code, ActorMotionCode::c_UpdateCurrentOrderPattern));
+    CHECK(std::equal(ActorMotionCode::c_UpdateCurrentOrderEntry.begin(), ActorMotionCode::c_UpdateCurrentOrderEntry.end(), s_Code.begin()));
+
+    // Another distance to the function's end is the same function.
+    auto s_OtherEnd = s_Code;
+    s_OtherEnd[25] = 0x60;
+    CHECK(ActorMotionCode::MatchesAt(s_OtherEnd, ActorMotionCode::c_UpdateCurrentOrderPattern));
+
+    auto s_OtherOrder = s_Code;
+    s_OtherOrder[17] = 0x70; // mov rcx,[rcx+0x70]
+    CHECK(!ActorMotionCode::MatchesAt(s_OtherOrder, ActorMotionCode::c_UpdateCurrentOrderPattern));
+    auto s_OtherEntry = s_Code;
+    s_OtherEntry[5] = 0x40; // sub rsp,0x40
+    CHECK(!ActorMotionCode::MatchesAt(s_OtherEntry, ActorMotionCode::c_UpdateCurrentOrderPattern));
+}
+
+// The detour: an absolute jump of exactly the 14 entry bytes it replaces, to a stub that asks,
+// then either returns or runs those 14 bytes and jumps on behind them.
+TEST(ActorMotion_TheOrderHoldStubAsksThenSkipsOrResumesBehindTheEntry) {
+    const auto s_Jump = ActorMotionCode::AbsoluteJump(0x1122334455667788ull);
+    CHECK(s_Jump.size() == ActorMotionCode::c_UpdateCurrentOrderEntry.size());
+    CHECK(s_Jump[0] == 0xFF && s_Jump[1] == 0x25 && s_Jump[2] == 0 && s_Jump[3] == 0 && s_Jump[4] == 0 && s_Jump[5] == 0);
+    CHECK(s_Jump[6] == 0x88 && s_Jump[13] == 0x11);
+
+    const auto s_Stub = ActorMotionCode::OrderHoldStub(0x0102030405060708ull, 0x1112131415161718ull);
+    CHECK(s_Stub.size() == 0x43);
+    uint64_t s_Skip = 0, s_Resume = 0;
+    std::memcpy(&s_Skip, s_Stub.data() + 0x0D, 8);
+    std::memcpy(&s_Resume, s_Stub.data() + 0x3A, 8);
+    CHECK(s_Skip == 0x0102030405060708ull && s_Resume == 0x1112131415161718ull);
+    // Asked through rax, with the arguments saved before and restored after.
+    CHECK(s_Stub[0x0B] == 0x48 && s_Stub[0x0C] == 0xB8 && s_Stub[0x15] == 0xFF && s_Stub[0x16] == 0xD0);
+    CHECK(s_Stub[0] == 0x51 && s_Stub[0x21] == 0x59);         // push rcx ... pop rcx
+    CHECK(s_Stub[4] == 0x30 && s_Stub[0x20] == 0x30);         // sub rsp,0x30 ... add rsp,0x30
+    CHECK(s_Stub[7] == 0x11 && s_Stub[0x19] == 0x10);         // movss to the stack ... and back
+    // "Skip" leads to the lone ret at the end; otherwise the entry bytes, then the way back.
+    CHECK(s_Stub[0x22] == 0x84 && s_Stub[0x23] == 0xC0 && s_Stub[0x24] == 0x75);
+    CHECK(0x26 + s_Stub[0x25] == 0x42 && s_Stub[0x42] == 0xC3);
+    CHECK(std::equal(ActorMotionCode::c_UpdateCurrentOrderEntry.begin(), ActorMotionCode::c_UpdateCurrentOrderEntry.end(), s_Stub.begin() + 0x26));
+    CHECK(s_Stub[0x34] == 0xFF && s_Stub[0x35] == 0x25);
 }
 
 TEST(ActorMotion_WithoutAUsableComponentOnlyTheSpatialIsPlaced) {
