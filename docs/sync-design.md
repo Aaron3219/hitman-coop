@@ -975,12 +975,47 @@ go on, for comparisons. Measured through the probe build with it merged in:
 | Standing before walking on | 14.3 to 15.8 s | none |
 
 Limits: three sessions, the same two guards, one kind of order (a patrol walk),
-one game build. Not tested: an NPC handed back in the middle of a story scene,
-where ending its order might disturb the scene; why the pause is about 15 s.
+one game build. Why the pause is about 15 s is open (E39).
+
+### E38 (two runs, 2026-12-20)
+
+Solo on Dartmoor with the test bot, on `probe-on-main`. The chauffeur's two
+story scenes, "Lawrence looking for keys at chapel" and "Search for keys by
+greenhouse", are started by setting the state machine "Patricks keys" to Chapel
+or Greenhouse (`SetTrue` on the state). Each walks him 70 to 200 m, has him
+search, and runs once per mission.
+
+**An NPC handed back mid-scene** (`20261220-214438-session` and
+`20261220-221036-session`). With held orders ended at the hand-back, the bot
+took him a few metres into the walk, held him 10 to 12 s and handed him back.
+He stood about 16 s, then walked on to the same spot as without a hand-over
+(0.4 m apart), and the greenhouse scene ran to its end 315 s after it started.
+For comparison, the chapel scene with no hand-over ran 256 s, about 110 s of
+them searching.
+
+**Main handed a story NPC to the client at the start of its scene**
+(`20261220-214438-session`): 0.15 to 0.4 s after the state was set, in all
+three runs that started the scene, with the bot 400 m away, and back about 8 s
+later. The host compared its own scene flag, as it stood at that moment, with
+the client's claim, which holds for up to 3 s. Between the routine ending and
+the story scene starting, the host's flag was down for a moment and the
+client's claim (here the bot repeating the host's own flag) won. The same
+happens when the host's copy of a scene ends before the client's. With held
+orders ended at the hand-back, each such bounce made him stand about 16 s, and
+he set off about 24 s late.
+
+**Fixed** (`20261220-221036-session`). The host now remembers which games'
+copies of an NPC's scenes have run since either started, until neither has
+one: a claim from one side alone decides who drives only while the other
+game's copy has not run (`Session_StoryNpcStaysWhenTheHostIsBetweenTwoScenes`,
+`Session_StoryNpcStaysWhenTheClientsCopyEndsLater`). In the check run neither
+scene start moved him; the only hand-overs were the bot's own.
+
+Limits: two runs, one NPC, two scenes. The client's claims were the bot
+repeating the host's flags, not a second game running its own copy.
 
 | # | Question | Decides | Needs |
 |---|---|---|---|
-| E38 | An NPC handed back in the middle of a story scene (an escort, a conversation that walks): does ending its order at the hand-back disturb the scene? | Whether a scene's NPC can change hands | Solo, with the bot |
 | E39 | Why does a handed-back NPC stand about 15 s before walking on, and can it go on at once? | How long the pause is | Solo |
 | E16b | Hold a scene from mission load, and a scene with several roles; what does the cast's routine do while its story scene is held and run elsewhere? How is a scene with no condition list kept from starting? | The scene lever, completed | Solo, part with the bot |
 | E18 | A running scene whose NPC is taken, knocked out or killed, or whose enable condition is told false: does it end, and which outputs fire? | Ending a grant | Solo |
