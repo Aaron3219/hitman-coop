@@ -67,9 +67,10 @@ jobs:
             -   name: Install (game 3.280)
                 run: cmake --install _build-3280 --config RelWithDebInfo --prefix _build-3280/install
 
+            # The downloads only: the self-update set is signed with a key that never leaves the release PC.
             -   name: Package
                 shell: pwsh
-                run: ./tools/package.ps1
+                run: ./tools/package.ps1 -NoUpdate
 
             -   uses: actions/upload-artifact@v4
                 with:
