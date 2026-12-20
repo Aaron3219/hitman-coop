@@ -2331,6 +2331,7 @@ void Session::ReleasePuppets() {
     m_OwnerChangedAt.clear();
     m_ClientChasedUntil.clear();
     m_ClientStoryClaims.clear();
+    m_SceneEpisodes.clear();
     m_SentStoryClaims.clear();
     m_ClaimedUntil.clear();
     m_ClaimToldUntil.clear();
@@ -2374,8 +2375,29 @@ void Session::UpdateSharedNpcs(double p_Now) {
             std::erase_if(m_ClientStoryClaims, [p_Now](const auto& p_Claim) { return p_Claim.second.until <= p_Now; });
 
             for (const auto& s_Npc : s_Npcs) {
-                if (!s_Npc.Alive() || KnockedOut(s_Npc))
+                if (!s_Npc.Alive() || KnockedOut(s_Npc)) {
+                    m_SceneEpisodes.erase(s_Npc.id);
                     continue;
+                }
+
+                // Both games run an NPC's scenes, each on its own clock, so one copy starts or ends
+                // before the other, and between two scenes one game's flag is down for a moment
+                // while the other's claim still holds. A claim from one side alone says who should
+                // drive only while the other game's copy has not run since either started: once
+                // both have, it is the same scene's tail or the gap before the next one.
+                const bool s_HostScene = (s_Npc.flags & NpcFlag_StoryScene) != 0;
+                const auto s_ClientClaim = m_ClientStoryClaims.find(s_Npc.id);
+                const bool s_ClientScene = s_ClientClaim != m_ClientStoryClaims.end();
+                bool s_SceneInBoth = false;
+                if (s_HostScene || s_ClientScene) {
+                    auto& s_Episode = m_SceneEpisodes[s_Npc.id];
+                    s_Episode.host |= s_HostScene;
+                    s_Episode.client |= s_ClientScene;
+                    s_SceneInBoth = s_Episode.host && s_Episode.client;
+                }
+                else {
+                    m_SceneEpisodes.erase(s_Npc.id);
+                }
 
                 const auto s_ChangeOwner = [&](uint8_t p_Owner) {
                     if (OwnerOf(s_Npc.id) == p_Owner)
@@ -2410,9 +2432,6 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     continue;
                 }
                 const uint8_t s_Owner = OwnerOf(s_Npc.id);
-                const bool s_HostScene = (s_Npc.flags & NpcFlag_StoryScene) != 0;
-                const auto s_ClientClaim = m_ClientStoryClaims.find(s_Npc.id);
-                const bool s_ClientScene = s_ClientClaim != m_ClientStoryClaims.end();
                 const bool s_HostTalk = m_World.IsLocalStoryTalkActive(s_Npc.id);
                 const bool s_ClientTalk = s_ClientScene && s_ClientClaim->second.kind == NpcClaim_StoryTalk;
                 if (s_HostTalk || s_ClientTalk) {
@@ -2422,9 +2441,12 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 }
                 if (s_HostScene || s_ClientScene) {
                     // A scene can start twice when its prerequisites are shared. Keep its
-                    // current driver if both copies are active.
-                    const uint8_t s_Driver = s_HostScene && s_ClientScene ? s_Owner :
+                    // current driver if both copies are active, or both have run (above).
+                    const uint8_t s_Driver = (s_HostScene && s_ClientScene) || s_SceneInBoth ? s_Owner :
                         s_HostScene ? NpcOwner_Host : NpcOwner_Client;
+                    if (s_Driver != s_Owner)
+                        Log(LogLevel::Debug, "npc", "%016llx: a scene runs only in the %s's game", static_cast<unsigned long long>(s_Npc.id),
+                            s_Driver == NpcOwner_Host ? "host" : "client");
                     s_ChangeOwner(s_Driver);
                     continue;
                 }

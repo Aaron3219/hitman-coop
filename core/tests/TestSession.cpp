@@ -882,6 +882,69 @@ TEST(Session_StoryNpcKeepsTheGameRunningItsScene) {
     CHECK(d.clientWorld.puppets.contains(0x1001));
 }
 
+// Both games run an NPC's scenes, each on its own clock. Between two scenes (a routine ending, a
+// story scene starting) the host's flag is down for a moment while the client's claim from the
+// first scene still holds: that leftover claim must not take the NPC over (E38: the chauffeur went
+// to the client at the start of his story scene, every time, and stood about 16 s when he came back).
+TEST(Session_StoryNpcStaysWhenTheHostIsBetweenTwoScenes) {
+    Duo d(46);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    constexpr uint64_t c_Id = 0x1001;
+    d.hostWorld.player.pos = FakeWorld::Center(c_Id);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 30.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+    REQUIRE(d.clientWorld.puppets.contains(c_Id));
+
+    // The routine runs in both games.
+    d.hostWorld.npcs.at(c_Id).flags |= NpcFlag_StoryScene;
+    d.clientWorld.npcs.at(c_Id).flags |= NpcFlag_StoryScene;
+    d.Step(3.0);
+    REQUIRE(d.clientWorld.puppets.contains(c_Id));
+
+    // The host's routine ends a moment before its story scene starts; the client's copy goes on.
+    d.hostWorld.npcs.at(c_Id).flags &= ~NpcFlag_StoryScene;
+    d.Step(0.6);
+    d.hostWorld.npcs.at(c_Id).flags |= NpcFlag_StoryScene;
+    d.Step(3.0);
+    CHECK(d.clientWorld.puppets.contains(c_Id));
+    CHECK(!d.hostWorld.puppets.contains(c_Id));
+}
+
+// The host's copy of a scene ends first; the client's copy runs a few seconds longer. That tail is
+// the same scene, not the client's own: the NPC stays where it is.
+TEST(Session_StoryNpcStaysWhenTheClientsCopyEndsLater) {
+    Duo d(47);
+    d.HostLoads(c_Miami, 3);
+    d.ClientLoads(c_Miami, 3, 0.f);
+    constexpr uint64_t c_Id = 0x1001;
+    d.hostWorld.player.pos = FakeWorld::Center(c_Id);
+    d.clientWorld.player.pos = d.hostWorld.player.pos + Vec3 { 30.f, 0.f, 0.f };
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(2.0);
+    REQUIRE(d.clientWorld.puppets.contains(c_Id));
+
+    d.hostWorld.npcs.at(c_Id).flags |= NpcFlag_StoryScene;
+    d.clientWorld.npcs.at(c_Id).flags |= NpcFlag_StoryScene;
+    d.Step(3.0);
+    d.hostWorld.npcs.at(c_Id).flags &= ~NpcFlag_StoryScene;
+    d.Step(4.0);
+    CHECK(d.clientWorld.puppets.contains(c_Id));
+    d.clientWorld.npcs.at(c_Id).flags &= ~NpcFlag_StoryScene;
+    d.Step(4.0);
+    CHECK(d.clientWorld.puppets.contains(c_Id));
+    CHECK(!d.hostWorld.puppets.contains(c_Id));
+
+    // A new scene only the client's game runs still goes to the client, as before.
+    d.clientWorld.npcs.at(c_Id).flags |= NpcFlag_StoryScene;
+    d.Step(3.0);
+    CHECK(d.hostWorld.puppets.contains(c_Id));
+    CHECK(!d.clientWorld.puppets.contains(c_Id));
+}
+
 TEST(Session_StoryTalkCanRunNearTheGuestAndTakesPriorityWhenAccepted) {
     Duo d(48);
     d.HostLoads(c_Miami, 3);

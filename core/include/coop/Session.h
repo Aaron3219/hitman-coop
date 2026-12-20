@@ -721,6 +721,13 @@ private:
         uint8_t kind = NpcClaim_StoryScene;
     };
     std::unordered_map<uint64_t, StoryClaim> m_ClientStoryClaims;
+    // Host: which games' copies of an NPC's scenes have run since either started, until neither
+    // has one. A one-sided claim decides who drives only while the other game's copy has not run.
+    struct SceneEpisode {
+        bool host = false;
+        bool client = false;
+    };
+    std::unordered_map<uint64_t, SceneEpisode> m_SceneEpisodes;
     std::unordered_map<uint64_t, StoryClaim> m_SentStoryClaims;
     // The NPC our 47 is in contact with (fighting, choking, subduing), standing, and until when:
     // it must be run by our own game. On the client it was a puppet whose AI the partner's game
