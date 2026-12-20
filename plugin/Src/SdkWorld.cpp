@@ -252,6 +252,7 @@ void SdkWorld::LetGoOfScene() {
     m_IncomingValues.clear();
     m_StoryEvents.clear();
     MissionPresence::ClearScene();
+    SceneHold::ClearScene();
     m_Presence.clear();
     m_Footprints = {};
     m_PendingPresence.clear();
@@ -3475,6 +3476,23 @@ ZActor* SdkWorld::FindNpc(uint64_t p_Id) const {
     return s_It == m_NpcsById.end() ? nullptr : s_It->second;
 }
 
+void SdkWorld::RecordNpcTrace() {
+    if (m_NpcTraceIds.empty() || m_Now >= m_NpcTraceUntil)
+        return;
+
+    FILE* s_File = std::fopen(m_NpcTracePath.c_str(), "a");
+    if (!s_File)
+        return;
+
+    for (const uint64_t s_Id : m_NpcTraceIds) {
+        ZActor* s_Actor = FindNpc(s_Id);
+        std::fprintf(s_File, "%.4f,%016llx,%s\n", m_Now - m_NpcTraceStart, static_cast<unsigned long long>(s_Id),
+            s_Actor ? ActorMotion::DescribeOrders(s_Actor).c_str() : "not found");
+    }
+
+    std::fclose(s_File);
+}
+
 bool SdkWorld::CanSampleNpc(ZActor* p_Actor) const {
     return p_Actor && p_Actor->m_bEnabled && p_Actor != m_LocalVictim && p_Actor != m_RemoteVictim &&
         !ActorDown(p_Actor) && !p_Actor->m_bIsBeingDragged && !p_Actor->m_bIsBeingDumped;
@@ -3545,6 +3563,24 @@ coop::NpcPlacement SdkWorld::SetNpcTransform(uint64_t p_Id, const coop::Transfor
         }
 
         const auto s_Actual = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+        // Test channel (probe motion puppets): how far the game moved the body since the last placement.
+        if (const auto s_Seen = m_PuppetReadout ? m_NpcPins.find(p_Id) : m_NpcPins.end(); s_Seen != m_NpcPins.end()) {
+            NpcPin& s_Pin = s_Seen->second;
+            ++s_Pin.frames;
+            if (s_Pin.hasPlaced) {
+                const float s_Moved = coop::Distance(s_Actual.pos, s_Pin.placed);
+                s_Pin.undone += s_Moved > 0.05f ? 1 : 0;
+                if (s_Moved > s_Pin.worst) {
+                    s_Pin.worst = s_Moved;
+                    s_Pin.worstBody = s_Actual.pos;
+                    s_Pin.worstPlaced = s_Pin.placed;
+                    s_Pin.worstRowsRead = ActorMotion::Positions(s_Actor, s_Pin.worstRows);
+                    s_Pin.worstHadOrder = ActorMotion::HasOrder(s_Actor);
+                }
+            }
+            s_Pin.placed = p_Xf.pos;
+            s_Pin.hasPlaced = true;
+        }
         if (coop::Distance(s_Actual.pos, p_Xf.pos) > 0.015f || coop::AngleBetween(s_Actual.rot, p_Xf.rot) > 0.01f) {
             ActorMotion::Place(s_Spatial, s_Actor, ToMatrix(p_Xf));
             const auto s_After = ToTransform(s_Spatial->GetObjectToWorldMatrix());
@@ -7994,6 +8030,7 @@ void SdkWorld::FindDoors() {
     m_ItemSpawners.clear();
     m_MissionFlags.clear();
     MissionPresence::ClearScene();
+    SceneHold::ClearScene();
     m_Presence.clear();
     m_Footprints = {};
     m_BodyContainers.clear();
@@ -11580,4 +11617,573 @@ std::string SdkWorld::GotoTest(const std::string& p_Arg) {
 
     s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Xf));
     return "goto: at " + std::to_string(x) + " " + std::to_string(y) + " " + std::to_string(z);
+}
+
+// --- the test channel's probe: one placed mission entity, looked at and poked ---------------------
+//
+// probe <what> <entity> [...]. An entity is named as the game's data names it:
+// <blueprint resource id>:<member id>[/<member id>...], all hex; each further id steps into the
+// template the member before it is an instance of (tools/prompt-coverage.py reads the same ids).
+//   find    how many placed entities that is, and its types
+//   members the members of the template it is an instance of
+//   dump    its types, properties (with the values that can be read plainly) and pins
+//   get <property>            a bool, number or entity property
+//   set <property> <number>   written as its own type (bool, int32, uint32), and read back
+//   pin <name> [out] [0|1]    signals an input pin (or fires an output), with a bool when given
+//   cond                      its answer as a condition, and its getter's first bytes
+//   force 0|1|off             makes the condition answer that (its class must fit the hook)
+//   table <interface> [n]     the first methods of that interface of it (IBoolConditionListener, ...)
+//   hook <interface> <slot>   routes that method of its class through SceneHold, to see its calls
+//   hold <interface> on|off   that interface of it is no longer told (its calls are withheld)
+//   hold <interface> kept     the latest call withheld per condition
+//   hold <interface> replay   lets it go by telling it what it missed (experiment E16)
+//   tell <controller member> <condition member> 0|1   a controller inside it is told a condition
+//                             inside it has that value (probe hook first)
+//   pin <name> int <n> | float <x>   signals a pin with a number
+// probe scenes: every scene (DramaSituation) running now, by where it is placed.
+// probe calls: the latest calls the hooked method got.
+// For experiments only: nothing here is used in play. A pin signalled with `pin` goes through the
+// mod's own pin detours like any signal of the game's, so in a session it can be shared as one.
+namespace {
+bool ProbeSignal(const ZEntityRef* p_Ref, uint32_t p_Pin, const ZObjectRef* p_Data, bool p_Input) noexcept {
+    __try {
+        if (p_Input)
+            p_Ref->SignalInputPin(p_Pin, *p_Data);
+        else
+            p_Ref->SignalOutputPin(p_Pin, *p_Data);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ProbeSet(ZEntityRef* p_Ref, uint32_t p_Property, const ZObjectRef* p_Value) noexcept {
+    __try {
+        return p_Ref->SetProperty(p_Property, *p_Value, true);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ProbeBytes(const void* p_At, uint8_t* p_Out, size_t p_Size) noexcept {
+    __try {
+        std::memcpy(p_Out, p_At, p_Size);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ProbePropertyFlags(const SPropertyData* p_Property, bool& p_Getter) noexcept {
+    __try {
+        p_Getter = (p_Property->GetPropertyInfo()->m_propertyInfo.m_Flags & EPropertyInfoFlags::E_HAS_GETTER_SETTER) != 0;
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ProbeTypeName(const STypeID* p_Type, char* p_Out, size_t p_Size) noexcept {
+    __try {
+        const auto* s_Info = p_Type ? p_Type->GetTypeInfo() : nullptr;
+        const char* s_Name = s_Info ? s_Info->pszTypeName : nullptr;
+        size_t i = 0;
+        for (; s_Name && i + 1 < p_Size && s_Name[i]; ++i)
+            p_Out[i] = s_Name[i];
+        p_Out[i] = 0;
+        return i > 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        p_Out[0] = 0;
+        return false;
+    }
+}
+
+// Pin names the experiments meet: a live entity's pin table holds ids only.
+std::string ProbePinName(uint32_t p_Pin) {
+    static constexpr const char* c_Names[] = {
+        "SetTrue", "SetFalse", "SetValue", "Toggle", "SetCurrent", "Reset", "Done", "Start", "Stop", "Enable", "Disable",
+        "Activate", "Deactivate", "Terminate", "In", "Out", "Poll", "Pause", "Unpause", "Skip", "Trigger", "Abort", "Cancel",
+        "Resume", "Restart", "OnTrue", "OnFalse", "OnValue", "OnCurrent", "OnDone", "OnStart", "OnStop", "OnEnabled",
+        "OnDisabled", "OnTerminated", "OnReset", "OnPause", "OnUnpause", "NextState", "PreviousState", "SetState", "Clear",
+        "Set", "Increment", "Decrement", "Completed", "Out01", "Out02", "Out03", "PollTrue", "PollFalse", "OnChanged",
+        "OnSet", "OnLeaving", "OnEntering", "OnEntered", "OnLeft", "TransmitEvent", "EventReceived", "StopSpeak", "Unlock",
+    };
+    for (const char* s_Name : c_Names)
+        if (WorldScript::PinId(s_Name) == p_Pin)
+            return s_Name;
+    char s_Hex[16];
+    std::snprintf(s_Hex, sizeof(s_Hex), "%08x", p_Pin);
+    return s_Hex;
+}
+
+std::string ProbePins(const TArray<SPinData>* p_Pins) {
+    std::string s_Out;
+    if (!p_Pins)
+        return s_Out;
+    for (const auto& s_Entry : *p_Pins) {
+        uint32_t s_Id = 0;
+        std::memcpy(&s_Id, reinterpret_cast<const uint8_t*>(&s_Entry) + 0x20, sizeof(s_Id));
+        s_Out += " " + ProbePinName(s_Id);
+    }
+    return s_Out;
+}
+
+std::string ProbeTypes(const ZEntityRef& p_Ref) {
+    std::string s_Out;
+    const auto* s_Type = p_Ref ? p_Ref->GetType() : nullptr;
+    if (!s_Type || !s_Type->m_pInterfaceData)
+        return "no type";
+    for (const auto& s_Interface : *s_Type->m_pInterfaceData) {
+        char s_Name[96];
+        if (ProbeTypeName(s_Interface.m_Type, s_Name, sizeof(s_Name)))
+            s_Out += (s_Out.empty() ? "" : ",") + std::string(s_Name);
+    }
+    return s_Out.empty() ? "no named type" : s_Out;
+}
+
+// A property's value as text: plain fields by their type's name, the rest through the engine's getter.
+std::string ProbeValue(const ZEntityRef& p_Ref, const SPropertyData& p_Property, const char* p_TypeName, uint16_t p_Size) {
+    bool s_Getter = true;
+    if (!ProbePropertyFlags(&p_Property, s_Getter))
+        return "?";
+    const std::string_view s_Type = p_TypeName;
+    char s_Text[64];
+    if (s_Getter) {
+        if (s_Type == "bool") {
+            const auto s_Value = p_Ref.GetProperty<bool>(p_Property.m_nPropertyID);
+            if (const auto* s_Bool = s_Value.As<bool>())
+                return *s_Bool ? "1 (getter)" : "0 (getter)";
+        }
+        return "(getter)";
+    }
+    uint8_t s_Raw[8] {};
+    const auto* s_At = reinterpret_cast<const uint8_t*>(p_Ref.m_pObj) + p_Property.m_nPropertyOffset;
+    if (p_Size == 0 || p_Size > 8 && !(s_Type == "ZEntityRef" || s_Type.starts_with("TEntityRef<")))
+        return "";
+    if (!ProbeBytes(s_At, s_Raw, std::min<size_t>(p_Size, sizeof(s_Raw))))
+        return "?";
+    if (s_Type == "bool")
+        return s_Raw[0] ? "1" : "0";
+    if (s_Type == "float32") {
+        float s_Float = 0;
+        std::memcpy(&s_Float, s_Raw, sizeof(s_Float));
+        std::snprintf(s_Text, sizeof(s_Text), "%.3f", s_Float);
+        return s_Text;
+    }
+    if (s_Type == "ZEntityRef" || s_Type.starts_with("TEntityRef<")) {
+        uint64_t s_Pointer = 0;
+        std::memcpy(&s_Pointer, s_Raw, sizeof(s_Pointer));
+        return s_Pointer ? "set" : "null";
+    }
+    if (p_Size == 1 || p_Size == 2 || p_Size == 4) {
+        int32_t s_Number = 0;
+        std::memcpy(&s_Number, s_Raw, p_Size);
+        std::snprintf(s_Text, sizeof(s_Text), "%d", s_Number);
+        return s_Text;
+    }
+    return "";
+}
+}
+
+std::string SdkWorld::ProbeTest(const std::string& p_Arg) {
+    std::istringstream s_Args(p_Arg);
+    std::string s_What, s_Address;
+    s_Args >> s_What >> s_Address;
+    if (!m_InScene)
+        return "probe: not in a mission";
+    // The mission scan clears what a probe holds or forces (SceneHold, MissionPresence): it runs first.
+    if (!m_DoorsFound)
+        FindDoors();
+
+    if (s_What == "motion") {
+        // probe motion npc <id>: the NPC's movement order and position.
+        // probe motion puppets [metres]: every puppet the game moved further than that between two
+        // placements since the last call, one log line each; the counts start again.
+        if (s_Address == "npc") {
+            std::string s_Id;
+            s_Args >> s_Id;
+            ZActor* s_Actor = FindNpc(std::strtoull(s_Id.c_str(), nullptr, 16));
+            return "probe: motion npc " + s_Id + " " + (s_Actor ? ActorMotion::DescribeOrders(s_Actor) : std::string("not found"));
+        }
+        if (s_Address == "puppets") {
+            // The first call starts the readout; until then placements do not keep it.
+            m_PuppetReadout = true;
+            float s_Least = 0.25f;
+            s_Args >> s_Least;
+            static uint32_t s_HeldSeen = 0;
+            const uint32_t s_HeldAll = ActorMotion::HeldOrderUpdates();
+            const uint32_t s_HeldNow = s_HeldAll - s_HeldSeen;
+            s_HeldSeen = s_HeldAll;
+            size_t s_Listed = 0, s_WithOrder = 0;
+            float s_Worst = 0.f;
+            for (auto& [s_Id, s_Pin] : m_NpcPins) {
+                s_Worst = std::max(s_Worst, s_Pin.worst);
+                s_WithOrder += ActorMotion::HasOrder(FindNpc(s_Id)) ? 1 : 0;
+                if (s_Pin.worst >= s_Least) {
+                    ++s_Listed;
+                    const auto& b = s_Pin.worstBody;
+                    const auto& t = s_Pin.worstPlaced;
+                    const auto& r = s_Pin.worstRows;
+                    CoopLog::Fmt(coop::LogLevel::Info, "motion",
+                        "puppet %016llx order=%d moved=%.2f frames=%u/%u body=(%.2f,%.2f,%.2f) placed=(%.2f,%.2f,%.2f) rows=%d "
+                        "in=(%.2f,%.2f,%.2f) out=(%.2f,%.2f,%.2f) cached=(%.2f,%.2f,%.2f)",
+                        static_cast<unsigned long long>(s_Id), s_Pin.worstHadOrder ? 1 : 0, s_Pin.worst,
+                        s_Pin.undone, s_Pin.frames,
+                        b.x, b.y, b.z, t.x, t.y, t.z, s_Pin.worstRowsRead ? 1 : 0, r[0][0], r[0][1], r[0][2], r[1][0], r[1][1], r[1][2],
+                        r[2][0], r[2][1], r[2][2]);
+                }
+                s_Pin.frames = s_Pin.undone = 0;
+                s_Pin.worst = 0.f;
+                s_Pin.worstRowsRead = false;
+            }
+            char s_Text[192];
+            std::snprintf(s_Text, sizeof(s_Text),
+                "probe: motion puppets %zu pinned, %zu moved over %.2f m, worst %.2f m, %zu with an order, %u order updates held, hold %s",
+                m_NpcPins.size(), s_Listed, s_Least, s_Worst, s_WithOrder, s_HeldNow, ActorMotion::OrderHoldOn() ? "on" : "off");
+            return s_Text;
+        }
+        return "probe: motion npc <id> | puppets [metres]";
+    }
+
+    if (s_What == "scenes") {
+        size_t s_All = 0;
+        std::string s_Running;
+        ForEachSceneEntity([&](uint64_t, const ZEntityRef& p_Ref, const ScenePlacement& p_Placement) {
+            if (!p_Placement.blueprint || p_Placement.blueprint->m_ridResource.GetID() != MissionGraph::c_DramaSituation)
+                return;
+            ++s_All;
+            if (!ReadScriptBool(p_Ref, "m_bIsRunning").value_or(false))
+                return;
+            char s_Place[48];
+            std::snprintf(s_Place, sizeof(s_Place), " %016llx:%016llx", static_cast<unsigned long long>(p_Placement.parentBlueprint),
+                static_cast<unsigned long long>(p_Placement.member));
+            s_Running += s_Place;
+        });
+        return "probe: scenes " + std::to_string(s_All) + " placed, running:" + s_Running;
+    }
+
+    if (s_What == "calls") {
+        SceneHold::Call s_Calls[24];
+        const size_t s_Count = SceneHold::Recent(s_Calls, std::size(s_Calls));
+        std::string s_Out = "probe: calls " + std::to_string(s_Count);
+        for (size_t i = 0; i < s_Count; ++i) {
+            char s_Line[160];
+            std::snprintf(s_Line, sizeof(s_Line), "\nprobe: call %p (%llx, %llx, %llx)%s", s_Calls[i].listener,
+                static_cast<unsigned long long>(s_Calls[i].a), static_cast<unsigned long long>(s_Calls[i].b),
+                static_cast<unsigned long long>(s_Calls[i].c), s_Calls[i].withheld ? " withheld" : "");
+            s_Out += s_Line;
+        }
+        return s_Out;
+    }
+
+    // <blueprint>:<member>[/<member>...]
+    const size_t s_Colon = s_Address.find(':');
+    if (s_What.empty() || s_Colon == std::string::npos)
+        return "probe: probe <find|members|dump|get|set|pin|tell|cond|force|table|hook|hold> <blueprint>:<member>[/<member>...] [...]"
+               " | scenes | calls | motion npc <id> | motion puppets [metres]";
+    const uint64_t s_Blueprint = std::strtoull(s_Address.substr(0, s_Colon).c_str(), nullptr, 16);
+    std::vector<uint64_t> s_Path;
+    for (size_t s_At = s_Colon + 1; s_At <= s_Address.size();) {
+        const size_t s_End = std::min(s_Address.find('/', s_At), s_Address.size());
+        s_Path.push_back(std::strtoull(s_Address.substr(s_At, s_End - s_At).c_str(), nullptr, 16));
+        s_At = s_End + 1;
+    }
+    if (!s_Blueprint || s_Path.empty() || !s_Path.front())
+        return "probe: an entity is <blueprint>:<member>[/<member>...], in hex";
+
+    ZEntityRef s_Ref;
+    ZEntityBlueprintFactoryBase* s_Factory = nullptr;
+    size_t s_Placed = 0;
+    ForEachSceneEntity([&](uint64_t, const ZEntityRef& p_Ref, const ScenePlacement& p_Placement) {
+        if (p_Placement.parentBlueprint != s_Blueprint || p_Placement.member != s_Path.front())
+            return;
+        if (!s_Placed++) {
+            s_Ref = p_Ref;
+            s_Factory = p_Placement.blueprint;
+        }
+    });
+    if (!s_Ref)
+        return "probe: no placed entity " + s_Address;
+    for (size_t i = 1; i < s_Path.size(); ++i) {
+        const int s_Index = s_Factory ? s_Factory->GetSubEntityIndex(s_Path[i]) : -1;
+        if (s_Index < 0)
+            return "probe: " + s_Address + " has no member at step " + std::to_string(i);
+        s_Ref = ZEntityRef(s_Factory->GetSubEntity(s_Ref.m_pObj, s_Index));
+        s_Factory = s_Factory->GetSubEntityBlueprint(s_Index);
+        if (!s_Ref)
+            return "probe: " + s_Address + " has no entity at step " + std::to_string(i);
+    }
+
+    char s_Text[256];
+    const std::string s_Head = "probe: " + s_What + " " + s_Address + " ";
+    const auto* s_Type = s_Ref->GetType();
+
+    if (s_What == "find") {
+        std::snprintf(s_Text, sizeof(s_Text), "placed %zu, factory %016llx, types ", s_Placed,
+            s_Factory ? static_cast<unsigned long long>(s_Factory->m_ridResource.GetID()) : 0ull);
+        return s_Head + s_Text + ProbeTypes(s_Ref);
+    }
+
+    if (s_What == "members") {
+        if (!s_Factory)
+            return s_Head + "is no template instance";
+        std::string s_Out = s_Head + std::to_string(s_Factory->GetSubEntitiesCount()) + " members";
+        for (int i = 0; i < s_Factory->GetSubEntitiesCount(); ++i) {
+            auto* s_Child = s_Factory->GetSubEntityBlueprint(i);
+            std::snprintf(s_Text, sizeof(s_Text), "\nprobe: #%d %016llx factory %016llx ", i,
+                static_cast<unsigned long long>(s_Factory->GetSubEntityId(i)),
+                s_Child ? static_cast<unsigned long long>(s_Child->m_ridResource.GetID()) : 0ull);
+            s_Out += s_Text + ProbeTypes(ZEntityRef(s_Factory->GetSubEntity(s_Ref.m_pObj, i)));
+        }
+        return s_Out;
+    }
+
+    if (s_What == "dump") {
+        // (Input pins only: the live output table does not hold its ids where the input table does.)
+        std::string s_Out = s_Head + "types " + ProbeTypes(s_Ref) + "\nprobe: inputs" + ProbePins(s_Type ? s_Type->m_pInputPins : nullptr) +
+            "\nprobe: properties";
+        if (s_Type && s_Type->m_pPropertyData) {
+            for (uint32_t i = 0; i < s_Type->m_pPropertyData->size(); ++i) {
+                const SPropertyData& s_Property = (*s_Type->m_pPropertyData)[i];
+                char s_Name[96], s_TypeName[96];
+                uint16_t s_Size = 0;
+                if (!ReadPropertyNames(&s_Property, s_Name, sizeof(s_Name), s_TypeName, sizeof(s_TypeName), s_Size)) {
+                    std::snprintf(s_Text, sizeof(s_Text), " [%08x]", s_Property.m_nPropertyID);
+                    s_Out += s_Text;
+                    continue;
+                }
+                const std::string s_Value = ProbeValue(s_Ref, s_Property, s_TypeName, s_Size);
+                s_Out += " " + std::string(s_Name) + ":" + s_TypeName + (s_Value.empty() ? "" : "=" + s_Value);
+            }
+        }
+        return s_Out;
+    }
+
+    if (s_What == "get" || s_What == "set") {
+        std::string s_Name;
+        s_Args >> s_Name;
+        if (s_Name.empty())
+            return s_Head + "needs a property name";
+        const uint32_t s_Id = WorldScript::PinId(s_Name.c_str());
+        if (!s_Type || !s_Type->FindProperty(s_Id))
+            return s_Head + s_Name + " is no property of it";
+
+        // By the property's own type: a bool, a 32-bit number or enum, a float.
+        char s_PropertyName[96], s_TypeName[96] {};
+        uint16_t s_Size = 0;
+        ReadPropertyNames(s_Type->FindProperty(s_Id), s_PropertyName, sizeof(s_PropertyName), s_TypeName, sizeof(s_TypeName), s_Size);
+        const std::string_view s_Kind = s_TypeName;
+        const bool s_IsBool = s_Kind == "bool", s_IsFloat = s_Kind == "float32", s_IsUnsigned = s_Kind == "uint32";
+        const bool s_IsNumber = !s_IsBool && !s_IsFloat && s_Size == 4;
+        const auto s_Read = [&]() -> std::string {
+            if (s_IsBool) {
+                const auto s_Bool = ReadScriptBool(s_Ref, s_Name.c_str());
+                return s_Bool ? std::string(*s_Bool ? "1 bool" : "0 bool") : "unreadable bool";
+            }
+            if (s_IsFloat) {
+                const auto s_Value = s_Ref.GetProperty<float32>(s_Id);
+                const auto* s_Float = s_Value.As<float32>();
+                return s_Float ? std::to_string(*s_Float) + " float32" : "unreadable float32";
+            }
+            if (s_IsNumber) {
+                uint8_t s_Raw[4] {};
+                if (const auto* s_At = PropertyAddress(s_Ref, s_Name.c_str()); s_At && ProbeBytes(s_At, s_Raw, sizeof(s_Raw))) {
+                    uint32_t s_Number = 0;
+                    std::memcpy(&s_Number, s_Raw, sizeof(s_Number));
+                    return std::to_string(s_Number) + " " + s_TypeName;
+                }
+                if (s_IsUnsigned) {
+                    const auto s_Value = s_Ref.GetProperty<uint32>(s_Id);
+                    if (const auto* s_Number = s_Value.As<uint32>())
+                        return std::to_string(*s_Number) + " uint32";
+                }
+                else {
+                    const auto s_Value = s_Ref.GetProperty<int32>(s_Id);
+                    if (const auto* s_Number = s_Value.As<int32>())
+                        return std::to_string(*s_Number) + " " + s_TypeName;
+                }
+            }
+            return std::string("unreadable ") + s_TypeName;
+        };
+        const std::string s_Before = s_Read();
+        if (s_What == "get")
+            return s_Head + s_Name + " = " + s_Before;
+
+        long long s_Wanted = 0;
+        if (!(s_Args >> s_Wanted))
+            return s_Head + "needs a number to set";
+        bool s_Sent = false;
+        if (s_IsBool) {
+            const ZVariant<bool> s_Value(s_Wanted != 0);
+            s_Sent = ProbeSet(&s_Ref, s_Id, &s_Value);
+        }
+        else if (s_IsUnsigned) {
+            const ZVariant<uint32> s_Value(static_cast<uint32>(s_Wanted));
+            s_Sent = ProbeSet(&s_Ref, s_Id, &s_Value);
+        }
+        else if (s_Kind == "int32") {
+            const ZVariant<int32> s_Value(static_cast<int32>(s_Wanted));
+            s_Sent = ProbeSet(&s_Ref, s_Id, &s_Value);
+        }
+        else {
+            return s_Head + s_Name + " = " + s_Before + ": no type to write it as";
+        }
+        return s_Head + s_Name + " was " + s_Before + ", set " + (s_Sent ? "accepted" : "refused") + ", now " + s_Read();
+    }
+
+    if (s_What == "pin") {
+        std::string s_Name, s_Word;
+        s_Args >> s_Name;
+        bool s_Input = true;
+        std::optional<bool> s_Data;
+        std::optional<int32_t> s_Whole;
+        std::optional<float> s_Real;
+        while (s_Args >> s_Word) {
+            if (s_Word == "out")
+                s_Input = false;
+            else if (s_Word == "int") {
+                int32_t s_Number = 0;
+                if (s_Args >> s_Number)
+                    s_Whole = s_Number;
+            }
+            else if (s_Word == "float") {
+                float s_Number = 0.f;
+                if (s_Args >> s_Number)
+                    s_Real = s_Number;
+            }
+            else if (s_Word == "0" || s_Word == "1")
+                s_Data = s_Word == "1";
+        }
+        if (s_Name.empty())
+            return s_Head + "needs a pin name";
+        const uint32_t s_Pin = WorldScript::PinId(s_Name.c_str());
+        const bool s_Has = !s_Input || HasMissionInput(s_Ref, s_Pin);
+        ZObjectRef s_Value;
+        const ZVariant<bool> s_Bool(s_Data.value_or(false));
+        const ZVariant<int32> s_Int(s_Whole.value_or(0));
+        const ZVariant<float32> s_Float(s_Real.value_or(0.f));
+        const ZObjectRef* s_Payload = s_Whole ? static_cast<const ZObjectRef*>(&s_Int) : s_Real ? static_cast<const ZObjectRef*>(&s_Float) :
+            s_Data ? static_cast<const ZObjectRef*>(&s_Bool) : &s_Value;
+        // As the game's own script would signal it: outside a replay, and let through the mod's
+        // Talk To gate, which would otherwise hold a press on an activation back.
+        const WorldScript::TalkGrant s_Grant(s_Ref.m_pObj);
+        const bool s_Sent = s_Has && ProbeSignal(&s_Ref, s_Pin, s_Payload, s_Input);
+        return s_Head + s_Name + (s_Input ? " in" : " out") + (s_Whole ? " int" : s_Real ? " float" : s_Data ? (*s_Data ? " 1" : " 0") : "") +
+            (!s_Has ? ": no such input" : s_Sent ? ": signalled" : ": the game threw");
+    }
+
+    if (s_What == "tell") {
+        // tell <scene> <controller member> <condition member> 0|1: the controller inside that scene is
+        // told the condition inside it has that value, through the hooked method (probe hook first).
+        std::string s_ControllerId, s_ConditionId, s_Value;
+        s_Args >> s_ControllerId >> s_ConditionId >> s_Value;
+        const auto s_Member = [&](const std::string& p_Id) {
+            const int s_Index = s_Factory ? s_Factory->GetSubEntityIndex(std::strtoull(p_Id.c_str(), nullptr, 16)) : -1;
+            return s_Index < 0 ? ZEntityRef() : ZEntityRef(s_Factory->GetSubEntity(s_Ref.m_pObj, s_Index));
+        };
+        const ZEntityRef s_Controller = s_Member(s_ControllerId), s_ConditionRef = s_Member(s_ConditionId);
+        const STypeID* s_ListenerType = (*Globals::TypeRegistry)->GetTypeID(ZString("IBoolConditionListener"));
+        const STypeID* s_ConditionType = (*Globals::TypeRegistry)->GetTypeID(ZString("IBoolCondition"));
+        void* s_Listener = s_Controller && s_ListenerType ? s_Controller.QueryInterface(s_ListenerType) : nullptr;
+        void* s_Condition = s_ConditionRef && s_ConditionType ? s_ConditionRef.QueryInterface(s_ConditionType) : nullptr;
+        if (!s_Listener || !s_Condition || (s_Value != "0" && s_Value != "1"))
+            return s_Head + "needs <controller member> <condition member> 0|1, both members of it";
+        return s_Head + (SceneHold::Tell(s_Listener, s_ConditionRef.m_pObj, s_Condition, s_Value == "1") ? "told " + s_Value : "no method is hooked");
+    }
+
+    if (s_What == "cond" || s_What == "force") {
+        const STypeID* s_ConditionType = (*Globals::TypeRegistry)->GetTypeID(ZString("IBoolCondition"));
+        void* s_Condition = s_ConditionType ? s_Ref.QueryInterface(s_ConditionType) : nullptr;
+        if (!s_Condition)
+            return s_Head + "is no condition (types " + ProbeTypes(s_Ref) + ")";
+        uint8_t s_Code[12] {};
+        const size_t s_Got = MissionPresence::GetterCode(s_Condition, s_Code, sizeof(s_Code));
+        std::string s_Bytes;
+        for (size_t i = 0; i < s_Got; ++i) {
+            std::snprintf(s_Text, sizeof(s_Text), "%02x", s_Code[i]);
+            s_Bytes += s_Text;
+        }
+        if (s_What == "cond")
+            return s_Head + "answers " + (MissionPresence::Evaluate(s_Condition) ? "1" : "0") + ", getter " + s_Bytes;
+
+        std::string s_Mode;
+        s_Args >> s_Mode;
+        if (s_Mode == "off") {
+            MissionPresence::Force(s_Condition, -1);
+            return s_Head + "off, answers " + (MissionPresence::Evaluate(s_Condition) ? "1" : "0");
+        }
+        if (s_Mode != "0" && s_Mode != "1")
+            return s_Head + "needs 0, 1 or off";
+        // A class the mod hooks already is forced through that hook. Otherwise the probe's own
+        // hook takes it, one class at a time: an earlier one gives way.
+        if (!MissionPresence::Hooked(s_Condition) && !MissionPresence::Register(s_Condition, MissionPresence::Kind::Probe)) {
+            MissionPresence::Release(MissionPresence::Kind::Probe);
+            if (!MissionPresence::Register(s_Condition, MissionPresence::Kind::Probe))
+                return s_Head + "cannot be hooked (getter " + s_Bytes + "), answers " + (MissionPresence::Evaluate(s_Condition) ? "1" : "0");
+        }
+        MissionPresence::Force(s_Condition, s_Mode == "1");
+        return s_Head + s_Mode + ", answers " + (MissionPresence::Evaluate(s_Condition) ? "1" : "0") + ", getter was " + s_Bytes;
+    }
+
+    if (s_What == "table" || s_What == "hook" || s_What == "hold") {
+        std::string s_Interface;
+        s_Args >> s_Interface;
+        const STypeID* s_InterfaceType = s_Interface.empty() ? nullptr : (*Globals::TypeRegistry)->GetTypeID(ZString(std::string_view(s_Interface)));
+        void* s_Object = s_InterfaceType ? s_Ref.QueryInterface(s_InterfaceType) : nullptr;
+        if (!s_Object)
+            return s_Head + "has no interface '" + s_Interface + "' (types " + ProbeTypes(s_Ref) + ")";
+        std::snprintf(s_Text, sizeof(s_Text), "%s at %p ", s_Interface.c_str(), s_Object);
+        const std::string s_Where = s_Head + s_Text;
+
+        if (s_What == "table") {
+            size_t s_Wanted = 8;
+            s_Args >> s_Wanted;
+            SceneHold::Slot s_Slots[16];
+            const size_t s_Count = SceneHold::Table(s_Object, s_Slots, std::min(s_Wanted, std::size(s_Slots)));
+            std::string s_Out = s_Where + std::to_string(s_Count) + " slots";
+            for (size_t i = 0; i < s_Count; ++i) {
+                std::snprintf(s_Text, sizeof(s_Text), "\nprobe: slot %zu %s+%llx ", i, s_Slots[i].inGame ? "game" : "elsewhere",
+                    static_cast<unsigned long long>(s_Slots[i].offset));
+                s_Out += s_Text;
+                for (const uint8_t s_Byte : s_Slots[i].code) {
+                    std::snprintf(s_Text, sizeof(s_Text), "%02x", s_Byte);
+                    s_Out += s_Text;
+                }
+            }
+            return s_Out;
+        }
+        if (s_What == "hook") {
+            size_t s_Slot = 0;
+            if (!(s_Args >> s_Slot) || s_Slot < 5 || s_Slot > 15)
+                return s_Where + "needs a slot from 5 to 15";
+            return s_Where + "slot " + std::to_string(s_Slot) + (SceneHold::Install(s_Object, s_Slot) ? " hooked" : " cannot be hooked");
+        }
+        std::string s_Mode;
+        s_Args >> s_Mode;
+        if (s_Mode == "replay" || s_Mode == "kept") {
+            SceneHold::Call s_Kept[16];
+            const size_t s_Count = SceneHold::Withheld(s_Object, s_Kept, std::size(s_Kept));
+            std::string s_Out = s_Where + (s_Mode == "kept" ? "keeps " : "told ") + std::to_string(s_Count) + ":";
+            for (size_t i = 0; i < s_Count; ++i) {
+                std::snprintf(s_Text, sizeof(s_Text), " (%llx -> %llx %llx %llx, %llx)", static_cast<unsigned long long>(s_Kept[i].a),
+                    static_cast<unsigned long long>(s_Kept[i].pointed[0]), static_cast<unsigned long long>(s_Kept[i].pointed[1]),
+                    static_cast<unsigned long long>(s_Kept[i].pointed[2]), static_cast<unsigned long long>(s_Kept[i].b & 0xFF));
+                s_Out += s_Text;
+            }
+            if (s_Mode == "replay" && SceneHold::Replay(s_Object) < 0)
+                return s_Where + "was not held";
+            return s_Out;
+        }
+        if (s_Mode != "on" && s_Mode != "off")
+            return s_Where + "needs on, off, kept or replay";
+        SceneHold::Hold(s_Object, s_Mode == "on");
+        return s_Where + (s_Mode == "on" ? "held" : "let go");
+    }
+
+    return s_Head + "is no probe";
 }

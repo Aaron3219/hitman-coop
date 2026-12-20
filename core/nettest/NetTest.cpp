@@ -384,6 +384,9 @@ int Run(bool p_Host, const std::string& p_Address, uint16_t p_Port) {
 //   with "at", and the host plays them as puppets), for testing NPC sharing in the real game:
 //   npcwalk [m/s]  they walk 3 m out and back along x, standing 2 s at each end
 //   npcstill       they stand where they are (the default)
+//   npcrewind <m> [m/s]  each one we get walks back along the way the host showed it walking, up to
+//                  <m> metres, then stands: handed back, it is where the host's game had it earlier
+//   npcshift <dx> <dy> [m/s]  each one we get walks that far in a straight line, then stands
 //   npcdrop        remove them from the bot's scene so the host can run its local copies
 //   npcback        send them again
 //   npcs           say how many it runs, and the last sync check
@@ -463,8 +466,23 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     // NPCs the bot runs: walking back and forth, standing, or left out of its list.
     bool s_NpcWalk = false;
     float s_NpcSpeed = 1.2f;
-    struct BotNpc { Vec3 home; float offset = 0.f; float dir = 1.f; double restUntil = 0.0; };
+    struct BotNpc {
+        Vec3 home;
+        float offset = 0.f;
+        float dir = 1.f;
+        double restUntil = 0.0;
+        std::vector<Vec3> path; // npcrewind / npcshift: the way it walks once we have it, from home
+        size_t leg = 0;
+        float along = 0.f;
+        bool arrived = false;
+    };
+    enum class NpcMove { Still, Rewind, Shift } s_NpcMove = NpcMove::Still;
+    float s_RewindMetres = 0.f, s_ShiftX = 0.f, s_ShiftY = 0.f;
+    // Where the host showed each NPC it runs, newest last: the way npcrewind walks back along.
+    std::unordered_map<uint64_t, std::deque<Vec3>> s_HostTracks;
     std::unordered_map<uint64_t, BotNpc> s_BotNpcs;
+    // NPCs we hold that walk a path start again from where they are, with the mode now set.
+    const auto ForgetPaths = [&] { std::erase_if(s_BotNpcs, [](const auto& p_Npc) { return p_Npc.second.path.size() > 1; }); };
     std::unordered_map<uint64_t, NpcState> s_Dropped;
     size_t s_LogSeen = 0;
 
@@ -485,6 +503,8 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
         }
         else if (p_Command.rfind("npcwalk", 0) == 0) {
             s_NpcWalk = true;
+            s_NpcMove = NpcMove::Still;
+            ForgetPaths();
 
             if (p_Command.size() > 8)
                 s_NpcSpeed = std::max(0.1f, static_cast<float>(std::atof(p_Command.c_str() + 8)));
@@ -493,7 +513,35 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
         }
         else if (p_Command == "npcstill") {
             s_NpcWalk = false;
+            s_NpcMove = NpcMove::Still;
+            ForgetPaths();
             Log("NPCs we run stand still.");
+        }
+        else if (p_Command.starts_with("npcrewind")) {
+            float s_Metres = 25.f, s_Speed = 1.4f;
+            char* s_End = nullptr;
+            const char* s_Text = p_Command.c_str() + 9;
+            if (const float v = std::strtof(s_Text, &s_End); s_End != s_Text) { s_Metres = v; s_Text = s_End; }
+            if (const float v = std::strtof(s_Text, &s_End); s_End != s_Text) s_Speed = v;
+            s_NpcWalk = false;
+            s_NpcMove = NpcMove::Rewind;
+            s_RewindMetres = std::max(0.f, s_Metres);
+            s_NpcSpeed = std::max(0.1f, s_Speed);
+            Log("NPCs we get walk back up to %.1f m along the way the host showed them, at %.1f m/s, then stand.", s_RewindMetres, s_NpcSpeed);
+        }
+        else if (p_Command.starts_with("npcshift")) {
+            float s_X = 0.f, s_Y = 0.f, s_Speed = 1.4f;
+            char* s_End = nullptr;
+            const char* s_Text = p_Command.c_str() + 8;
+            if (const float v = std::strtof(s_Text, &s_End); s_End != s_Text) { s_X = v; s_Text = s_End; }
+            if (const float v = std::strtof(s_Text, &s_End); s_End != s_Text) { s_Y = v; s_Text = s_End; }
+            if (const float v = std::strtof(s_Text, &s_End); s_End != s_Text) s_Speed = v;
+            s_NpcWalk = false;
+            s_NpcMove = NpcMove::Shift;
+            s_ShiftX = s_X;
+            s_ShiftY = s_Y;
+            s_NpcSpeed = std::max(0.1f, s_Speed);
+            Log("NPCs we get walk %.1f m along x and %.1f m along y at %.1f m/s, then stand.", s_ShiftX, s_ShiftY, s_NpcSpeed);
         }
         else if (p_Command == "npcdrop") {
             for (auto& [s_Id, s_Npc] : s_World.npcs)
@@ -851,10 +899,81 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
 
                 auto [s_It, s_New] = s_BotNpcs.try_emplace(s_Id);
 
-                if (s_New)
-                    s_It->second.home = s_Npc.xf.pos;
-
                 auto& b = s_It->second;
+
+                if (s_New) {
+                    b.home = s_Npc.xf.pos;
+                    b.path = { b.home };
+
+                    if (s_NpcMove == NpcMove::Shift)
+                        b.path.push_back(b.home + Vec3 { s_ShiftX, s_ShiftY, 0.f });
+                    else if (s_NpcMove == NpcMove::Rewind) {
+                        // Back along the host's track, newest first, until the length is used up.
+                        const auto s_Track = s_HostTracks.find(s_Id);
+                        float s_Left = s_RewindMetres;
+
+                        if (s_Track != s_HostTracks.end())
+                            for (auto s_Point = s_Track->second.rbegin(); s_Point != s_Track->second.rend() && s_Left > 0.f; ++s_Point) {
+                                const float s_Step = Distance(b.path.back(), *s_Point);
+                                if (s_Step < 0.05f)
+                                    continue;
+                                if (s_Step > s_Left) {
+                                    b.path.push_back(b.path.back() + (*s_Point - b.path.back()) * (s_Left / s_Step));
+                                    s_Left = 0.f;
+                                    break;
+                                }
+                                b.path.push_back(*s_Point);
+                                s_Left -= s_Step;
+                            }
+                    }
+
+                    // The next time it is ours, it walks back along what the host showed after this.
+                    s_HostTracks.erase(s_Id);
+                }
+
+                if (b.path.size() > 1 && !b.arrived) {
+                    // Walk the path at the set speed, facing the way it walks.
+                    float s_Step = s_NpcSpeed * static_cast<float>(s_Dt);
+
+                    while (s_Step > 0.f && b.leg + 1 < b.path.size()) {
+                        const Vec3 s_From = b.path[b.leg], s_To = b.path[b.leg + 1];
+                        const float s_Length = Distance(s_From, s_To);
+
+                        if (b.along + s_Step < s_Length) {
+                            b.along += s_Step;
+                            s_Step = 0.f;
+                        }
+                        else {
+                            s_Step -= s_Length - b.along;
+                            b.along = 0.f;
+                            ++b.leg;
+                        }
+                    }
+
+                    if (b.leg + 1 >= b.path.size()) {
+                        b.arrived = true;
+                        s_Npc.xf.pos = b.path.back();
+                        float s_Walked = 0.f;
+                        for (size_t i = 1; i < b.path.size(); ++i)
+                            s_Walked += Distance(b.path[i - 1], b.path[i]);
+                        Log("NPC %016llx walked %.1f m (%.1f m from where we got it) and stands.", static_cast<unsigned long long>(s_Id),
+                            s_Walked, Distance(b.home, b.path.back()));
+                    }
+                    else {
+                        const Vec3 s_From = b.path[b.leg], s_To = b.path[b.leg + 1];
+                        const float s_Length = std::max(0.001f, Distance(s_From, s_To));
+                        s_Npc.xf.pos = s_From + (s_To - s_From) * (b.along / s_Length);
+                        const float s_Yaw = std::atan2(s_To.y - s_From.y, s_To.x - s_From.x) + 1.5707964f;
+                        s_Npc.xf.rot = { 0.f, 0.f, std::sin(s_Yaw * 0.5f), std::cos(s_Yaw * 0.5f) };
+                    }
+
+                    continue;
+                }
+
+                if (b.path.size() > 1) {
+                    s_Npc.xf.pos = b.path.back();
+                    continue;
+                }
 
                 if (s_NpcWalk && s_Now >= b.restUntil) {
                     b.offset += b.dir * s_NpcSpeed * static_cast<float>(s_Dt);
@@ -901,6 +1020,8 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
                     Log("  brick %s", s_Brick.c_str());
 
                 s_World.LoadScene(s_HostScene, 0, 0.f);
+                s_BotNpcs.clear();
+                s_HostTracks.clear();
                 s_KilledHere.clear();
                 s_KnockedHere.clear();
                 s_DeathsLogged.clear();
@@ -928,6 +1049,14 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
                 const bool s_Ours = s_Known && !s_World.puppets.count(s_Npc.id) && s_BotNpcs.count(s_Npc.id);
                 const Transform s_OurXf = s_Mine.xf;
                 s_Mine = s_Npc;
+
+                if (!s_Ours) {
+                    auto& s_Track = s_HostTracks[s_Npc.id];
+                    if (s_Track.empty() || Distance(s_Track.back(), s_Npc.xf.pos) > 0.3f)
+                        s_Track.push_back(s_Npc.xf.pos);
+                    if (s_Track.size() > 600)
+                        s_Track.pop_front();
+                }
 
                 if (s_Ours)
                     s_Mine.xf = s_OurXf;

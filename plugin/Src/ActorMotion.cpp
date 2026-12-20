@@ -55,6 +55,61 @@ bool ActorMotion::Installed() {
 }
 
 namespace {
+    void* OwnComponent(ZActor* p_Actor) {
+        if (!g_SetRotation || !p_Actor || !p_Actor->m_pAnimatedActor)
+            return nullptr;
+        auto* s_Component = reinterpret_cast<uint8_t*>(p_Actor->m_pAnimatedActor);
+        return *reinterpret_cast<void* const*>(s_Component + ActorMotionCode::c_OwnerOffset) == p_Actor ? s_Component : nullptr;
+    }
+}
+
+bool ActorMotion::HasOrder(ZActor* p_Actor) {
+    // The order layout (+0x68, +0xb0) is confirmed by the order hold's patterns, not the setter's.
+    if (!OrderHoldInstalled())
+        return false;
+    const void* s_Component = OwnComponent(p_Actor);
+    return s_Component && ActorMotionCode::HasOrder(s_Component);
+}
+
+std::string ActorMotion::DescribeOrders(ZActor* p_Actor) {
+    if (!OrderHoldInstalled())
+        return "the order layout is not confirmed in this game build";
+    const auto* s_Component = static_cast<const uint8_t*>(OwnComponent(p_Actor));
+    if (!s_Component)
+        return "no motion component of its own";
+    const auto Read = [&](size_t p_Offset, auto& p_Out) { std::memcpy(&p_Out, s_Component + p_Offset, sizeof(p_Out)); };
+    const void* s_Current = nullptr;
+    uint32_t s_Queued = 0, s_State = 0;
+    uint8_t s_Pending = 0, s_Result = 0, s_Flags = 0;
+    float s_Position[3] = {};
+    Read(ActorMotionCode::c_CurrentOrder, s_Current);
+    Read(ActorMotionCode::c_QueuedOrders, s_Queued);
+    Read(0xb8, s_State);
+    Read(ActorMotionCode::c_OrderPending, s_Pending);
+    Read(0xd0, s_Result);
+    Read(0xd1, s_Flags);
+    Read(ActorMotionCode::c_OutputPosition, s_Position);
+    uintptr_t s_Type = 0;
+    if (s_Current)
+        std::memcpy(&s_Type, s_Current, sizeof(s_Type));
+    char s_Text[224];
+    std::snprintf(s_Text, sizeof(s_Text), "order=%s type=%s queued=%u state=%u pending=%u result=%u flags=%02x puppet=%d at=(%.2f,%.2f,%.2f)",
+        s_Current ? "yes" : "none", s_Type ? Offset(s_Type).c_str() : "-", s_Queued, s_State, s_Pending, s_Result, s_Flags,
+        CrashGuards::IsPuppet(p_Actor) ? 1 : 0, s_Position[0], s_Position[1], s_Position[2]);
+    return s_Text;
+}
+
+bool ActorMotion::Positions(ZActor* p_Actor, float p_Out[3][3]) {
+    if (!g_SetRotation || !p_Actor || !p_Actor->m_pAnimatedActor)
+        return false;
+    const auto* s_Component = reinterpret_cast<const uint8_t*>(p_Actor->m_pAnimatedActor);
+    if (*reinterpret_cast<void* const*>(s_Component + ActorMotionCode::c_OwnerOffset) != p_Actor)
+        return false;
+    ActorMotionCode::Positions(s_Component, p_Out);
+    return true;
+}
+
+namespace {
     using OrdersFn = void (*)(void* p_Component);
 
     uint8_t* g_UpdateOrder = nullptr; // the game's UpdateCurrentOrder while its entry is detoured

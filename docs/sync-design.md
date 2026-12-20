@@ -10,12 +10,15 @@ protocol 47 and `worktree/story-npc-authority` at protocol 50. Since this was
 written, main also holds a puppet's movement order (pull request 13, E35) and
 ends the held order when the NPC is handed back (E36, E37).
 
-Where things are. The census tools this design rests on are on main
-(`tools/mission-census.py`, `tools/prompt-coverage.py`). The probe, the scene
-hold, the cause trace and the story scenario are on `worktree/story-npc-authority`.
-The experiments marked "on main" ran on `probe-on-main`: main plus the probe, a
-local branch that is not pushed. Results folders under `tools/gametest/results/`
-are local too.
+Where things are. On main: the census tools this design rests on
+(`tools/mission-census.py`, `tools/prompt-coverage.py`), and the experiment
+tooling: the probe, the scene hold with release by replay, the per-frame NPC
+trace, the test bot's NPC moves and the kept-open session tool (BUILDING.md,
+"Experiments in the real game"). The cause trace and the story scenario are on
+`worktree/story-npc-authority`. The experiments marked "on main" ran on
+`probe-on-main`, a local branch with the same tooling and a few dead ends
+(the write watch, position seeding). Results folders under
+`tools/gametest/results/` are local.
 
 How to read it. Each claim is one of four things, and says which:
 
@@ -656,7 +659,7 @@ them.
 
 | Step | What | Check |
 |---|---|---|
-| 0 | Tools, probe and story scenario onto main (begun: the census tools are on main; the local branch `probe-on-main` has the probe, the scene hold and the session tool on `origin/main`). The scene hold found by its code bytes and installable from load. The remaining solo experiments. A test bot that can host. | Each experiment written up with its sample |
+| 0 | Tools, probe and story scenario onto main (begun: the census tools, the probe, the scene hold, the NPC trace and the session tool are on main; the story scenario is next). The scene hold found by its code bytes and installable from load. The remaining solo experiments. A test bot that can host. | Each experiment written up with its sample |
 | 0b | **The first paired session, whenever a second player is there:** the baseline run, and E5 on protocol 50 with the guest probe-holding one host-run escort scene. No new code. | Both players' recordings and logs |
 | 1 | **Shadow.** The widened catalogue; the host sends its values; the guest compares and applies nothing. | Solo with the bot as host: every key reported equal, different or not received. Paired: which keys differ, which would be contested, which look local. |
 | 2 | Core: the scene table, outputs, requests and answers, the policy input. Not used by the plugin yet. | The invariants over many seeds with loss, delay and cuts |
