@@ -6,8 +6,10 @@
 
 #include <Windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #include <Glacier/ZActor.h>
@@ -50,6 +52,86 @@ std::string ActorMotion::Install() {
 
 bool ActorMotion::Installed() {
     return g_SetRotation != nullptr;
+}
+
+namespace {
+    uint8_t* g_UpdateOrder = nullptr; // the game's UpdateCurrentOrder while its entry is detoured
+    uint8_t* g_HoldStub = nullptr;    // kept for good: the game may be inside it when the detour comes out
+    std::atomic<bool> g_HoldOn { true };
+    std::atomic<uint32_t> g_HeldUpdates { 0 };
+
+    // From the game's motion loop, for every character each frame.
+    bool SkipOrderUpdate(void* p_Component) {
+        if (!p_Component || !g_HoldOn.load(std::memory_order_relaxed))
+            return false;
+        void* s_Owner = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(p_Component) + ActorMotionCode::c_OwnerOffset);
+        if (!s_Owner || !CrashGuards::IsPuppet(s_Owner))
+            return false;
+        g_HeldUpdates.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool WriteCode(uint8_t* p_At, const uint8_t* p_Bytes, size_t p_Count) {
+        DWORD s_Old = 0;
+        if (!VirtualProtect(p_At, p_Count, PAGE_EXECUTE_READWRITE, &s_Old))
+            return false;
+        std::memcpy(p_At, p_Bytes, p_Count);
+        VirtualProtect(p_At, p_Count, s_Old, &s_Old);
+        FlushInstructionCache(GetCurrentProcess(), p_At, p_Count);
+        return true;
+    }
+}
+
+std::string ActorMotion::InstallOrderHold() {
+    if (g_UpdateOrder)
+        return "on (" + Offset(reinterpret_cast<uintptr_t>(g_UpdateOrder)) + ")";
+
+    const auto s_Found = CrashGuards::FindAll(ActorMotionCode::c_UpdateCurrentOrderPattern);
+    if (s_Found.size() != 1)
+        return "off: the order update was found " + std::to_string(s_Found.size()) + " times in this game build";
+
+    auto* s_Entry = reinterpret_cast<uint8_t*>(s_Found[0]);
+    const auto& s_Replaced = ActorMotionCode::c_UpdateCurrentOrderEntry;
+    if (!g_HoldStub)
+        g_HoldStub = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!g_HoldStub)
+        return "off: no memory for the detour";
+
+    const auto s_Stub = ActorMotionCode::OrderHoldStub(reinterpret_cast<uint64_t>(&SkipOrderUpdate),
+        reinterpret_cast<uint64_t>(s_Entry + s_Replaced.size()));
+    std::memcpy(g_HoldStub, s_Stub.data(), s_Stub.size());
+    FlushInstructionCache(GetCurrentProcess(), g_HoldStub, s_Stub.size());
+
+    const auto s_Jump = ActorMotionCode::AbsoluteJump(reinterpret_cast<uint64_t>(g_HoldStub));
+    if (!WriteCode(s_Entry, s_Jump.data(), s_Jump.size()))
+        return "off: the game's code could not be written";
+
+    g_UpdateOrder = s_Entry;
+    return "on (" + Offset(reinterpret_cast<uintptr_t>(s_Entry)) + ")";
+}
+
+bool ActorMotion::OrderHoldInstalled() {
+    return g_UpdateOrder != nullptr;
+}
+
+void ActorMotion::Uninstall() {
+    if (!g_UpdateOrder)
+        return;
+    const auto& s_Replaced = ActorMotionCode::c_UpdateCurrentOrderEntry;
+    WriteCode(g_UpdateOrder, s_Replaced.data(), s_Replaced.size());
+    g_UpdateOrder = nullptr;
+}
+
+void ActorMotion::SetOrderHold(bool p_On) {
+    g_HoldOn.store(p_On, std::memory_order_relaxed);
+}
+
+bool ActorMotion::OrderHoldOn() {
+    return g_UpdateOrder && g_HoldOn.load(std::memory_order_relaxed);
+}
+
+uint32_t ActorMotion::HeldOrderUpdates() {
+    return g_HeldUpdates.load(std::memory_order_relaxed);
 }
 
 void ActorMotion::Place(ZSpatialEntity* p_Spatial, ZActor* p_Actor, const SMatrix& p_Matrix) {

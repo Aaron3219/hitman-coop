@@ -100,9 +100,10 @@ void HitmanCoop::AppendLog(const std::string& p_Line) {
     CoopLog::Tagged(coop::LogLevel::Info, p_Line);
 }
 
-// Every 10 s: the game's frame rate and what the mod took of each frame, and whether the patch that
-// stops puppets' AI is doing its job (puppets with none of their AI skipped run their own AI against
-// the partner's positions: NPCs jitter, slide and walk off).
+// Every 10 s: the game's frame rate and what the mod took of each frame, and whether the patches that
+// stop puppets' AI and hold their movement orders are doing their job (puppets with none of their AI
+// skipped run their own AI against the partner's positions: NPCs jitter, slide and walk off; with
+// their orders not held, one that was walking when it changed hands walks on for a while).
 void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
     auto& w = m_Perf;
 
@@ -110,6 +111,7 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
         w = {};
         w.since = p_Now;
         w.skippedThinks = CrashGuards::SkippedThinks();
+        w.heldOrders = ActorMotion::HeldOrderUpdates();
         return;
     }
 
@@ -129,6 +131,8 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
 
     const uint32_t s_Skipped = CrashGuards::SkippedThinks();
     const uint32_t s_SkippedNow = s_Skipped - w.skippedThinks;
+    const uint32_t s_Held = ActorMotion::HeldOrderUpdates();
+    const uint32_t s_HeldNow = s_Held - w.heldOrders;
     const size_t s_Puppets = CrashGuards::PuppetCount();
     const PoseHook::PinStats s_Pins = PoseHook::TakePinStats();
     char s_PinText[320] = "";
@@ -145,15 +149,17 @@ void HitmanCoop::LogPerf(double p_Now, double p_FrameGap, double p_ModMs) {
     if (CoopLog::On(coop::LogLevel::Info) && w.frames > 0)
         CoopLog::Fmt(coop::LogLevel::Info, "perf",
             "%.0f fps (frames %.1f ms on average, the slowest %.0f ms), the mod %.2f ms a frame (the slowest %.1f ms)%s | in a mission: %s, "
-            "%zu puppets, their AI skipped %u times%s%s%s%s",
+            "%zu puppets, their AI skipped %u times%s, their orders held %u times%s%s%s%s",
             w.frames / s_Span, w.frameSum / w.frames * 1000.0, w.frameMax * 1000.0, w.modSum / w.frames, w.modMax,
             m_SlowMode ? ", slow-PC mode" : "", m_World.IsInScene() ? "yes" : "no", s_Puppets, s_SkippedNow,
             s_Puppets > 0 && s_SkippedNow == 0 ? " (PUPPETS' AI ISN'T BEING SKIPPED: they run their own AI against the partner's positions)" : "",
+            s_HeldNow, ActorMotion::OrderHoldInstalled() ? (ActorMotion::OrderHoldOn() ? "" : " (hold switched off)") : " (not held in this game build)",
             s_PinText, s_Motion.empty() ? "" : " | ", s_Motion.c_str());
 
     w = {};
     w.since = p_Now;
     w.skippedThinks = s_Skipped;
+    w.heldOrders = s_Held;
 }
 
 void HitmanCoop::LogGuardHits(double p_Now) {
@@ -314,6 +320,7 @@ HitmanCoop::~HitmanCoop() {
     BodyStorage::UninstallLedgeHooks();
     PoseHook::Uninstall();
     CrashGuards::Uninstall();
+    ActorMotion::Uninstall();
     MissionPresence::Uninstall();
     InteractionWatch::Stop();
 
@@ -339,6 +346,7 @@ void HitmanCoop::Init() {
     Logger::Info("[HitmanCoop] Scene clear hook: {}.", SceneClearHook::Install());
     // Characters the mod moves keep the game's motion component in step (ActorMotionCode.h).
     m_ActorMotionStatus = ActorMotion::Install();
+    m_OrderHoldStatus = ActorMotion::InstallOrderHold();
     Logger::Info("[HitmanCoop] Character motion sync: {}.", m_ActorMotionStatus);
 
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &HitmanCoop::OnLoadScene);
@@ -479,6 +487,9 @@ void HitmanCoop::WriteLogHeader(int p_Patches) {
     CoopLog::Fmt(LogLevel::Info, "start", "body sync v40: native HUD, local drag, blended release");
     CoopLog::Fmt(ActorMotion::Installed() ? LogLevel::Info : LogLevel::Warn, "start", "character motion sync: %s%s", m_ActorMotionStatus.c_str(),
         ActorMotion::Installed() ? "" : " (the partner's stand-in may face a fixed way after a vault)");
+    CoopLog::Fmt(ActorMotion::OrderHoldInstalled() ? LogLevel::Info : LogLevel::Warn, "start", "puppets' movement orders held: %s%s",
+        m_OrderHoldStatus.c_str(),
+        ActorMotion::OrderHoldInstalled() ? "" : " (an NPC that changes hands while walking walks on in this game for a while)");
     // The game's own settings file, as the setup tuned it (made again here after a game update).
     CoopLog::Fmt(LogLevel::Info, "start", "game files: %s", GameTweaks::CheckAndHeal(s_Game).c_str());
     CoopLog::Fmt(LogLevel::Info, "start", "crash reports: %zu of the mod's functions can be named%s, a crash dump is %s", CrashTrace::SymbolCount(),
@@ -2103,6 +2114,11 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             TypeDump::Write(s_Arg, m_Test.Path() + ".types");
         else if (s_Verb == "actorai")
             m_Test.Trace(m_World.DescribeActorAi());
+        else if (s_Verb == "orderhold") {
+            // Test: orderhold off lets puppets' movement orders advance again (as before the hold).
+            ActorMotion::SetOrderHold(s_Arg != "off");
+            m_Test.Trace(std::string("orderhold: ") + (ActorMotion::OrderHoldOn() ? "on" : ActorMotion::OrderHoldInstalled() ? "off" : "not installed"));
+        }
         else if (s_Verb == "partner")
             m_World.SetPartnerEnabled(s_Arg != "off");
         else if (s_Verb == "outfitunknown")

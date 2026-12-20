@@ -1,8 +1,12 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
 #include <span>
+#include <vector>
 
 // The game moves a character through its motion component (ZActor::m_pAnimatedActor, a
 // ZAnimatedActor). Each frame the component takes the position back from the character's spatial
@@ -30,6 +34,65 @@ namespace ActorMotionCode {
 
     // The component's owning actor.
     inline constexpr std::size_t c_OwnerOffset = 0xc8;
+
+    // A character's movement orders. What its AI tells it to do next (walk a path, stand) is an
+    // order object held by the motion component: the current one at +0x68, further ones queued at
+    // +0x98. Once a frame the motion loop calls, for every character,
+    //     void UpdateCurrentOrder(ZAnimatedActor* this, float p_Seconds)     (3.300.1 +0x3b72b0)
+    // which advances the current order and ends it when the order says it is done. Advancing a
+    // walking order is what writes the character's position.
+    //
+    // The mod stops a puppet's AI from thinking (CrashGuards), so no new order is thought up, but
+    // the order already running carried on: an NPC handed to the partner's game while walking kept
+    // walking in this game for up to half a minute, and the motion loop wrote that position over
+    // every placement (measured 26 m off, 1.6 m/s, on 3.300.1; docs/sync-design.md, E30d to E35).
+    // Ending the order with the game's own functions held the body but left the NPC standing for
+    // good once its AI was back. So the order is held instead: UpdateCurrentOrder returns at once
+    // for a puppet, the order stays as it is, and it goes on when the NPC is no puppet any more.
+    //
+    // The pattern runs from the function's entry through its two calls into the order, so a match
+    // also confirms where the current order is kept (+0x68). Its first 14 bytes are four whole
+    // instructions that can run anywhere (push rbx; sub rsp,0x30; mov rbx,rcx;
+    // movaps [rsp+0x20],xmm6): they are what the detour replaces and the stub runs instead.
+    inline constexpr const char* c_UpdateCurrentOrderPattern =
+        "40 53 48 83 EC 30 48 8B D9 0F 29 74 24 20 48 8B 49 68 0F 28 F1 48 85 C9 74 ?? 48 8B 01 FF 50 28 48 8B 4B 68 0F 28 CE 48 8B 01 "
+        "FF 50 08 84 C0";
+    inline constexpr std::array<uint8_t, 14> c_UpdateCurrentOrderEntry { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9, 0x0F, 0x29, 0x74, 0x24, 0x20 };
+
+    // jmp qword ptr [rip+0] and the address: 14 bytes, from anywhere to anywhere.
+    inline std::array<uint8_t, 14> AbsoluteJump(uint64_t p_To) {
+        std::array<uint8_t, 14> s_Bytes { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+        std::memcpy(s_Bytes.data() + 6, &p_To, sizeof(p_To));
+        return s_Bytes;
+    }
+
+    // What UpdateCurrentOrder's entry jumps to: calls bool p_Skip(ZAnimatedActor* this) and
+    // returns at once when it says so; otherwise runs the 14 entry bytes the detour replaced and
+    // goes on behind them (p_Resume). rcx and xmm1, the function's arguments, are kept across the
+    // call, and the stack is aligned for it (one push and 0x30 bytes on a stack that is 8 off at
+    // a function's entry).
+    inline std::vector<uint8_t> OrderHoldStub(uint64_t p_Skip, uint64_t p_Resume) {
+        std::vector<uint8_t> s_Stub {
+            0x51,                               // push rcx
+            0x48, 0x83, 0xEC, 0x30,             // sub rsp,0x30
+            0xF3, 0x0F, 0x11, 0x4C, 0x24, 0x20, // movss [rsp+0x20],xmm1
+            0x48, 0xB8,                         // mov rax,p_Skip
+        };
+        const auto Put = [&](std::initializer_list<uint8_t> p_Bytes) { s_Stub.insert(s_Stub.end(), p_Bytes); };
+        const auto* s_SkipBytes = reinterpret_cast<const uint8_t*>(&p_Skip);
+        s_Stub.insert(s_Stub.end(), s_SkipBytes, s_SkipBytes + 8);
+        Put({ 0xFF, 0xD0 });                         // call rax
+        Put({ 0xF3, 0x0F, 0x10, 0x4C, 0x24, 0x20 }); // movss xmm1,[rsp+0x20]
+        Put({ 0x48, 0x83, 0xC4, 0x30 });             // add rsp,0x30
+        Put({ 0x59 });                               // pop rcx
+        Put({ 0x84, 0xC0 });                         // test al,al
+        Put({ 0x75, 0x1C });                         // jnz skip (the 14 entry bytes and the 14 of the jump on)
+        s_Stub.insert(s_Stub.end(), c_UpdateCurrentOrderEntry.begin(), c_UpdateCurrentOrderEntry.end());
+        const auto s_Jump = AbsoluteJump(p_Resume);
+        s_Stub.insert(s_Stub.end(), s_Jump.begin(), s_Jump.end());
+        Put({ 0xC3 });                               // skip: ret
+        return s_Stub;
+    }
 
     // How many bytes p_Pattern covers ("??" counts as one). The pattern is read the way
     // CrashGuards::FindAll reads it at startup (two characters a byte, spaces skipped), so the

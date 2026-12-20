@@ -8,7 +8,7 @@
 #   HitmanCoop-<v>-linux.tar.gz     Linux / Steam Deck (Proton): extract, bash installer.sh
 #   update-<v>\                     the self-updater's files: update.txt + the 3.290 files, and
 #                                   update-3.280.txt + game-3.280\ (see BUILDING.md, "Releasing")
-#   tools\package.ps1 [-Version 0.13.95] [-No3280]   (the version defaults to the one in plugin/Src/CoopText.h)
+#   tools\package.ps1 [-Version 0.13.95] [-No3280] [-NoUpdate]   (the version defaults to the one in plugin/Src/CoopText.h)
 param(
     [string]$Version = "",
     [string]$OutDir = (Join-Path $PSScriptRoot "..\_dist"),
@@ -18,6 +18,9 @@ param(
     [string]$SymbolDir = "",
     # Leaves the 3.280 build out (a quick build of the current one only).
     [switch]$No3280,
+    # Leaves the self-update set out (update-<v>\): its manifests are signed with .signing\update-key.blob,
+    # which never leaves the release PC, so a build elsewhere (CI) makes the downloads only.
+    [switch]$NoUpdate,
     # Where the mod's updater downloads this version's files from (see plugin/Src/Updater.h).
     [string]$UpdateBase = "https://raw.githubusercontent.com/JordanRodrigues021/hitman-coop/updates/",
     # Code signing (see BUILDING.md, "Signing"): what antivirus and SmartScreen trust. Either a
@@ -225,6 +228,11 @@ $WhatsNew = Join-Path $Root "installer\WHATSNEW.txt"
 if (-not (Test-Path $WhatsNew)) { throw "installer\WHATSNEW.txt (what's new in $Version, shown in game after an update) is missing." }
 $Notes = (Get-Content $WhatsNew -Raw -Encoding UTF8).Trim()
 if ($Notes -notmatch [regex]::Escape($Version)) { throw "installer\WHATSNEW.txt doesn't mention ${Version}: write what's new in it first." }
+
+if ($NoUpdate) {
+    Write-Host "Self-update set left out (-NoUpdate): the downloads only."
+    return
+}
 
 $Update = Join-Path $OutDir "update-$Version"
 Remove-Item $Update -Recurse -Force -ErrorAction SilentlyContinue
