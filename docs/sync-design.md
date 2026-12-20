@@ -7,7 +7,8 @@ those instead of repeating them.
 
 Audience: the two of us. It assumes you know both branches: `origin/main` at
 protocol 47 and `worktree/story-npc-authority` at protocol 50. Since this was
-written, main also holds a puppet's movement order (pull request 13, E35).
+written, main also holds a puppet's movement order (pull request 13, E35) and
+ends the held order when the NPC is handed back (E36, E37).
 
 Where things are. The census tools this design rests on are on main
 (`tools/mission-census.py`, `tools/prompt-coverage.py`). The probe, the scene
@@ -499,14 +500,24 @@ there were tried on a main-based build (E35):
   minutes with their AI back on, and restarting their routine did not move
   them. Not usable as it is.
 - *Holding the order*: the motion loop's order update is not run for a puppet,
-  so the order stays as it is and goes on when the NPC is handed back. In 18
-  hand-overs no puppet was moved more than 0.18 m, against up to 11.6 m without
-  it, and the guards walked their patrol on after every hand-back.
+  so the order stays as it is. In 18 hand-overs no puppet was moved more than
+  0.18 m, against up to 11.6 m without it, and the guards walked their patrol
+  on after every hand-back.
+- *Resuming the held order at the hand-back* puts the NPC back where it was
+  held, in one frame, however far the partner's game moved it meanwhile: 6 to
+  22 m in E36 and E37. The order keeps its own idea of where the NPC is;
+  writing the position into the motion component does not change it.
+- *Ending the held order at the hand-back*, on the NPC's first order update
+  with its AI thinking again, leaves it where it is: its AI gives it a standing
+  order at once and a walking order about 15 s later (E37). Unlike ending an
+  order on a puppet, nothing got stuck.
 
 Holding is the same idea the mod already applies to a puppet's AI, one level
 down, and it is the lever this design takes: **while an NPC is a puppet, its AI
-does not think and its order does not advance.** It also covers a scene's acts
-on a puppet, which reach the body as orders too (not tested).
+does not think and its order does not advance; when it is handed back, the
+held order is ended and its AI orders afresh from where it is.** It probably
+also covers a scene's acts on a puppet, which reach the body as orders too
+(E36 round 6, not conclusive).
 
 **Protocol 50 does not end the walk either (E34).** Its own log of the E30
 session has the reading: the same patrol guard, handed to the bot, was found
@@ -518,9 +529,10 @@ walk from the check; the NPC's movement goes on in both builds. Whether the
 body is drawn in the right place, and what the game's own systems see of it
 between the two placements, was not measured.
 
-So neither branch has the fix; the order hold above is the candidate. With it
-in, putting the body back twice a frame should have nothing left to correct,
-which decides whether protocol 50's puppet motion work is still needed.
+So neither branch had the fix; the order hold above, with the held order
+ended at the hand-back, is it, and it is in main. With it, putting the body
+back twice a frame should have nothing left to correct, which decides whether
+protocol 50's puppet motion work is still needed.
 
 ## Presentation
 
@@ -629,7 +641,7 @@ they conflict in 18 files (2026-12-20).
 | The `authority` fence on the NPC stream | main | Kept |
 | Pure policy function and its tests; handshake; stability gate | protocol 50 | Policy function kept; the rest if the baseline supports it |
 | A puppet's pose pinned every frame; motion-component alignment | protocol 50 | Not the fix: the puppet keeps walking and is put back twice a frame (E30d, E34). Dropped if the order hold (E35) leaves it nothing to correct in a paired run |
-| A puppet's movement order is not advanced | main (pull request 13) | Merged: the fix for drift after a hand-over, shown solo (E35) |
+| A puppet's movement order is not advanced, and is ended at the hand-back | main (pull request 13 and its follow-up) | Merged: the fix for drift after a hand-over (E35) without a jump at the hand-back (E36, E37), shown solo |
 | Wiring catalogue | protocol 50 | Kept, widened |
 | Tools, probe, scene hold, cause trace, story scenario | protocol 50 | Ported to main first; the census tools are there |
 | `Coop_StoryState`, `Coop_Gate`, `Coop_Talk`, `Coop_TalkRequest`, `Coop_TalkState`, `StoryAuthority.h` | one each | Replaced; `Coop_Gate`, `Coop_Talk` and `StoryAuthority.h` are never ported |
@@ -901,17 +913,75 @@ was still switched off.
 
 Limits: one session each, the same two guards, one game. The bot holds an NPC
 where it took it over, so every held order went on from the spot where it had
-stopped; a real partner hands an NPC back somewhere else, and what a held
-walking order does from there is not tested. Why ending an order left the
-guards standing was not looked into. The watch and the detour rest on byte
+stopped; a real partner hands an NPC back somewhere else, which is E36 below.
+Why ending an order left the guards standing was not looked into; E37 suggests
+it is because their AI was not thinking when it happened. The watch and the detour rest on byte
 patterns of one game build; where a pattern is not found the hold reports that
 and stays off. The pattern was checked against the 3.300.1 game only; the build
 for the older game compiles, but whether the pattern is found there is not
 known.
 
+### E36 (run 2026-12-20)
+
+Solo on Dartmoor with the test bot, on `probe-on-main` with the order hold as
+merged, `20261220-191033-session`. The bot took over the NPCs around the two
+patrol guards while one was walking, then walked them elsewhere before handing
+them back: back along the way the host had shown them walking (`npcrewind`),
+or a few metres in a straight line (`npcshift`). From just before the
+hand-back the host recorded both guards' order and position every frame
+(`npctrace`, the motion component's output position, which E30d found equal to
+the body).
+
+| Round | Bot moved the guards | Hold | Jump in the hand-back frame |
+|---|---|---|---|
+| 1 | 6.6 / 6.5 m back along the route | on | 6.54 / 6.62 m |
+| 2 | 25 m walked back along the route | off | 0.03 m; the order had dragged them while held |
+| 3 | 6 m straight | on | 6.03 / 6.02 m |
+| 4 | 6 m straight | off | 0.01 m; dragged while held |
+| 5 | 11.4 / 7.4 m back along the route | on | 11.43 / 7.44 m |
+| 6 | not moved; patrol scene restarted while puppets | on | 0.01 m; 0 m moved while held after the restart |
+
+Each jump equals how far the bot had moved the guard, and lands where its order
+was held. After it every guard walked on at 1.6 m/s; nothing got stuck. Round 6
+does not show that the restart gave the puppets new orders.
+
+### E37 (run 2026-12-20)
+
+The same setup, the hold on in every round, `20261220-201917-session`: the
+merged behaviour against two ways of starting the order from where the NPC is.
+
+| Variant | Rounds | Jump in the hand-back frame | Afterwards |
+|---|---|---|---|
+| As merged | 1 | 6.08 / 6.10 m | walked on at once |
+| Seed: every placement also writes the position into the motion component | 2 | 21.78 / 13.76 m and 6.02 / 6.01 m | walked on at once |
+| End the held order at the first update after the hand-back | 2 | 0.00 to 0.01 m | a standing order at once; walking again after 14.3 to 15.2 s |
+
+In the two minutes after the last round both guards walked their whole patrol
+twice. The order object's first 0x300 bytes hold no three floats near the held
+or the current position, so where the order keeps its idea of the position was
+not found.
+
+**Built in** (`20261220-211053-session`). The hold records which order it held
+and ends exactly that one, with the game's own `ClearQueuedOrders` and
+`StopCurrentOrder`, on the NPC's first order update after the hand-back; an
+order the game gave it since is left alone, and the record is cleared at every
+scene change. Without the two functions the hold stays off. The perf line
+counts the orders ended, and the test command `orderhold keep` lets held orders
+go on, for comparisons. Measured through the probe build with it merged in:
+
+| | Built in (3 rounds) | `orderhold keep` (1 round) |
+|---|---|---|
+| Jump in the hand-back frame | 0.00 to 0.01 m, six hand-backs | 13.41 / 11.54 m |
+| Standing before walking on | 14.3 to 15.8 s | none |
+
+Limits: three sessions, the same two guards, one kind of order (a patrol walk),
+one game build. Not tested: an NPC handed back in the middle of a story scene,
+where ending its order might disturb the scene; why the pause is about 15 s.
+
 | # | Question | Decides | Needs |
 |---|---|---|---|
-| E36 | An NPC handed back far from where its order was held: does it walk on sensibly, and does a story scene's act on a puppet stay held? | The order hold with a real partner | Paired, or solo with a bot that moves its NPCs |
+| E38 | An NPC handed back in the middle of a story scene (an escort, a conversation that walks): does ending its order at the hand-back disturb the scene? | Whether a scene's NPC can change hands | Solo, with the bot |
+| E39 | Why does a handed-back NPC stand about 15 s before walking on, and can it go on at once? | How long the pause is | Solo |
 | E16b | Hold a scene from mission load, and a scene with several roles; what does the cast's routine do while its story scene is held and run elsewhere? How is a scene with no condition list kept from starting? | The scene lever, completed | Solo, part with the bot |
 | E18 | A running scene whose NPC is taken, knocked out or killed, or whose enable condition is told false: does it end, and which outputs fire? | Ending a grant | Solo |
 | E19 | With its controller held, does a press run anything else off the activation? Does clearing the activation cancel it? | The press as an ask | Solo |
