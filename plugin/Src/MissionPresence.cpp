@@ -206,7 +206,8 @@ void MissionPresence::Release(Kind p_Kind) {
     if (!s_Binding.slot)
         return;
     Exchange(s_Binding.slot, reinterpret_cast<void*>(c_Hooks[static_cast<size_t>(p_Kind)]), reinterpret_cast<void*>(s_Binding.original));
-    s_Binding = {};
+    // original stays: a call already past the table may still be on its way to it.
+    s_Binding.slot = nullptr;
 }
 
 size_t MissionPresence::GetterCode(const void* p_Condition, uint8_t* p_Out, size_t p_Size) noexcept {
@@ -236,6 +237,9 @@ void MissionPresence::ClearScene() {
     g_AnyPeer.store(false, std::memory_order_relaxed);
     g_Forced.clear();
     g_AnyForced.store(false, std::memory_order_relaxed);
+    s_Lock.unlock();
+    // The probe's class with it, so the mod's own hooks can take that class in a later mission.
+    Release(Kind::Probe);
 }
 
 void MissionPresence::Uninstall() {

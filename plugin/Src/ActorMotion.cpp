@@ -22,8 +22,6 @@ namespace {
     static_assert(sizeof(SMatrix) == 64, "the setter reads four rows of four floats");
 
     SetRotationFn g_SetRotation = nullptr;
-    using OrdersFn = void (*)(void* p_Component);
-    OrdersFn g_ClearQueuedOrders = nullptr, g_StopCurrentOrder = nullptr;
     uintptr_t g_At = 0;
 
     // Main thread only.
@@ -66,11 +64,16 @@ namespace {
 }
 
 bool ActorMotion::HasOrder(ZActor* p_Actor) {
+    // The order layout (+0x68, +0xb0) is confirmed by the order hold's patterns, not the setter's.
+    if (!OrderHoldInstalled())
+        return false;
     const void* s_Component = OwnComponent(p_Actor);
     return s_Component && ActorMotionCode::HasOrder(s_Component);
 }
 
 std::string ActorMotion::DescribeOrders(ZActor* p_Actor) {
+    if (!OrderHoldInstalled())
+        return "the order layout is not confirmed in this game build";
     const auto* s_Component = static_cast<const uint8_t*>(OwnComponent(p_Actor));
     if (!s_Component)
         return "no motion component of its own";
@@ -107,8 +110,11 @@ bool ActorMotion::Positions(ZActor* p_Actor, float p_Out[3][3]) {
 }
 
 namespace {
+    using OrdersFn = void (*)(void* p_Component);
+
     uint8_t* g_UpdateOrder = nullptr; // the game's UpdateCurrentOrder while its entry is detoured
     uint8_t* g_HoldStub = nullptr;    // kept for good: the game may be inside it when the detour comes out
+    OrdersFn g_ClearQueuedOrders = nullptr, g_StopCurrentOrder = nullptr;
     std::atomic<bool> g_HoldOn { true }, g_EndAtHandBack { true };
     std::atomic<uint32_t> g_HeldUpdates { 0 }, g_EndedAtHandBack { 0 };
     ActorMotionCode::HeldOrders g_Held; // main thread only, like the motion loop
@@ -268,4 +274,3 @@ std::string ActorMotion::TakeReport() {
     g_Synced = g_NoComponent = g_NotItsOwner = g_NoSetter = 0;
     return s_Text;
 }
-

@@ -110,9 +110,13 @@ bool SceneHold::Install(void* p_Interface, size_t p_Slot) {
     if (g_Slot == s_Slot)
         return true;
     if (g_Slot) {
+        // What was held was held by the other method: it is let go of, unreplayed.
         Exchange(g_Slot, reinterpret_cast<void*>(&Hook), reinterpret_cast<void*>(g_Original));
         g_Slot = nullptr;
         g_Original = nullptr;
+        g_Held.clear();
+        g_AnyHeld.store(false, std::memory_order_relaxed);
+        g_Calls.clear();
     }
     void* s_Stock = *s_Slot;
     if (!InGame(s_Stock))
@@ -191,9 +195,9 @@ size_t SceneHold::Withheld(const void* p_Interface, Call* p_Out, size_t p_Count)
 }
 
 void SceneHold::ClearScene() {
+    // The detour comes out with the scene: the class it was put on may not be met again.
+    Uninstall();
     std::lock_guard s_Lock(g_Mutex);
-    g_Held.clear();
-    g_AnyHeld.store(false, std::memory_order_relaxed);
     g_Calls.clear();
 }
 

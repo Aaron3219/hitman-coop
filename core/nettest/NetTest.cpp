@@ -481,6 +481,8 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     // Where the host showed each NPC it runs, newest last: the way npcrewind walks back along.
     std::unordered_map<uint64_t, std::deque<Vec3>> s_HostTracks;
     std::unordered_map<uint64_t, BotNpc> s_BotNpcs;
+    // NPCs we hold that walk a path start again from where they are, with the mode now set.
+    const auto ForgetPaths = [&] { std::erase_if(s_BotNpcs, [](const auto& p_Npc) { return p_Npc.second.path.size() > 1; }); };
     std::unordered_map<uint64_t, NpcState> s_Dropped;
     size_t s_LogSeen = 0;
 
@@ -501,6 +503,8 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
         }
         else if (p_Command.rfind("npcwalk", 0) == 0) {
             s_NpcWalk = true;
+            s_NpcMove = NpcMove::Still;
+            ForgetPaths();
 
             if (p_Command.size() > 8)
                 s_NpcSpeed = std::max(0.1f, static_cast<float>(std::atof(p_Command.c_str() + 8)));
@@ -510,6 +514,7 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
         else if (p_Command == "npcstill") {
             s_NpcWalk = false;
             s_NpcMove = NpcMove::Still;
+            ForgetPaths();
             Log("NPCs we run stand still.");
         }
         else if (p_Command.starts_with("npcrewind")) {
@@ -1015,6 +1020,8 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
                     Log("  brick %s", s_Brick.c_str());
 
                 s_World.LoadScene(s_HostScene, 0, 0.f);
+                s_BotNpcs.clear();
+                s_HostTracks.clear();
                 s_KilledHere.clear();
                 s_KnockedHere.clear();
                 s_DeathsLogged.clear();

@@ -114,6 +114,10 @@ def bot(args):
     if state.get("bot"):
         sys.exit("the bot has joined already")
     relay = partner.start_relay()
+    # Remembered at once, so stop ends the relay even if the join below fails.
+    state["helpers"] = [partner.relay.pid]
+    with open(STATE, "w", encoding="utf-8") as f:
+        json.dump(state, f)
     game.command(f"relay {relay}")
     game.command("host")
     code = game.wait("a join code", lambda s: s.get("relay", {}).get("code"), 30)["relay"]["code"]
@@ -127,7 +131,7 @@ def bot(args):
 
 def stop(args):
     state, game = load()
-    for pid in state.get("bot", []):
+    for pid in set(state.get("bot", []) + state.get("helpers", [])):
         subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
     closed = game.close() if game.running() else "not running"
     game.restore()

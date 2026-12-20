@@ -4,7 +4,6 @@
 #include "ActorRegistry.h"
 #include "SceneClearHook.h"
 #include "ActorMotion.h"
-#include "ActorMotionCode.h"
 #include "StandInRetire.h"
 
 #include "CrashGuards.h"
@@ -3565,7 +3564,7 @@ coop::NpcPlacement SdkWorld::SetNpcTransform(uint64_t p_Id, const coop::Transfor
 
         const auto s_Actual = ToTransform(s_Spatial->GetObjectToWorldMatrix());
         // Test channel (probe motion puppets): how far the game moved the body since the last placement.
-        if (const auto s_Seen = m_NpcPins.find(p_Id); m_PuppetReadout && s_Seen != m_NpcPins.end()) {
+        if (const auto s_Seen = m_PuppetReadout ? m_NpcPins.find(p_Id) : m_NpcPins.end(); s_Seen != m_NpcPins.end()) {
             NpcPin& s_Pin = s_Seen->second;
             ++s_Pin.frames;
             if (s_Pin.hasPlaced) {
@@ -11643,7 +11642,8 @@ std::string SdkWorld::GotoTest(const std::string& p_Arg) {
 //   pin <name> int <n> | float <x>   signals a pin with a number
 // probe scenes: every scene (DramaSituation) running now, by where it is placed.
 // probe calls: the latest calls the hooked method got.
-// For experiments only: nothing here is used in play, and nothing is sent to a partner.
+// For experiments only: nothing here is used in play. A pin signalled with `pin` goes through the
+// mod's own pin detours like any signal of the game's, so in a session it can be shared as one.
 namespace {
 bool ProbeSignal(const ZEntityRef* p_Ref, uint32_t p_Pin, const ZObjectRef* p_Data, bool p_Input) noexcept {
     __try {
@@ -11796,6 +11796,9 @@ std::string SdkWorld::ProbeTest(const std::string& p_Arg) {
     s_Args >> s_What >> s_Address;
     if (!m_InScene)
         return "probe: not in a mission";
+    // The mission scan clears what a probe holds or forces (SceneHold, MissionPresence): it runs first.
+    if (!m_DoorsFound)
+        FindDoors();
 
     if (s_What == "motion") {
         // probe motion npc <id>: the NPC's movement order and position.
@@ -11881,7 +11884,8 @@ std::string SdkWorld::ProbeTest(const std::string& p_Arg) {
     // <blueprint>:<member>[/<member>...]
     const size_t s_Colon = s_Address.find(':');
     if (s_What.empty() || s_Colon == std::string::npos)
-        return "probe: probe <find|members|dump|get|set|pin|cond|force> <blueprint>:<member>[/<member>...] [...]";
+        return "probe: probe <find|members|dump|get|set|pin|tell|cond|force|table|hook|hold> <blueprint>:<member>[/<member>...] [...]"
+               " | scenes | calls | motion npc <id> | motion puppets [metres]";
     const uint64_t s_Blueprint = std::strtoull(s_Address.substr(0, s_Colon).c_str(), nullptr, 16);
     std::vector<uint64_t> s_Path;
     for (size_t s_At = s_Colon + 1; s_At <= s_Address.size();) {
