@@ -55,6 +55,12 @@ inline Quat Normalize(Quat q) {
     return { q.x / s_Len, q.y / s_Len, q.z / s_Len, q.w / s_Len };
 }
 
+// p_Xf moved from where p_From is to where p_To is, keeping its place relative to it.
+inline Transform Rebase(const Transform& p_Xf, const Transform& p_From, const Transform& p_To) {
+    const Quat s_Inv = Conjugate(p_From.rot);
+    return { p_To.pos + Rotate(p_To.rot, Rotate(s_Inv, p_Xf.pos - p_From.pos)), Normalize(Multiply(p_To.rot, Multiply(s_Inv, p_Xf.rot))) };
+}
+
 // Normalized lerp along the shortest arc. Good enough for 10-30 Hz snapshots.
 inline Quat Nlerp(Quat a, Quat b, float t) {
     if (Dot(a, b) < 0.f)
