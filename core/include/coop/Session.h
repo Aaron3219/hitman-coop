@@ -696,12 +696,13 @@ private:
         uint32_t poseTimeMs = 0;
         bool hasPoseTime = false;
         double lastPose = -100.0;
-        NpcMotion latest;
+        // Where the owner last had it. None while the owner's game doesn't have the NPC: there is
+        // nowhere to put it then, and it runs its own AI from where it stands.
+        std::optional<NpcMotion> latest;
         std::optional<uint32_t> rootMissingSinceMs;
         void PushMotion(double p_Now, uint32_t p_TimeMs, NpcMotion p_Motion);
         uint32_t motionTimeMs = 0;
         bool hasMotionTime = false;
-        bool present = false;    // the owner has sent placement, and has not removed it
         Transform placed;         // where we last put it (for the log's drift figure)
         std::optional<NpcPlacement> lastPlacement;
         bool posed = false;
