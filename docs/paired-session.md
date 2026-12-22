@@ -74,8 +74,11 @@ the investigator's clothes.
 1. **Stand.** Both at the start, 60 seconds still, once the partner appears. The game stops for most of a
    second when the partner first appears; that is known. Then both track the detective's mission story in
    the pause menu: without that there is no marker to follow in step 2.
-2. **The disguise.** The host follows the marker to the private investigator, knocks him out where nobody
-   sees it, and takes his clothes. (This one is allowed.) The guest does nothing.
+2. **The disguise.** The host knocks out the private investigator where nobody sees it and takes his
+   clothes. (This one is allowed.) At first he stands with two guards. About three minutes after the intro
+   he walks up the drive to the house: wait for him there, past the second pair of guards, where nobody is
+   within 10 m of him for about half a minute. Missed him? At the house a maid meets him and he goes in, so
+   restart the mission. The guest does nothing.
 3. **Host talks.** The host **leaves every weapon behind** (47 is searched at the door) and goes to the main
    entrance as the investigator. On the way in there may be a maid with a prompt: use it and follow her. At
    the door a guard searches 47, and in the foyer Alexa Carlisle speaks first. After that the butler has

@@ -933,6 +933,37 @@ is already true there. With acts the guest is told so ("That didn't take"), and 
 else the action does (a sound, a door) does not happen in either game. Main skips it
 without a word.
 
+### The session's route, played once alone (2026-12-22, with the test bot as the guest)
+
+**NPCs under the floor, found and fixed.** Guards and staff stood below the manor's
+floor. A game that stops listing an NPC it runs tells the other game so; that game
+cleared the NPC's record, whose position was then the map's origin, and placed the
+NPC there on every frame until its next look at who runs what (up to 0.5 s). Its own
+AI went on from there. Reproduced with the same build: of 12 NPCs given to a bot that
+had none, all 12 jumped to (0, 0, 0) in one frame, among them the butler and both
+guards at the main entrance; at the end 4 still stood there and 4 were in the
+basement at -4.5 m. Dropping 3 more moved those too. With the fix: 15 such releases,
+no jump, nobody lower than before.
+
+- **The sync check cannot see it.** At the hand-back the wrong place becomes the
+  shared one, so both games agree: "111 in the same place".
+- **When two real games meet it.** Only when an NPC leaves one game's list and not
+  the other's. In Dartmoor the list never changed in 48 logs, and four sessions of
+  two real games show no case; the bot caused it here, by saying it stood at the
+  origin before it stood anywhere (fixed too). In Miami NPCs come and go all the time.
+- **Since when.** On main since 2026-12-08; not in 0.15.0.
+
+**Weapons dropped from the loadout end up in the wrong place, not fixed.** The mod
+takes an item's place from its root entity. For a loadout item that is not where its
+model is: the host's dropped pistol was told at (0, 0, 0) and 4 s later as at rest
+there. The other way round, the copy of a pistol the partner drops had its root where
+it was put and its model 85 m below it, in three of three drops. Of the 153 items
+lying in the level, none had the two more than 0.5 m apart.
+
+**The rest of the run.** No warning or error, no hand-over after the first seconds,
+and everything was back after the restart. The game stops for about 0.7 s when the
+partner's stand-in is made for the first time, as in every earlier session.
+
 ## What the core checks cover
 
 Each check runs two simulated games against the module and explores every order of

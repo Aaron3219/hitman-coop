@@ -9281,10 +9281,27 @@ std::string SdkWorld::DoorTest() {
 std::string SdkWorld::ItemOwnersTest() const {
     const Owner47 s_Owner;
     std::string s_Out = "items: 47's parts " + std::to_string(s_Owner.refs.size());
-    int s_Total = 0, s_Owned = 0, s_Listed = 0;
+    int s_Total = 0, s_Owned = 0, s_Listed = 0, s_WithModel = 0, s_Apart = 0;
 
-    ForEachItem([&](uint64_t, ZHM5Item* p_Item, const ZEntityRef&) {
+    ForEachItem([&](uint64_t p_Id, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
         ++s_Total;
+
+        // Where an item is: its root and its model can be apart.
+        const auto* s_Root = p_Ref.QueryInterface<ZSpatialEntity>();
+        const auto* s_Model = ItemModel(*p_Item);
+        const auto s_RootAt = s_Root ? ToTransform(s_Root->GetObjectToWorldMatrix()).pos : coop::Vec3 {};
+        const auto s_ModelAt = s_Model ? ToTransform(s_Model->GetObjectToWorldMatrix()).pos : coop::Vec3 {};
+        const bool s_InWorld = ItemInPhysicsWorld(*p_Item);
+        s_WithModel += s_InWorld && s_Root && s_Model ? 1 : 0;
+        if (s_InWorld && s_Root && s_Model && coop::Distance(s_RootAt, s_ModelAt) > 0.5f)
+            ++s_Apart;
+        if (m_LocalDrops.contains(p_Id) || m_Copies.contains(p_Id) || (s_InWorld && coop::Distance(s_RootAt, s_ModelAt) > 0.5f && s_Apart <= 12)) {
+            char s_Text[260];
+            std::snprintf(s_Text, sizeof(s_Text), " | placed %s%s root (%.2f, %.2f, %.2f) model (%.2f, %.2f, %.2f) %s%s", ItemRepository(p_Item).c_str(),
+                m_LocalDrops.contains(p_Id) ? " dropped here" : m_Copies.contains(p_Id) ? " partner's copy" : "", s_RootAt.x, s_RootAt.y, s_RootAt.z,
+                s_ModelAt.x, s_ModelAt.y, s_ModelAt.z, s_InWorld ? "in the physics world" : "not in the physics world", p_Item->m_pOwner ? ", owned" : "");
+            s_Out += s_Text;
+        }
 
         if (!p_Item->m_pOwner)
             return;
@@ -9314,7 +9331,8 @@ std::string SdkWorld::ItemOwnersTest() const {
     char s_Counts[200];
     std::snprintf(s_Counts, sizeof(s_Counts), " | inventory %p: list at +0x%zx, %zu entries, %zu usable, %zu items", static_cast<void*>(Globals::WorldInventory),
         s_Offset, static_cast<size_t>(s_List.end - s_List.begin), s_Usable, s_Items);
-    return s_Out + " | " + std::to_string(s_Owned) + " of " + std::to_string(s_Total) + " items have an owner" + s_Counts + " | words" +
+    return s_Out + " | " + std::to_string(s_Owned) + " of " + std::to_string(s_Total) + " items have an owner | " + std::to_string(s_Apart) + " of " +
+        std::to_string(s_WithModel) + " in the physics world have their model over 0.5 m from their root" + s_Counts + " | words" +
         (Globals::WorldInventory ? RigScan::Words(Globals::WorldInventory, 0x140) : std::string(" -"));
 }
 

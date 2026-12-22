@@ -742,6 +742,8 @@ Each is decided for the first build, with what reverses it.
   a mechanic's idle, a background talk, "NoMovementOnX" (sync-evidence.md).
 - **Kills, bodies, items and doors** keep their own channels. An NPC knocked out
   in one game and killed in the other is marked dead without the engine's kill.
+- **Loadout items a player drops** are told and placed by their root, which is not
+  where their model is: the partner does not see them (sync-evidence.md).
 - **Escaped scenes** run briefly in the guest before they are stopped; what they
   wrote is corrected, a line they started is not.
 - **A wrong prediction's side effects stay**: a line of narration, an objective
