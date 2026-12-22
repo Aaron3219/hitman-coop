@@ -696,12 +696,14 @@ private:
         uint32_t poseTimeMs = 0;
         bool hasPoseTime = false;
         double lastPose = -100.0;
-        NpcMotion latest;
+        // Where the owner last had it. None until its first position is here, and again once the
+        // owner's game no longer has the NPC: it is placed nowhere then, and gets its own AI back at
+        // the next ReconcilePuppets.
+        std::optional<NpcMotion> latest;
         std::optional<uint32_t> rootMissingSinceMs;
         void PushMotion(double p_Now, uint32_t p_TimeMs, NpcMotion p_Motion);
         uint32_t motionTimeMs = 0;
         bool hasMotionTime = false;
-        bool present = false;    // the owner has sent placement, and has not removed it
         Transform placed;         // where we last put it (for the log's drift figure)
         std::optional<NpcPlacement> lastPlacement;
         bool posed = false;
