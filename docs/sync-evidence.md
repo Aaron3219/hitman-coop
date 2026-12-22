@@ -961,8 +961,8 @@ it was put and its model 85 m below it, in three of three drops. Of the 153 item
 lying in the level, none had the two more than 0.5 m apart.
 
 **The rest of the run.** No warning or error, no hand-over after the first seconds,
-and everything was back after the restart. The game stops for about 0.7 s when the
-partner's stand-in is made for the first time, as in every earlier session.
+and everything was back after the restart. The game stopped for 0.8 s when the
+partner's stand-in was made for the first time; earlier sessions had 0.65 to 1.4 s.
 
 ## What the core checks cover
 
