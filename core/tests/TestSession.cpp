@@ -3,6 +3,10 @@
 
 #include "FakeWorld.h"
 #include "SimNetwork.h"
+#include "coop/MissionRecording.h"
+#include <map>
+#include <random>
+#include <sstream>
 #include "TestFramework.h"
 #include "coop/BodyHandling.h"
 #include "coop/Session.h"
@@ -749,6 +753,19 @@ TEST(Session_NpcOwnershipFollowsThePlayers) {
         s_Worst = std::max(s_Worst, Distance(npc.xf.pos, d.clientWorld.npcs[id].xf.pos));
 
     CHECK_MSG(s_Worst < 1.0f, "worst disagreement %.2f m", s_Worst);
+
+    // Each game logs how long an NPC it gave away stood without its new driver's first position.
+    d.Step(10.0);
+    for (const FakeWorld* w : { &d.hostWorld, &d.clientWorld }) {
+        double s_Longest = 0.0;
+        for (const auto& l : w->logLines) {
+            const auto s_At = l.find("first data after ");
+            const auto s_Max = s_At == std::string::npos ? s_At : l.find("max ", s_At);
+            if (s_Max != std::string::npos)
+                s_Longest = std::max(s_Longest, std::strtod(l.c_str() + s_Max + 4, nullptr));
+        }
+        CHECK_MSG(s_Longest > 0.0 && s_Longest < 0.6, "%s: longest %.3f s", w->name.c_str(), s_Longest);
+    }
 
     // Out of sync: nobody's NPCs are puppets any more.
     d.client.Leave("bye", d.t);
@@ -3434,4 +3451,315 @@ TEST(Session_DeathIsToldOnlyByTheGameThatKilledIt) {
     d.clientWorld.npcs[0x1002].flags &= ~NpcFlag_Alive;
     d.Step(3.0);
     CHECK_MSG(!d.hostWorld.npcs[0x1002].Alive(), "the client's kill didn't reach the host");
+}
+
+// Shadow mode through the real session and a simulated network (docs/sync-design.md, step 1): once
+// both games are together in the mission, the guest gets the host's values and finds them equal.
+namespace {
+struct SameMission final : IMissionWorld {
+    std::vector<catalogue::BrickDigest> bricks;
+    std::vector<MissionCatalogueEntry> entries;
+    std::vector<state::Value> values;
+    SameMission() {
+        std::vector<catalogue::Entry> d;
+        for (uint64_t k = 0; k < 500; ++k) {
+            entries.push_back({ 0x7000 + k, 0, k % 3 == 0 ? state::Value::Kind::Bool : state::Value::Kind::Int });
+            values.push_back(k % 3 == 0 ? state::Value::Bool(k % 2 != 0) : state::Value::Int(static_cast<int64_t>(k)));
+            d.push_back({ 0x7000 + k, static_cast<uint8_t>(entries.back().kind) });
+        }
+        bricks.push_back({ 0xB21C, catalogue::Digest(d) });
+    }
+    bool MissionCatalogue(std::vector<catalogue::BrickDigest>& b, std::vector<MissionCatalogueEntry>& e) override { b = bricks; e = entries; return true; }
+    bool ReadMissionValues(std::vector<state::Value>& v) override { v = values; return true; }
+    ApplyOutcome ApplyMissionValue(size_t i, const state::Value& v, state::Value& back) override {
+        if (i >= values.size())
+            return ApplyOutcome::Gone;
+        values[i] = v;
+        back = v;
+        return ApplyOutcome::Applied;
+    }
+};
+}
+
+TEST(Session_ShadowModeComparesTheMissionOnceInSync) {
+    Duo d(4242);
+    SameMission hostMission, clientMission;
+    d.host.SetMissionWorld(&hostMission, {});
+    MissionSync::Config c;
+    c.shadow = true;
+    d.client.SetMissionWorld(&clientMission, c);
+    d.HostLoads(c_Miami, 4);
+    d.Start();
+    d.ClientLoads(c_Miami, 4, 0.3f);
+    REQUIRE(d.StepUntilSynced(5.0));
+    d.Step(6.0);
+    REQUIRE(d.client.Mission());
+    const auto s = d.client.Mission()->Summarize(d.t);
+    CHECK(s.snapshotDone);
+    CHECK(s.bricksSynced == 1);
+    CHECK_MSG(s.equal == 500, "equal %zu, different %zu, not received %zu", s.equal, s.different, s.notReceived);
+    CHECK(d.host.Mission()->Summarize(d.t).valuesSent == 500);
+
+    // A change on the host arrives; the guest's copy follows, as its own wiring would.
+    hostMission.values[7] = state::Value::Int(99);
+    clientMission.values[7] = state::Value::Int(99);
+    d.Step(2.0);
+    CHECK(d.client.Mission()->Summarize(d.t).equal == 500);
+}
+
+// Full mode through real sessions over a lossy, reordering network with a cut (docs/sync-design.md,
+// I10): while both games change values (the host by its own deeds, the guest by predictions of its
+// own), and then once play stops, every key ends equal and none is contested.
+TEST(Session_MissionSyncConvergesOverALossyNetwork) {
+    uint64_t totalApplied = 0, totalRepairs = 0, dropped = 0;
+    for (uint32_t seed = 1; seed <= 12; ++seed) {
+        Duo d(seed * 7919u);
+        d.net->config.loss = 0.2;
+        d.net->config.maxLatency = 0.15;
+        SameMission hostMission, clientMission;
+        MissionSync::Config full;
+        full.full = true;
+        d.host.SetMissionWorld(&hostMission, full);
+        d.client.SetMissionWorld(&clientMission, full);
+        d.HostLoads(c_Miami, 4);
+        d.Start();
+        d.ClientLoads(c_Miami, 4, 0.3f);
+        REQUIRE(d.StepUntilSynced(10.0));
+
+        std::mt19937 rng(seed);
+        const auto Pick = [&](size_t n) { return std::uniform_int_distribution<size_t>(0, n - 1)(rng); };
+        uint64_t causes = 0; // changes that can each call for one apply in the guest's game
+        const auto Change = [&](state::Value& v) {
+            const state::Value was = v;
+            v = v.kind == state::Value::Kind::Bool ? state::Value::Bool(Pick(2) != 0) : state::Value::Int(static_cast<int64_t>(Pick(3)));
+            causes += v == was ? 0 : 1;
+        };
+        for (int step = 0; step < 60; ++step) {
+            Change(hostMission.values[Pick(hostMission.values.size())]);
+            if (Pick(3) == 0)
+                Change(clientMission.values[Pick(clientMission.values.size())]);
+            d.net->config.cut = step >= 25 && step < 35; // a two-second cut
+            d.Step(0.2);
+        }
+        d.net->config.cut = false;
+        d.Step(6.0);
+
+        size_t differ = 0;
+        for (size_t i = 0; i < hostMission.values.size(); ++i)
+            differ += hostMission.values[i] != clientMission.values[i] ? 1 : 0;
+        const auto s = d.client.Mission()->Summarize(d.t);
+        CHECK_MSG(differ == 0 && s.contested == 0 && s.full, "seed %u: %zu keys differ, %zu contested, applied %llu, repaired %llu", seed, differ,
+            s.contested, static_cast<unsigned long long>(s.applied), static_cast<unsigned long long>(s.repairs));
+        // Nothing is applied that no change called for.
+        CHECK_MSG(s.applied <= causes, "seed %u: %llu applied for %llu changes", seed, static_cast<unsigned long long>(s.applied),
+            static_cast<unsigned long long>(causes));
+        totalApplied += s.applied;
+        totalRepairs += s.repairs;
+        dropped += d.net->dropped;
+    }
+    std::printf("    12 runs: %llu values applied, %llu repaired, %llu datagrams lost\n", static_cast<unsigned long long>(totalApplied),
+        static_cast<unsigned long long>(totalRepairs), static_cast<unsigned long long>(dropped));
+    CHECK(totalApplied > 100 && totalRepairs > 0 && dropped > 0);
+}
+
+// The apply test's replay (docs/sync-design.md): the test bot, as the host, plays a recording of a
+// mission into a guest that loaded the same mission fresh. Over a lossy network the guest ends with
+// the recording's last values, applying about one value per recorded change.
+TEST(Session_AReplayedRecordingReachesTheGuest) {
+    using recording::Recorder;
+    std::vector<catalogue::BrickDigest> bricks;
+    std::vector<MissionCatalogueEntry> entries;
+    std::vector<catalogue::Entry> digest;
+    std::vector<state::Value> first;
+    for (uint64_t k = 0; k < 60; ++k) {
+        const auto kind = k % 4 == 0 ? state::Value::Kind::Int : state::Value::Kind::Bool;
+        entries.push_back({ 0x9000 + k, 0, kind });
+        digest.push_back({ 0x9000 + k, static_cast<uint8_t>(kind) });
+        first.push_back(kind == state::Value::Kind::Int ? state::Value::Int(0) : state::Value::Bool(false));
+    }
+    bricks.push_back({ 0xB21C, catalogue::Digest(digest) });
+
+    // Recorded: every half second for 20 s, some keys change.
+    Recorder rec;
+    std::string text = rec.Begin(bricks, entries);
+    std::vector<state::Value> values = first;
+    std::mt19937 rng(3);
+    for (int read = 0; read <= 40; ++read) {
+        if (read > 0)
+            for (int n = 0; n < 2; ++n) {
+                const size_t k = std::uniform_int_distribution<size_t>(0, values.size() - 1)(rng);
+                values[k] = values[k].kind == state::Value::Kind::Int ? state::Value::Int(values[k].i + 1) : state::Value::Bool(values[k].i == 0);
+            }
+        text += rec.Read(500.0 + read * 0.5, values);
+    }
+    std::istringstream in(text);
+    recording::Recording parsed;
+    std::string error;
+    REQUIRE(recording::Parse(in, parsed, error));
+    const uint64_t recordedChanges = rec.Changes() - entries.size();
+
+    struct Guest final : IMissionWorld {
+        std::vector<catalogue::BrickDigest> bricks;
+        std::vector<MissionCatalogueEntry> entries;
+        std::vector<state::Value> values;
+        bool MissionCatalogue(std::vector<catalogue::BrickDigest>& b, std::vector<MissionCatalogueEntry>& e) override { b = bricks; e = entries; return true; }
+        bool ReadMissionValues(std::vector<state::Value>& v) override { v = values; return true; }
+        ApplyOutcome ApplyMissionValue(size_t i, const state::Value& v, state::Value& back) override { values[i] = v; back = v; return ApplyOutcome::Applied; }
+    } guest;
+    guest.bricks = bricks;
+    guest.entries = entries;
+    guest.values = first; // a fresh load of the same mission
+
+    Duo d(4242);
+    d.net->config.loss = 0.15;
+    d.net->config.maxLatency = 0.12;
+    recording::ReplayWorld replay;
+    replay.Load(parsed);
+    MissionSync::Config full;
+    full.full = true;
+    d.host.SetMissionWorld(&replay, full);
+    d.client.SetMissionWorld(&guest, full);
+    d.HostLoads(c_Miami, 4);
+    d.Start();
+    d.ClientLoads(c_Miami, 4, 0.3f);
+    REQUIRE(d.StepUntilSynced(10.0));
+    d.Step(3.0);
+    CHECK(d.client.Mission()->Summarize(d.t).applied == 0); // the same as the fresh load: nothing to apply
+
+    replay.Play(d.t);
+    for (int i = 0; i < 260; ++i) { // 26 s
+        replay.Advance(d.t);
+        d.Step(0.1);
+    }
+    CHECK(replay.Played() == replay.Total());
+    size_t differ = 0;
+    for (size_t i = 0; i < values.size(); ++i)
+        differ += values[i] == guest.values[i] ? 0 : 1;
+    const auto s = d.client.Mission()->Summarize(d.t);
+    CHECK_MSG(differ == 0 && s.contested == 0, "%zu differ, %zu contested", differ, s.contested);
+    CHECK_MSG(s.applied > 0 && s.applied <= recordedChanges, "%llu applied for %llu recorded changes", static_cast<unsigned long long>(s.applied),
+        static_cast<unsigned long long>(recordedChanges));
+}
+
+// Acts through real sessions over a lossy network with a cut: every act is answered once, an accepted
+// one ran once on the host and once here, none runs on the host without an answer, and the values end
+// equal, also those the acts wrote in both games.
+TEST(Session_ActsAreAnsweredOnceOverALossyNetwork) {
+    struct ActMission final : IMissionWorld {
+        SameMission values;
+        bool host = false;
+        std::mt19937 rng { 1 };
+        std::vector<MissionAct> held;
+        std::map<uint64_t, int> performed, accepted, refused;
+        bool MissionCatalogue(std::vector<catalogue::BrickDigest>& b, std::vector<MissionCatalogueEntry>& e) override { return values.MissionCatalogue(b, e); }
+        bool ReadMissionValues(std::vector<state::Value>& v) override { return values.ReadMissionValues(v); }
+        ApplyOutcome ApplyMissionValue(size_t i, const state::Value& v, state::Value& back) override { return values.ApplyMissionValue(i, v, back); }
+        void TakeActs(std::vector<MissionAct>& a) override { a.swap(held); held.clear(); }
+        void Write(const MissionAct& a) { values.values[1 + 3 * (a.key % 100)] = state::Value::Int(static_cast<int64_t>(a.bits)); }
+        ActResult PerformAct(const MissionAct& a) override {
+            const auto roll = std::uniform_int_distribution<int>(0, 9)(rng);
+            if (roll == 0)
+                return ActResult::Later;
+            if (roll == 1)
+                return ActResult::Impossible;
+            ++performed[a.key];
+            Write(a);
+            return ActResult::Done;
+        }
+        void ResolveAct(const MissionAct& a, ActVerdict v) override {
+            const bool ok = v == ActVerdict::Done;
+            ++(ok ? accepted : refused)[a.key];
+            if (ok)
+                Write(a);
+        }
+    };
+    uint64_t total = 0, dropped = 0;
+    for (uint32_t seed = 1; seed <= 10; ++seed) {
+        Duo d(seed * 104729u);
+        d.net->config.loss = 0.2;
+        d.net->config.maxLatency = 0.15;
+        ActMission h, c;
+        h.host = true;
+        h.rng.seed(seed);
+        MissionSync::Config on;
+        on.full = on.acts = true;
+        d.host.SetMissionWorld(&h, on);
+        d.client.SetMissionWorld(&c, on);
+        d.HostLoads(c_Miami, 4);
+        d.Start();
+        d.ClientLoads(c_Miami, 4, 0.3f);
+        REQUIRE(d.StepUntilSynced(10.0));
+        d.Step(1.0);
+        std::mt19937 rng(seed);
+        uint64_t next = 1;
+        for (int step = 0; step < 50; ++step) {
+            if (std::uniform_int_distribution<int>(0, 1)(rng))
+                c.held.push_back({ next++, 7, 1, static_cast<uint32_t>(step + 1) });
+            d.net->config.cut = step >= 20 && step < 30;
+            d.Step(0.2);
+        }
+        d.net->config.cut = false;
+        d.Step(8.0);
+        const uint64_t asked = next - 1;
+        size_t wrong = 0;
+        for (uint64_t k = 1; k <= asked; ++k)
+            wrong += c.accepted[k] + c.refused[k] != 1 || h.performed[k] != c.accepted[k];
+        size_t differ = 0;
+        for (size_t i = 0; i < h.values.values.size(); ++i)
+            differ += h.values.values[i] != c.values.values[i];
+        CHECK_MSG(wrong == 0 && differ == 0, "seed %u: %zu of %llu acts wrong, %zu values differ", seed, wrong, static_cast<unsigned long long>(asked), differ);
+        total += asked;
+        dropped += d.net->dropped;
+    }
+    std::printf("    10 runs: %llu acts, %llu datagrams lost\n", static_cast<unsigned long long>(total), static_cast<unsigned long long>(dropped));
+    CHECK(total > 150 && dropped > 1000);
+}
+
+// However a session ends, both games get their mission back: the older way of sharing goes on, and an
+// act nobody will answer is dropped. The next session starts from there, with the switches off or on.
+TEST(Session_AnEndedSessionHandsTheMissionBack) {
+    struct Mission final : IMissionWorld {
+        SameMission values;
+        bool actsTaken = false;
+        size_t taken = 0;
+        std::vector<MissionAct> held;
+        int refused = 0;
+        bool MissionCatalogue(std::vector<catalogue::BrickDigest>& b, std::vector<MissionCatalogueEntry>& e) override { return values.MissionCatalogue(b, e); }
+        bool ReadMissionValues(std::vector<state::Value>& v) override { return values.ReadMissionValues(v); }
+        ApplyOutcome ApplyMissionValue(size_t i, const state::Value& v, state::Value& back) override { return values.ApplyMissionValue(i, v, back); }
+        void MissionSyncTakes(const std::vector<bool>& e, bool a) override {
+            taken = static_cast<size_t>(std::count(e.begin(), e.end(), true));
+            actsTaken = a;
+        }
+        void TakeActs(std::vector<MissionAct>& a) override { a.swap(held); held.clear(); }
+        ActResult PerformAct(const MissionAct&) override { return ActResult::Later; }
+        void ResolveAct(const MissionAct&, ActVerdict v) override { refused += v == ActVerdict::Ended; }
+    };
+    enum class End { GuestLeaves, HostLeaves, LinkLost, HostRemovesGuest };
+    for (const End end : { End::GuestLeaves, End::HostLeaves, End::LinkLost, End::HostRemovesGuest }) {
+        Duo d(77);
+        Mission h, c;
+        MissionSync::Config on;
+        on.full = on.acts = true;
+        d.host.SetMissionWorld(&h, on);
+        d.client.SetMissionWorld(&c, on);
+        d.HostLoads(c_Miami, 4);
+        d.Start();
+        d.ClientLoads(c_Miami, 4, 0.3f);
+        REQUIRE(d.StepUntilSynced(10.0));
+        d.Step(1.0);
+        REQUIRE(h.taken > 0 && c.taken > 0 && h.actsTaken && c.actsTaken);
+        c.held.push_back({ 1, 7, 1, 1 });
+        d.Step(0.5);
+        switch (end) {
+        case End::GuestLeaves: d.client.Leave("bye", d.t); break;
+        case End::HostLeaves: d.host.Leave("bye", d.t); break;
+        case End::HostRemovesGuest: d.host.KickPeer("out", d.t); break;
+        case End::LinkLost: d.net->config.cut = true; break;
+        }
+        d.Step(end == End::LinkLost ? 40.0 : 2.0);
+        CHECK_MSG(c.taken == 0 && !c.actsTaken, "end %d: the guest keeps %zu values taken", static_cast<int>(end), c.taken);
+        CHECK_MSG(h.taken == 0 && !h.actsTaken, "end %d: the host keeps %zu values taken", static_cast<int>(end), h.taken);
+        CHECK_MSG(c.refused == 1, "end %d: the open act was dropped %d times", static_cast<int>(end), c.refused);
+    }
 }

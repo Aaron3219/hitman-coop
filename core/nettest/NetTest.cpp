@@ -6,6 +6,7 @@
 //   HitmanCoop-NetTest.exe host [port]
 //   HitmanCoop-NetTest.exe join <address[:port]>
 //   HitmanCoop-NetTest.exe bot <address[:port]> [command file]   fake friend for in-game testing
+//   HitmanCoop-NetTest.exe hostbot [command file]                fake host the game joins, for testing the guest
 // A 6-character join code works wherever an address does; it goes through the co-op server.
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 
 #include <cctype>
 #include <deque>
+#include <fstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -27,6 +29,7 @@
 #include <timeapi.h>
 
 #include "../tests/FakeWorld.h"
+#include "coop/MissionRecording.h"
 #include "coop/RelaySocket.h"
 #ifdef COOP_DRAG_REPLAY
 #include "DragReplay.h"
@@ -364,6 +367,23 @@ int Run(bool p_Host, const std::string& p_Address, uint16_t p_Port) {
     return s_Ok ? 0 : 1;
 }
 
+// The bot as a guest has no mission of its own; it only acts, when told to ("act").
+struct BotActs final : IMissionWorld {
+    std::vector<MissionAct> held;
+    bool MissionCatalogue(std::vector<catalogue::BrickDigest>&, std::vector<MissionCatalogueEntry>&) override { return false; }
+    bool ReadMissionValues(std::vector<state::Value>&) override { return false; }
+    void TakeActs(std::vector<MissionAct>& p_Acts) override {
+        p_Acts.swap(held);
+        held.clear();
+    }
+    void ResolveAct(const MissionAct& p_Act, ActVerdict p_Verdict) override {
+        constexpr const char* c_What[] = { "the host accepted it", "the host refused it (not possible there)", "the host refused it (busy)", "not sent, too many wait for an answer",
+            "the run ended before an answer" };
+        std::printf("Act %016llx pin %u: %s.\n", static_cast<unsigned long long>(p_Act.key), p_Act.pin, c_What[static_cast<size_t>(p_Verdict)]);
+        std::fflush(stdout);
+    }
+};
+
 // Bot: a stand-in friend for testing the mod in the real game without a second PC. It joins
 // the host, follows the host's mission, walks circles around the host's 47 wearing the host's
 // disguise, mirrors the host's NPCs, and logs everything the host sends.
@@ -392,6 +412,8 @@ int Run(bool p_Host, const std::string& p_Address, uint16_t p_Port) {
 //   npcs           say how many it runs, and the last sync check
 //   worldevent <name> [text]  an event of the host's mission (Coop_Voice, Coop_Pin...), sent only
 //                  in sync, as the mod sends them; the host's are printed as "Host world event"
+//   act <key> <pin> [kind bits]  an act of the bot's player, for the host to answer (key in hex, pin as
+//                  a number; both games' [sync] full and acts have to be on)
 //   quit   leave the session
 int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     std::string s_Error;
@@ -408,6 +430,15 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     s_Config.playerName = "Test bot";
     s_Config.gameVersion = "";   // not a game: no version warning on either side
     Session s_Session(s_World, s_Config);
+    // Mission sync as a listener: no mission of its own, so it asks the host for every value and
+    // reports how many arrived.
+    MissionSync::Config s_Mission;
+    s_Mission.shadow = true;
+    s_Mission.listener = true;
+    s_Mission.full = true; // only where the game has its switches on too
+    s_Mission.acts = true;
+    BotActs s_Acts;
+    s_Session.SetMissionWorld(&s_Acts, s_Mission);
     s_Session.Join(std::move(s_Link.socket), s_HostEp, Now());
 
     auto Log = [](const char* p_Fmt, auto... p_Args) {
@@ -712,6 +743,15 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
             s_Session.SendMissionEvent(s_Name, s_Text);
             Log("Sent event %s '%s'.", s_Name.c_str(), s_Text.c_str());
         }
+        else if (p_Command.rfind("act ", 0) == 0) {
+            // act <key hex> <pin name's crc or number> [kind bits]: an act of the bot's player, for the host to answer.
+            unsigned long long s_Key = 0;
+            unsigned s_Pin = 0, s_Kind = 0, s_Bits = 0;
+            if (sscanf_s(p_Command.c_str() + 4, "%llx %u %u %u", &s_Key, &s_Pin, &s_Kind, &s_Bits) >= 2) {
+                s_Acts.held.push_back({ s_Key, s_Pin, static_cast<uint8_t>(s_Kind), s_Bits });
+                Log("Act %016llx pin %u (%s).", s_Key, s_Pin, s_Session.Mission() && s_Session.Mission()->Acts() ? "acts are on" : "acts are NOT on: not sent");
+            }
+        }
         else if (p_Command.rfind("worldevent ", 0) == 0) {
             // worldevent <name> [text]: tied to the host's current mission, so the host takes it only in sync.
             const std::string s_Rest = p_Command.substr(11);
@@ -847,16 +887,19 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
             FILE* s_File = nullptr;
 
             if (fopen_s(&s_File, p_CommandFile.c_str(), "r") == 0 && s_File) {
+                // Every line, in one go: commands that belong together reach the game in one step.
+                std::vector<std::string> s_Commands;
                 char s_Text[512] {};
-                const bool s_Got = std::fgets(s_Text, sizeof(s_Text), s_File) != nullptr;
+                while (std::fgets(s_Text, sizeof(s_Text), s_File))
+                    s_Commands.emplace_back(s_Text);
                 std::fclose(s_File);
                 std::remove(p_CommandFile.c_str());
 
-                if (s_Got) {
-                    std::string s_Cmd(s_Text);
+                for (auto& s_Cmd : s_Commands) {
                     while (!s_Cmd.empty() && std::isspace(static_cast<unsigned char>(s_Cmd.back())))
                         s_Cmd.pop_back();
-                    Command(s_Cmd);
+                    if (!s_Cmd.empty())
+                        Command(s_Cmd);
                 }
             }
         }
@@ -1256,6 +1299,299 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     return 0;
 }
 
+// The host bot's socket: for a while it drops every datagram both ways, as a network that stops
+// carrying them, while the socket underneath is still read so a relay keeps its registration.
+class DroppingSocket final : public IDatagramSocket {
+public:
+    explicit DroppingSocket(std::unique_ptr<IDatagramSocket> p_Inner) : m_Inner(std::move(p_Inner)) {}
+
+    void DropUntil(double p_Until) { m_DropUntil = p_Until; }
+    bool Dropping() const { return Now() < m_DropUntil; }
+
+    bool SendTo(const Endpoint& p_To, const uint8_t* p_Data, size_t p_Size) override {
+        return Dropping() || m_Inner->SendTo(p_To, p_Data, p_Size);
+    }
+
+    int RecvFrom(Endpoint& p_From, uint8_t* p_Buffer, size_t p_Capacity) override {
+        while (true) {
+            const int s_Size = m_Inner->RecvFrom(p_From, p_Buffer, p_Capacity);
+            if (s_Size < 0 || !Dropping())
+                return s_Size;
+        }
+    }
+
+private:
+    std::unique_ptr<IDatagramSocket> m_Inner;
+    double m_DropUntil = 0.0;
+};
+
+// Host bot: a stand-in host for testing the mod in the real game as the guest, without a second PC.
+// It hosts, takes over the mission the guest says it is in (no mission redirect needed), and has no
+// NPCs and no mission state of its own: every NPC stays on the guest's own AI, and the guest's
+// story requests go unanswered, unless it replays a recorded mission. What it tests is the guest's
+// side of the session: joining, the host stalling, reloading and leaving, and taking the host's
+// mission values. Commands, typed as keys or written as a line to the command file:
+//   orbit          walk circles around the guest's 47 (the default)   stand  stay put
+//   at <x> <y> <z> stand at that world position
+//   stall <s>      stop running the session for that many seconds, as a frozen host (a relay
+//                  loses its registration too, as it would for a frozen game)
+//   drop <s>       drop all traffic both ways for that many seconds, the session still running
+//   reload         load the mission again (a new epoch), as a host that restarted it
+//   replay load <file>   a mission recorded in the game ("missionrec start") as this host's own; its
+//                  values go to a guest with [sync] full on
+//   replay play | pause   let it run on, or stop where it is
+//   replay accept | refuse   how the guest's actions are answered while it replays
+//   chat <text>    send a chat line                                    status  print the session state
+//   quit           leave the session (the guest is told the host left)
+int RunHostBot(const std::string& p_CommandFile) {
+    std::string s_Error;
+    Link s_Link;
+
+    if (!OpenHost(0, s_Link, s_Error)) {
+        std::printf("Can't start the host bot: %s\n", s_Error.c_str());
+        return 2;
+    }
+
+    FakeWorld s_World("hostbot");
+    SessionConfig s_Config;
+    s_Config.playerName = "Test host bot";
+    s_Config.gameVersion = "";   // not a game: no version warning on either side
+    Session s_Session(s_World, s_Config);
+    // Without a recording ("replay load") it has no mission state to send.
+    recording::ReplayWorld s_Replay;
+    MissionSync::Config s_Full;
+    s_Full.listener = true;
+    s_Full.full = true;
+    s_Full.acts = true;
+    s_Session.SetMissionWorld(&s_Replay, s_Full);
+    // A placeholder until the guest says where it is; then the bot loads that mission.
+    s_World.LoadScene(c_TestScene, 0, 0.f);
+    auto s_Dropping = std::make_unique<DroppingSocket>(std::move(s_Link.socket));
+    DroppingSocket* const s_Drop = s_Dropping.get(); // the session owns it, and outlives every use here
+    s_Session.Host(std::move(s_Dropping));
+
+    auto Log = [](const char* p_Fmt, auto... p_Args) {
+        std::printf("[%8.2f] ", Now());
+        std::printf(p_Fmt, p_Args...);
+        std::printf("\n");
+        std::fflush(stdout); // read live by test scripts
+    };
+
+    Log("Host bot started. Keys: S stand, O orbit, R reload, Q quit.");
+
+    bool s_Orbit = true;
+    bool s_At = false;
+    Vec3 s_AtPos {};
+    bool s_Quit = false;
+    double s_StallUntil = 0.0;
+    double s_Last = Now();
+    double s_NextReport = 0.0;
+    float s_Angle = 0.f;
+    bool s_WasConnected = false;
+    bool s_WasSynced = false;
+    size_t s_LogSeen = 0;
+
+    const auto Reload = [&](const SceneDesc& p_Scene, const char* p_Why) {
+        s_World.LoadScene(p_Scene, 0, 0.f);
+        s_Session.OnLocalSceneLoaded();
+        Log("Loaded '%s' (%s).", p_Scene.codename.c_str(), p_Why);
+    };
+
+    auto Command = [&](const std::string& p_Command) {
+        if (p_Command == "stand") {
+            s_Orbit = false;
+            s_At = false;
+            Log("Standing still.");
+        }
+        else if (p_Command == "orbit") {
+            s_Orbit = true;
+            s_At = false;
+            Log("Walking circles around the guest's 47.");
+        }
+        else if (p_Command.starts_with("at ")) {
+            float x = 0.f, y = 0.f, z = 0.f;
+            if (sscanf_s(p_Command.c_str() + 3, "%f %f %f", &x, &y, &z) == 3) {
+                s_At = true;
+                s_Orbit = false;
+                s_AtPos = { x, y, z };
+                Log("Standing at (%.1f, %.1f, %.1f).", x, y, z);
+            }
+        }
+        else if (p_Command.starts_with("stall")) {
+            const double s_Seconds = p_Command.size() > 6 ? std::max(0.0, std::atof(p_Command.c_str() + 6)) : 5.0;
+            s_StallUntil = Now() + s_Seconds;
+            Log("Stalling for %.1f s (the session is not run, nothing is sent or read).", s_Seconds);
+        }
+        else if (p_Command.starts_with("drop")) {
+            const double s_Seconds = p_Command.size() > 5 ? std::max(0.0, std::atof(p_Command.c_str() + 5)) : 5.0;
+            s_Drop->DropUntil(Now() + s_Seconds);
+            Log("Dropping all traffic for %.1f s (the session keeps running).", s_Seconds);
+        }
+        else if (p_Command == "reload") {
+            if (s_World.inScene)
+                Reload(s_World.CurrentScene(), "reload");
+        }
+        else if (p_Command.starts_with("chat ")) {
+            s_Session.SendChat(p_Command.substr(5));
+            Log("Chat sent.");
+        }
+        else if (p_Command.starts_with("replay ")) {
+            const std::string s_Arg = p_Command.substr(7);
+            if (s_Arg.starts_with("load ")) {
+                std::ifstream s_In(s_Arg.substr(5));
+                recording::Recording s_Rec;
+                std::string s_Error;
+                if (!s_In)
+                    Log("Can't open the recording '%s'.", s_Arg.substr(5).c_str());
+                else if (!recording::Parse(s_In, s_Rec, s_Error))
+                    Log("Not a recording: %s.", s_Error.c_str());
+                else {
+                    const size_t s_Bricks = s_Rec.bricks.size(), s_Keys = s_Rec.entries.size();
+                    s_Replay.Load(std::move(s_Rec));
+                    Log("Recording loaded: %zu keys in %zu bricks, %zu values over %.1f s.", s_Keys, s_Bricks, s_Replay.Total(), s_Replay.Length());
+                }
+            }
+            else if (s_Arg == "play") {
+                s_Replay.Play(Now());
+                Log("Replay playing from %.1f s.", s_Replay.Position(Now()));
+            }
+            else if (s_Arg == "accept" || s_Arg == "refuse") {
+                s_Replay.acceptActs = s_Arg == "accept";
+                Log("The guest's acts are %s.", s_Replay.acceptActs ? "accepted" : "refused");
+            }
+            else if (s_Arg == "pause") {
+                s_Replay.Pause(Now());
+                Log("Replay paused at %.1f s.", s_Replay.Position(Now()));
+            }
+            else {
+                const auto* s_Mission = s_Session.Mission();
+                Log("Replay at %.1f of %.1f s, %zu of %zu values played; mission sync %s.", s_Replay.Position(Now()), s_Replay.Length(),
+                    s_Replay.Played(), s_Replay.Total(), s_Mission && s_Mission->Full() ? "on" : "not on");
+            }
+        }
+        else if (p_Command == "status") {
+            const SessionStatus s_Status = s_Session.Status();
+            Log("state %d, %s, peer '%s', scene '%s', ping %.0f ms", static_cast<int>(s_Status.state),
+                s_Session.Synced() ? "synced" : "not synced", s_Status.peerName.c_str(), s_World.CurrentScene().codename.c_str(),
+                s_Status.stats.rttMs);
+        }
+        else if (p_Command == "quit") {
+            s_Quit = true;
+        }
+        else if (!p_Command.empty()) {
+            Log("Unknown command '%s'.", p_Command.c_str());
+        }
+    };
+
+    while (!s_Quit) {
+        const double s_Now = Now();
+        const float s_Dt = static_cast<float>(s_Now - s_Last);
+        s_Last = s_Now;
+
+        while (_kbhit()) {
+            switch (std::tolower(_getch())) {
+            case 's': Command("stand"); break;
+            case 'o': Command("orbit"); break;
+            case 'r': Command("reload"); break;
+            case 'q': Command("quit"); break;
+            default: break;
+            }
+        }
+
+        if (!p_CommandFile.empty()) {
+            FILE* s_File = nullptr;
+
+            if (fopen_s(&s_File, p_CommandFile.c_str(), "r") == 0 && s_File) {
+                // Every line, in one go: commands that belong together reach the game in one step.
+                std::vector<std::string> s_Commands;
+                char s_Text[512] {};
+                while (std::fgets(s_Text, sizeof(s_Text), s_File))
+                    s_Commands.emplace_back(s_Text);
+                std::fclose(s_File);
+                std::remove(p_CommandFile.c_str());
+
+                for (auto& s_Cmd : s_Commands) {
+                    while (!s_Cmd.empty() && std::isspace(static_cast<unsigned char>(s_Cmd.back())))
+                        s_Cmd.pop_back();
+                    if (!s_Cmd.empty())
+                        Command(s_Cmd);
+                }
+            }
+        }
+
+        if (s_Now < s_StallUntil) {
+            ShortSleep(4);
+            continue;
+        }
+
+        // Our 47 stays near the guest's.
+        if (s_At) {
+            s_World.player.pos = s_AtPos;
+        }
+        else if (s_Orbit && s_World.remoteShown) {
+            s_Angle += s_Dt * 0.5f;
+            const Vec3 s_Center = s_World.remoteXf.pos;
+            s_World.player.pos = { s_Center.x + 3.f * std::cos(s_Angle), s_Center.y + 3.f * std::sin(s_Angle), s_Center.z };
+        }
+
+        s_Replay.Advance(s_Now);
+        s_Session.Tick(s_Now, s_Dt);
+        for (const auto& s_Act : s_Replay.performed)
+            Log("The guest's act %016llx pin %u kind %u bits %u: %s.", static_cast<unsigned long long>(s_Act.key), s_Act.pin, s_Act.kind, s_Act.bits,
+                s_Replay.acceptActs ? "accepted" : "refused");
+        s_Replay.performed.clear();
+        PrintNotes(s_World);
+
+        for (; s_LogSeen < s_World.logLines.size(); ++s_LogSeen)
+            std::printf("log: %s\n", s_World.logLines[s_LogSeen].c_str());
+        if (s_World.logLines.size() > 3000) {
+            s_World.logLines.clear();
+            s_LogSeen = 0;
+        }
+
+        WatchRelay(s_Link, true);
+
+        const SessionStatus s_Status = s_Session.Status();
+        const bool s_Connected = s_Status.state == SessionState::Connected;
+
+        if (s_Connected != s_WasConnected) {
+            s_WasConnected = s_Connected;
+            if (s_Connected)
+                Log("Guest '%s' connected from %s.", s_Status.peerName.c_str(), s_Status.peerAddress.c_str());
+            else
+                Log("Guest gone (%s); waiting for one.", s_Status.message.c_str());
+        }
+
+        // The guest is in a mission other than ours: take it over.
+        if (s_Connected && !s_Status.peerScene.Empty() && !s_Status.peerScene.SameAs(s_World.CurrentScene()))
+            Reload(s_Status.peerScene, "the guest's mission");
+
+        if (s_Session.Synced() != s_WasSynced) {
+            s_WasSynced = s_Session.Synced();
+            Log(s_WasSynced ? "In sync with the guest." : "Out of sync.");
+        }
+
+        if (s_Now >= s_NextReport && s_Connected) {
+            s_NextReport = s_Now + 10.0;
+            Log("%s, ping %.0f ms, sent %llu, received %llu, resent %llu", s_Session.Synced() ? "synced" : "not synced",
+                s_Status.stats.rttMs, static_cast<unsigned long long>(s_Status.stats.packetsSent),
+                static_cast<unsigned long long>(s_Status.stats.packetsReceived), static_cast<unsigned long long>(s_Status.stats.resends));
+        }
+
+        ShortSleep(4);
+    }
+
+    s_Session.Leave("Host bot stopped", Now());
+
+    for (int i = 0; i < 10; ++i) {
+        s_Session.Tick(Now(), 0.016f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+
+    Log("Host bot stopped.");
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1340,8 +1676,12 @@ int main(int argc, char** argv) {
     else if (s_Mode == "bot" && !s_Arg.empty()) {
         s_Result = RunBot(s_Arg, s_Args.size() > 2 ? s_Args[2] : "");
     }
+    else if (s_Mode == "hostbot") {
+        s_Result = RunHostBot(s_Arg);
+    }
     else {
         std::printf("Usage: HitmanCoop-NetTest host [port] | join <code or address[:port]> | bot <code or address[:port]> [command file]\n"
+                    "       | hostbot [command file]\n"
                     "       add --relay host[:port] to use a different co-op server, or --relay none\n");
     }
 

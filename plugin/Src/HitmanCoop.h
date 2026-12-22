@@ -23,6 +23,7 @@ class ZTemplateEntityFactory;
 #include "TestChannel.h"
 #include "Updater.h"
 #include "coop/GameEvents.h"
+#include "coop/MissionRecording.h"
 #include "coop/RelaySocket.h"
 #include "coop/Session.h"
 
@@ -362,6 +363,11 @@ private:
     char m_ChatBuffer[coop::kMaxChatLen] = "";
 
     TestChannel m_Test;
+    // Test channel: the mission's state recorded every half second ("missionrec"), for the apply test.
+    std::unique_ptr<coop::recording::Recorder> m_Recorder;
+    std::ofstream m_RecordFile;
+    double m_NextRecord = 0.0;
+    void RecordMission(double p_Now);
 
     // Updating by itself (see Updater). What's new in the version just updated to is shown for a
     // while from the first frame drawn, and in About.

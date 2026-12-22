@@ -1,3 +1,4 @@
+#include "ActNotice.h"
 #include "MissionGraph.h"
 #include "MissionPresence.h"
 #include "TestFramework.h"
@@ -6,6 +7,8 @@
 
 #include <chrono>
 #include <functional>
+#include <set>
+#include <string>
 #include <thread>
 
 using namespace WorldScript;
@@ -735,6 +738,8 @@ TEST(Script_GuestDefersOnlyMissionOutputsAndCanApplyTheApprovalOnce) {
         CommitReplay(s_Pending[0]);
     }
     CHECK(PrepareReplay(s_Pending[0], s_Name, s_Pin) == Replay::Skip);
+    // An act the host has answered runs, however soon after the one before.
+    CHECK(PrepareReplay(s_Pending[0], s_Name, s_Pin, true) == Replay::Output);
     EnableTalks(true, false);
     CHECK(!RequestAction(&a, PinId("Completed"), Value_None, 0));
     Clear();
@@ -856,6 +861,33 @@ TEST(Script_StoryDoesNotReturnToTheStaffAfterTheEscort) {
     CommitReplay(s_Flag);
     CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Skip);
     Clear();
+}
+
+// The guest reached a milestone, and the host did not take it: reached again, it is asked for again. It
+// was a repeat for the rest of the mission before, and only the host could still reach it.
+TEST(Script_AMilestoneTheHostDidNotTakeIsToldWhenReachedAgain) {
+    int s_Flag;
+    SetWatched({ { .object = &s_Flag, .key = 3, .shared = true, .source = Source::ProgressFlag } });
+    const auto s_Reach = [&] {
+        OnPin(&s_Flag, PinId("OnTrue"), Value_None, 0, nullptr, false);
+        std::vector<Fired> s_Told;
+        Take(s_Told);
+        return s_Told.size();
+    };
+    CHECK(s_Reach() == 1);
+    CHECK(s_Reach() == 0); // a repeat
+    Undone({ 3, PinId("OnTrue") });
+    CHECK(s_Reach() == 1);
+    Undone({ 4, PinId("OnTrue") }); // never seen: nothing to take back
+    Clear();
+}
+
+TEST(ActNotice_EveryReasonHasItsWords) {
+    using coop::ActVerdict;
+    std::set<std::string> s_Texts;
+    for (const auto v : { ActVerdict::Impossible, ActVerdict::Busy, ActVerdict::TooMany, ActVerdict::Ended })
+        s_Texts.insert(ActNotice(v));
+    CHECK(s_Texts.size() == 4 && !s_Texts.contains(""));
 }
 
 // A partner's line ends in this game's scene too. Mission state hangs off line ends: in Dartmoor,

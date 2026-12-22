@@ -811,6 +811,12 @@ void WorldScript::Unsent(const Fired& p_Fired) {
     g_Held.push_back({ p_Fired, s_Key->second, s_Entry.source == Source::Narrator, s_Now });
 }
 
+void WorldScript::Undone(const Fired& p_Fired) {
+    std::lock_guard s_Lock(g_FiredMutex);
+    if (const auto s_Seen = g_PinSeen.find(QuietKey(p_Fired.key, p_Fired.pin)); s_Seen != g_PinSeen.end())
+        s_Seen->second.applied = 0;
+}
+
 void WorldScript::TellHeld() {
     std::lock_guard s_Lock(g_FiredMutex);
     if (g_Held.empty())
@@ -859,7 +865,7 @@ bool WorldScript::IsVoice(const Fired& p_Fired) {
         IsMilestone(s_Watch.source, p_Fired.pin) && HasReplayPayload(s_Watch.source, p_Fired);
 }
 
-WorldScript::Replay WorldScript::PrepareReplay(const Fired& p_Fired, std::string& p_Name, uint32_t& p_TargetPin) {
+WorldScript::Replay WorldScript::PrepareReplay(const Fired& p_Fired, std::string& p_Name, uint32_t& p_TargetPin, bool p_Answered) {
     std::shared_lock s_WatchLock(g_Mutex);
     const auto s_It = g_ByKey.find(p_Fired.key);
 
@@ -892,7 +898,7 @@ WorldScript::Replay WorldScript::PrepareReplay(const Fired& p_Fired, std::string
         }
 
         const auto s_Seen = g_PinSeen.find(QuietKey(p_Fired.key, p_Fired.pin));
-        if (s_Entry.source != Source::MissionValue && s_Seen != g_PinSeen.end()) {
+        if (!p_Answered && s_Entry.source != Source::MissionValue && s_Seen != g_PinSeen.end()) {
             const auto& s_Recent = s_Seen->second;
             if (s_Recent.applied && s_Recent.kind == p_Fired.kind && s_Recent.bits == p_Fired.bits &&
                 (PlaysOnce(s_Entry.source) || s_Now - s_Recent.applied < DuplicateWindow(s_Entry.source)))

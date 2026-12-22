@@ -1463,6 +1463,35 @@ static void RunReliableChaos(uint32_t p_Seed, uint16_t p_Seq, uint16_t p_RelId, 
         p.b.Stats().reliablePending);
 }
 
+// Mission sync goes by what is the tenth message here being the tenth there, whatever is lost on the
+// way. Unreliable messages of the same types do not count: they may never arrive.
+TEST(Connection_BothEndsCountTheSameMissionChanges) {
+    std::mt19937 s_Rng(5);
+    Connection a(Endpoint { 2, 2 }, 7), b(Endpoint { 1, 1 }, 7);
+    double t = 0.0;
+    uint32_t s_Taken = 0;
+    for (int i = 0; i < 400; ++i, t += 0.05) {
+        if (i < 200) {
+            a.SendReliable(i % 3 ? MsgType::MissionEvent : MsgType::Chat, { static_cast<uint8_t>(i) });
+            a.SendUnreliable(MsgType::Body, { 1 });
+        }
+        std::vector<std::vector<uint8_t>> s_AtoB, s_BtoA;
+        a.Flush(t, s_AtoB);
+        b.Flush(t, s_BtoA);
+        for (const auto& d : s_AtoB)
+            if (s_Rng() % 3)
+                b.Receive(d.data(), d.size(), t);
+        for (const auto& d : s_BtoA)
+            if (s_Rng() % 3)
+                a.Receive(d.data(), d.size(), t);
+        for (Message m; b.PopMessage(m);) {
+            s_Taken += m.type == MsgType::MissionEvent;
+            CHECK(b.MissionChangesReceived() == s_Taken);
+        }
+    }
+    CHECK(s_Taken == 133 && a.MissionChangesSent() == 133 && b.MissionChangesSent() == 0);
+}
+
 TEST(Connection_ReliableInOrderUnderChaos) {
     RunReliableChaos(1, 0, 0, 0.25, 3000);
 }

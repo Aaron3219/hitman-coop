@@ -2,6 +2,7 @@
 
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <unordered_set>
 
 #include "coop/BodyHandling.h"
+#include "coop/MissionWorld.h"
 #include "coop/Session.h"
 
 #include "FactoryLifetime.h"
@@ -25,6 +27,7 @@
 #include "MissionPresence.h"
 #include "SceneHold.h"
 #include "MissionGraph.h"
+#include "MissionValues.h"
 
 #include "Glacier/EntityFactory.h"
 #include "Glacier/Enums.h"
@@ -41,7 +44,7 @@ class IItemBase;
 
 // IGameWorld backed by the running game through ZHMModSDK. Game thread only,
 // except the toast list which the render thread reads under m_ToastMutex.
-class SdkWorld final : public coop::IGameWorld {
+class SdkWorld final : public coop::IGameWorld, public coop::IMissionWorld {
 public:
     // coop::IGameWorld
     bool IsInScene() const override { return m_InScene; }
@@ -316,7 +319,7 @@ public:
     std::string TakedownTest(int p_DamageEvent, int p_DeathBehavior);
     std::string DescribeNearestNpc() const;
     std::string DescribeVictim() const;
-    std::string KnockOutTest(uint32_t p_DeathType, uint32_t p_DeathContext);
+    std::string KnockOutTest(uint32_t p_DeathType, uint32_t p_DeathContext, uint64_t p_Npc = 0);
     // Test channel: the stand-in copies the local 47's skeleton pose every frame.
     void SetMirror(bool p_On) { m_Mirror = p_On; m_PoseIdentity = false; }
     // Test: the partner's victim (the bot echoing our own takedown) is played by the nearest other
@@ -347,6 +350,17 @@ public:
     };
     std::unordered_map<uint64_t, Door> m_Doors;
     bool m_DoorsFound = false;
+    MissionValues m_MissionValues;
+    // Values and states only one player's game means (the mission scan's private prefabs: a hero or
+    // camera sequence's own, the shoe prints; where 47 sits or stands): not mission state.
+    std::unordered_set<const void*> m_PrivateObjects;
+    // While mission sync runs (MissionSyncTakes): the values it keeps equal, by entity, and the guest's
+    // actions waiting to go as acts.
+    std::unordered_set<const void*> m_StreamedObjects;
+    bool m_ActsNumbered = false;
+    std::vector<coop::MissionAct> m_HeldActs;
+    double m_NextRefusalNotice = 0.0;
+    void ProposeAction(const WorldScript::Fired& p_Fired);
     double m_DoorsSearchAt = 0.0;
     void FindDoors();
     // Called on the resource loader thread before the factory discards the blueprint.
@@ -687,6 +701,15 @@ public:
         bool reported = false;
     } m_Footprints;
     void UpdateFootprints(float p_FeetZ);
+    // Why a pin is replayed here. Each has its own rules: what counts as a repeat, which game may do
+    // it, and who is told.
+    enum class PinFrom {
+        Partner,  // it happened in the partner's game
+        Snapshot, // it had happened before this game joined: only what can be restored
+        Request,  // host: the guest's game asks for it (Coop_ActionRequest)
+        Act,      // host: the same as an act of mission sync, which answers it
+        Answer,   // guest: the host did our act, and now it happens here
+    };
     struct PendingMissionAction {
         double until = 0.0;
         double retryAt = 0.0;
@@ -694,8 +717,7 @@ public:
         std::string questItem;
         uint64_t questSpawner = 0;
         bool requested = false;
-        bool restoring = false;
-        bool actionRequest = false;
+        PinFrom from = PinFrom::Partner;
     };
     std::deque<PendingMissionAction> m_PendingMissionActions;
     struct PendingVoice {
@@ -719,8 +741,22 @@ public:
     void CompletePeerQuestPickup(const PendingMissionAction& p_Action);
     bool ApplyPeerQuestItem(PendingMissionAction& p_Action);
     void UpdateScriptSync();
-    bool ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, bool p_Restoring = false, std::optional<uint64_t> p_VoiceSpeaker = std::nullopt,
-        bool p_ActionRequest = false);
+    // What became of a pin the partner's game told us of.
+    enum class PinReplay {
+        NotYet,   // not possible yet: to be tried again
+        NotForUs, // nothing to do here: not shared, a repeat, or this game does it itself
+        AlreadySo, // an act's milestone this game has reached too
+        Refused,  // signalled, and the game threw it out
+        Ran,
+    };
+    // Not to be tried again. One the game threw out is, unless it is an act: what ran of its wiring
+    // does not run a second time.
+    static bool Settled(PinReplay p_Result, PinFrom p_From) {
+        return p_Result == PinReplay::NotForUs || p_Result == PinReplay::AlreadySo || p_Result == PinReplay::Ran ||
+            (p_Result == PinReplay::Refused && (p_From == PinFrom::Act || p_From == PinFrom::Answer));
+    }
+    // p_VoiceSpeaker: the pin is a voice line's, spoken by this NPC (0: the line's own speaker).
+    PinReplay ApplyPeerScriptPin(const WorldScript::Fired& p_Pin, PinFrom p_From, std::optional<uint64_t> p_VoiceSpeaker = std::nullopt);
     void QueuePeerMissionAction(const std::string& p_Name, const std::string& p_Data, bool p_Restoring);
     void UpdatePeerVoices();
     void UpdatePeerMissionActions();
@@ -769,6 +805,25 @@ public:
     std::string ScriptTest(const std::string& p_Arg);
     // Test channel: look at and poke one placed mission entity (see ProbeTest in SdkWorld.cpp).
     std::string ProbeTest(const std::string& p_Arg);
+    // Test channel: the loaded mission's value and state types, with one example of each.
+    std::string DescribeMissionValueTypes() const;
+
+    // Mission sync (coop::IMissionWorld), over m_MissionValues.
+    bool MissionCatalogue(std::vector<coop::catalogue::BrickDigest>& p_Bricks, std::vector<coop::MissionCatalogueEntry>& p_Entries) override;
+    bool ReadMissionValues(std::vector<coop::state::Value>& p_Values) override;
+    coop::ApplyOutcome ApplyMissionValue(size_t p_Entry, const coop::state::Value& p_Value, coop::state::Value& p_ReadBack) override;
+    // Mission sync takes over what it keeps equal: the older value sharing (Coop_StoryState) leaves
+    // those alone, and a guest's actions go as acts instead of Coop_ActionRequest.
+    void MissionSyncTakes(const std::vector<bool>& p_Entries, bool p_Acts) override;
+    void TakeActs(std::vector<coop::MissionAct>& p_Acts) override;
+    bool CarryingOut() override { return !m_PendingMissionActions.empty() || !m_PendingPresence.empty(); }
+    coop::ActResult PerformAct(const coop::MissionAct& p_Act) override;
+    void ResolveAct(const coop::MissionAct& p_Act, coop::ActVerdict p_Verdict) override;
+
+    // Test channel: how the host's values were applied.
+    std::string DescribeApplies() const { return m_MissionValues.DescribeApplies(); }
+    // Test channel: every value shared by the older way: its key, kind, class, value, and whether mission sync has it.
+    std::string DescribeSharedValues() const;
     std::string PinTest(const std::string& p_Arg);
     std::string GotoTest(const std::string& p_Arg);
     std::string PickupTest(const std::string& p_Arg);

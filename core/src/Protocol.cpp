@@ -39,6 +39,11 @@ const char* MsgTypeName(MsgType p_Type) {
         case MsgType::NpcClaim: return "NpcClaim";
         case MsgType::Body: return "Body";
         case MsgType::WorldStateEvent: return "WorldStateEvent";
+        case MsgType::CatalogueDigest: return "CatalogueDigest";
+        case MsgType::MissionState: return "MissionState";
+        case MsgType::MissionCheckpoint: return "MissionCheckpoint";
+        case MsgType::MissionRequest: return "MissionRequest";
+        case MsgType::MissionAnswer: return "MissionAnswer";
         case MsgType::Pose: return "Pose";
         case MsgType::VictimPose: return "VictimPose";
         default: return "Unknown";

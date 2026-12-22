@@ -10,7 +10,7 @@ namespace coop::npcs {
 //   contact    the host's 47 is on it (a fight, a choke, a takedown): the host's
 //   chase      it is after the client's 47 (an arrest, say): the client's, wherever the players stand
 //   story      a story scene with it runs in one game: that game's (who runs the scene; today worked
-//              out from Talk To grants and scene claims, from step 3 the scene table's runner)
+//              out from Talk To grants and scene claims, later the scene table's runner)
 //   busy       alert, searching, investigating: it stays where it is, its search goes on there
 //   hold       it changed hands a moment ago: it stays a while
 //   talk       a story Talk To prompt is on it and a player is near: the nearer player's

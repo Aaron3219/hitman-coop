@@ -27,6 +27,7 @@ bool Connection::SendReliable(MsgType p_Type, std::vector<uint8_t> p_Payload) {
     }
 
     m_PendingReliable.push_back({ m_NextReliableId++, p_Type, std::move(p_Payload) });
+    m_MissionChangesSent += ChangesMission(p_Type);
     return true;
 }
 
@@ -409,11 +410,11 @@ void Connection::DeliverReliable(uint16_t p_Id, MsgType p_Type, std::vector<uint
         return;
 
     if (s_Ahead > 0) {
-        m_ReliableBuffer.try_emplace(p_Id, Message { p_Type, std::move(p_Payload) });
+        m_ReliableBuffer.try_emplace(p_Id, Message { p_Type, std::move(p_Payload), false, true });
         return;
     }
 
-    m_Inbox.push_back({ p_Type, std::move(p_Payload) });
+    m_Inbox.push_back({ p_Type, std::move(p_Payload), false, true });
     ++m_NextExpectedReliable;
 
     for (auto s_It = m_ReliableBuffer.find(m_NextExpectedReliable); s_It != m_ReliableBuffer.end();
@@ -430,6 +431,7 @@ bool Connection::PopMessage(Message& p_Out) {
 
     p_Out = std::move(m_Inbox.front());
     m_Inbox.pop_front();
+    m_MissionChangesReceived += p_Out.reliable && ChangesMission(p_Out.type);
     return true;
 }
 

@@ -7,6 +7,9 @@
 #include <vector>
 
 #include "Bytes.h"
+#include "Catalogue.h"
+#include "MissionAct.h"
+#include "StateStream.h"
 #include "Math.h"
 
 namespace coop {
@@ -38,7 +41,7 @@ namespace coop {
 // 46: name-based conversations and shared NPC authority with local dragging,
 //     release poses and support for the extended drag contact format.
 // 47: host grants Talk To activations and publishes mission controller state.
-constexpr uint32_t kProtocolVersion = 47;
+constexpr uint32_t kProtocolVersion = 52; // (50 was another branch's)
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -83,8 +86,29 @@ enum class MsgType : uint8_t {
     NpcClaim,
     Body,
     WorldStateEvent,
+    CatalogueDigest,
+    MissionState,
+    MissionCheckpoint,
+    MissionRequest,
+    MissionAnswer,
     Count,
 };
+
+// Messages that can change the mission in the game that gets them: its script, its items, who is
+// alive. The guest's own changes are kept until the host has applied those the guest had sent
+// (StateStream.h). Presentation and driving (poses, outfits, claims) are not among them.
+constexpr bool ChangesMission(MsgType p_Type) {
+    switch (p_Type) {
+    case MsgType::MissionEvent:
+    case MsgType::MissionRequest:
+    case MsgType::Item:
+    case MsgType::Body:
+    case MsgType::NpcKillRequest:
+    case MsgType::NpcKnockedOut:
+    case MsgType::NpcDied: return true;
+    default: return false;
+    }
+}
 
 const char* MsgTypeName(MsgType p_Type);
 
@@ -520,6 +544,133 @@ struct MsgRestart {
 
 // A line of chat (or a quick message) from the sender's player. Reliable.
 constexpr size_t kMaxChatLen = 160;
+
+// Mission sync (docs/sync-design.md, 4.1 and 4.6). How a sync run begins: the guest says what it has
+// switched on, with its catalogue's digest per brick, and the host answers with its own. A brick is
+// synced only where both digests are the same; without bricks where there is nothing to sync.
+constexpr size_t kMaxDigestsPerMsg = 64;
+enum CatalogueFlags : uint8_t {
+    CatalogueFlag_Shadow = 1,   // this game's switch for comparing values: the guest's asks the host for them
+    CatalogueFlag_Listener = 2, // the test bot, which has every switch on for whatever the game wants: as
+                                // the guest it has no catalogue of its own and takes every brick
+    CatalogueFlag_Full = 4,     // this game's mission sync switch is on: both must be, to apply
+    CatalogueFlag_Acts = 8,     // and its switch for acts as requests (docs/sync-design.md, 4.5)
+};
+
+struct MsgCatalogueDigest {
+    uint32_t epoch = 0;
+    uint32_t run = 0;   // the guest's count of its runs in this session; the host's answer repeats it
+    uint8_t flags = 0;
+    uint8_t part = 0;
+    uint8_t parts = 1;
+    std::vector<catalogue::BrickDigest> bricks;
+
+    void Write(ByteWriter& w) const {
+        w.U32(epoch);
+        w.U32(run);
+        w.U8(flags);
+        w.U8(part);
+        w.U8(parts);
+        const size_t n = std::min(bricks.size(), kMaxDigestsPerMsg);
+        w.U8(static_cast<uint8_t>(n));
+        for (size_t i = 0; i < n; ++i) {
+            w.U64(bricks[i].brick);
+            w.U64(bricks[i].digest);
+        }
+    }
+    bool Read(ByteReader& r) {
+        uint8_t n = 0;
+        if (!r.U32(epoch) || !r.U32(run) || !r.U8(flags) || !r.U8(part) || !r.U8(parts) || !r.U8(n))
+            return false;
+        if (n > kMaxDigestsPerMsg || parts == 0 || part >= parts)
+            return r.Fail();
+        bricks.resize(n);
+        for (auto& b : bricks)
+            if (!r.U64(b.brick) || !r.U64(b.digest))
+                return false;
+        return true;
+    }
+};
+
+// The host's values of shared keys: a part of the snapshot, or what changed. Reliable, in order.
+constexpr size_t kMaxValuesPerMsg = 80;
+
+struct MsgMissionState {
+    uint32_t epoch = 0;
+    uint8_t snapshot = 0; // 1: a part of the snapshot at the start of a sync run; 2: its last part
+    uint32_t guestApplied = 0; // how many of the guest's messages (ChangesMission) the host had applied
+    std::vector<std::pair<uint64_t, state::Value>> values;
+
+    void Write(ByteWriter& w) const {
+        w.U32(epoch);
+        w.U8(snapshot);
+        w.U32(guestApplied);
+        const size_t n = std::min(values.size(), kMaxValuesPerMsg);
+        w.U8(static_cast<uint8_t>(n));
+        for (size_t i = 0; i < n; ++i) {
+            const auto& [k, v] = values[i];
+            w.U64(k);
+            w.U8(static_cast<uint8_t>(v.kind));
+            w.I32(static_cast<int32_t>(v.i));
+        }
+    }
+    bool Read(ByteReader& r) {
+        uint8_t n = 0;
+        if (!r.U32(epoch) || !r.U8(snapshot) || !r.U32(guestApplied) || !r.U8(n))
+            return false;
+        if (n > kMaxValuesPerMsg || snapshot > 2)
+            return r.Fail();
+        values.resize(n);
+        for (auto& [k, v] : values) {
+            uint8_t kind = 0;
+            if (!r.U64(k) || !r.U8(kind))
+                return false;
+            int32_t i = 0;
+            if (kind > static_cast<uint8_t>(state::Value::Kind::Int))
+                return r.Fail();
+            if (!r.I32(i))
+                return false;
+            v = { static_cast<state::Value::Kind>(kind), i };
+        }
+        return true;
+    }
+};
+
+// Host to guest, every half second after that tick's values (docs/sync-design.md, 4.6).
+struct MsgMissionCheckpoint {
+    uint32_t epoch = 0;
+    uint32_t guestApplied = 0; // as in MsgMissionState
+
+    void Write(ByteWriter& w) const { w.U32(epoch); w.U32(guestApplied); }
+    bool Read(ByteReader& r) { return r.U32(epoch) && r.U32(guestApplied); }
+};
+
+// Guest to host: an act of the guest's player, held in its game until the host answers (4.5).
+struct MsgMissionRequest {
+    uint32_t epoch = 0;
+    uint32_t id = 0;      // the guest's number for it
+    uint64_t key = 0;
+    uint32_t pin = 0;
+    uint8_t kind = 0;     // what the pin carries (the mod's script sync)
+    uint32_t bits = 0;
+
+    void Write(ByteWriter& w) const { w.U32(epoch); w.U32(id); w.U64(key); w.U32(pin); w.U8(kind); w.U32(bits); }
+    bool Read(ByteReader& r) {
+        return r.U32(epoch) && r.U32(id) && r.U64(key) && r.U32(pin) && r.U8(kind) && r.U32(bits);
+    }
+};
+
+// Host to guest: exactly one for every request.
+struct MsgMissionAnswer {
+    uint32_t epoch = 0;
+    uint32_t id = 0;     // the request it answers
+    uint8_t verdict = 0; // ActVerdict: Done, Impossible or Busy
+
+    void Write(ByteWriter& w) const { w.U32(epoch); w.U32(id); w.U8(verdict); }
+    bool Read(ByteReader& r) {
+        return r.U32(epoch) && r.U32(id) && r.U8(verdict) && (verdict <= static_cast<uint8_t>(ActVerdict::Busy) || r.Fail());
+    }
+};
 
 struct MsgChat {
     uint8_t quick = 0; // 1: one of the quick messages (shown highlighted)

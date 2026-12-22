@@ -9,7 +9,7 @@
 // and start conditions; the game calls a method of its IBoolConditionListener interface when one
 // changes, and the controller starts or stops the scene from inside that call.
 //
-// For experiments only (docs/sync-design.md, E11, E16b): nothing here is used in play. With the
+// For experiments only (docs/sync-evidence.md, E16b; E11 in docs/sync-design-by-cause.md): nothing here is used in play. With the
 // test channel configured, the controllers' method is routed through the hook from startup
 // (InstallForScenes), so a scene can be held from the moment a mission loads.
 namespace SceneHold {

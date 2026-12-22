@@ -15,6 +15,9 @@ add_library(coop_core STATIC
         src/Protocol.cpp
         src/RelaySocket.cpp
         src/SceneTable.cpp
+        src/StateStream.cpp
+        src/MissionSync.cpp
+        src/MissionRecording.cpp
         src/NpcPolicy.cpp
         src/Session.cpp
         src/Socket.cpp
@@ -85,6 +88,10 @@ if (COOP_BUILD_TESTS)
             tests/TestGameEvents.cpp
             tests/TestSceneTable.cpp
             tests/TestSceneTableModel.cpp
+            tests/TestStateStream.cpp
+            tests/TestStateStreamModel.cpp
+            tests/TestMissionSync.cpp
+            tests/TestMissionRecording.cpp
             tests/TestNpcPolicy.cpp
             tests/TestSession.cpp
             tests/TestVictimPair.cpp

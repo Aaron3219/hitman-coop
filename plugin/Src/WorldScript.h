@@ -231,6 +231,9 @@ bool Take(std::vector<Fired>& p_Out);
 // lines at once): it no longer counts as told, and TellHeld tells it once the caller can send again
 // if the line is still playing.
 void Unsent(const Fired& p_Fired);
+// The host did not take what happened here: it no longer counts as having happened, so doing it again
+// is no repeat and is told again.
+void Undone(const Fired& p_Fired);
 // Queues the held voice cues whose lines still play (a line's voice handle is set; a narration's
 // AudioDone not seen), for the next Take; the others are dropped.
 void TellHeld();
@@ -238,7 +241,8 @@ bool IsVoice(const Fired& p_Fired);
 bool Restorable(const Fired& p_Fired);
 
 enum class Replay { Missing, Skip, Input, Output };
-Replay PrepareReplay(const Fired& p_Fired, std::string& p_Name, uint32_t& p_TargetPin);
+// p_Answered: the host has said this one happens; it is no repeat of the one just before.
+Replay PrepareReplay(const Fired& p_Fired, std::string& p_Name, uint32_t& p_TargetPin, bool p_Answered = false);
 void CommitReplay(const Fired& p_Fired);
 
 class ReplayScope {

@@ -58,7 +58,7 @@ namespace ActorMotionCode {
     // The mod stops a puppet's AI from thinking (CrashGuards), so no new order is thought up, but
     // the order already running carried on: an NPC handed to the partner's game while walking kept
     // walking in this game for up to half a minute, and the motion loop wrote that position over
-    // every placement (measured 26 m off, 1.6 m/s, on 3.300.1; docs/sync-design.md, E30d to E35).
+    // every placement (measured 26 m off, 1.6 m/s, on 3.300.1; docs/sync-evidence.md, E30d to E35).
     // Ending the order with the game's own functions held the body but left the NPC standing for
     // good once its AI was back. So the order is held instead: UpdateCurrentOrder returns at once
     // for a puppet and the order stays as it is.

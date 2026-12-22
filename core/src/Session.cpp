@@ -241,6 +241,9 @@ void Session::ResetSceneState() {
         OnSyncChanged(false);
 
     m_WasSynced = false;
+    // The mission is each game's own again, however the session ended: Tick no longer runs to see it.
+    if (m_MissionSync && m_MissionSync->Running())
+        m_MissionSync->Stop();
     m_RemoteAvatar.Clear();
     m_LastRemoteAvatarMs.reset();
     m_LastAvatarRootMs.reset();
@@ -289,6 +292,9 @@ void Session::OnLocalSceneLoaded() {
 }
 
 void Session::OnLocalSceneUnloaded() {
+    // This player left: whatever they did last there is no news to them.
+    if (m_MissionSync)
+        m_MissionSync->Stop(false);
     ResetSceneState();
     m_LocalInScene = false;
 
@@ -464,6 +470,7 @@ SessionStatus Session::Status() const {
     s_Status.npcsPuppeted = m_Puppeted.size();
     s_Status.ownerCheck = m_OwnerCheck;
     s_Status.npcCheck = m_LastCheck;
+    s_Status.missionSync = m_MissionSync ? m_MissionSync->Status() : std::string();
 
     for (const auto& [s_Id, s_Owner] : m_NpcOwner)
         s_Status.npcsOwnedByClient += s_Owner.owner == NpcOwner_Client ? 1 : 0;
@@ -569,6 +576,7 @@ void Session::Tick(double p_Now, float p_Dt) {
         UpdateLink(p_Now);
         UpdatePlayerState(p_Now);
         UpdateScene();
+        UpdateMissionSync(p_Now);
         UpdateOutfit();
         UpdateSkeleton(p_Now);
         UpdateAvatar(p_Now);
@@ -920,6 +928,13 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
                     continue;
 
                 auto& s_Puppet = m_Puppets[s_Npc.id];
+                if (const auto s_Given = m_GivenAt.find(s_Npc.id); s_Given != m_GivenAt.end()) {
+                    const double s_Took = p_Now - s_Given->second;
+                    m_GivenAt.erase(s_Given);
+                    ++m_LogCount.handOvers;
+                    m_LogCount.handOverSum += s_Took;
+                    m_LogCount.handOverMax = std::max(m_LogCount.handOverMax, s_Took);
+                }
                 if (s_Puppet.hasMotionTime && static_cast<int32_t>(s_Snapshot.timeMs - s_Puppet.motionTimeMs) <= 0)
                     continue;
 
@@ -1189,6 +1204,41 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             break;
         }
 
+        case MsgType::CatalogueDigest: {
+            MsgCatalogueDigest s_Msg;
+            if (m_MissionSync && Decode(p_Msg.payload, s_Msg))
+                m_MissionSync->OnDigest(s_Msg, p_Now);
+            break;
+        }
+
+        case MsgType::MissionState: {
+            MsgMissionState s_Msg;
+            if (m_MissionSync && Decode(p_Msg.payload, s_Msg))
+                m_MissionSync->OnState(s_Msg, p_Now);
+            break;
+        }
+
+        case MsgType::MissionCheckpoint: {
+            MsgMissionCheckpoint s_Msg;
+            if (m_MissionSync && Decode(p_Msg.payload, s_Msg))
+                m_MissionSync->OnCheckpoint(s_Msg, p_Now);
+            break;
+        }
+
+        case MsgType::MissionRequest: {
+            MsgMissionRequest s_Msg;
+            if (m_MissionSync && Decode(p_Msg.payload, s_Msg))
+                m_MissionSync->OnRequest(s_Msg, p_Now);
+            break;
+        }
+
+        case MsgType::MissionAnswer: {
+            MsgMissionAnswer s_Msg;
+            if (m_MissionSync && Decode(p_Msg.payload, s_Msg))
+                m_MissionSync->OnAnswer(s_Msg, p_Now);
+            break;
+        }
+
         case MsgType::WorldStateEvent: {
             MsgMissionEvent s_Event;
 
@@ -1329,6 +1379,35 @@ void Session::UpdateScene() {
         m_WasSynced = s_Synced;
         OnSyncChanged(s_Synced);
     }
+}
+
+void Session::SetMissionWorld(IMissionWorld* p_World, MissionSync::Config p_Config) {
+    if (m_MissionSync && m_MissionSync->Running())
+        m_MissionSync->Stop();
+    m_MissionSync = std::make_unique<MissionSync>(p_World, p_Config, [this] {
+        return !m_Conn ? 0u : m_Role == SessionRole::Host ? m_Conn->MissionChangesReceived() : m_Conn->MissionChangesSent();
+    }, [this](LogLevel p_Level, const std::string& p_Text) {
+        Log(p_Level, "mission", "%s", p_Text.c_str());
+    }, [this](const std::string& p_Text) { m_World.Notify(p_Text); });
+}
+
+// Runs a sync run's mission sync while both games are together in the mission, from its start.
+void Session::UpdateMissionSync(double p_Now) {
+    if (!m_MissionSync)
+        return;
+    const bool s_Synced = IsSynced() && m_Conn;
+    if (!s_Synced) {
+        if (m_MissionSync->Running())
+            m_MissionSync->Stop();
+        return;
+    }
+    if (!m_MissionSync->Running() || m_MissionEpoch != m_Epoch) {
+        m_MissionEpoch = m_Epoch;
+        m_MissionSync->Start(m_Role == SessionRole::Host, m_Epoch, p_Now);
+    }
+    m_MissionSync->Tick(p_Now, m_Conn->QueuedReliable(), [this](MsgType p_Type, std::vector<uint8_t> p_Payload) {
+        m_Conn->SendReliable(p_Type, std::move(p_Payload));
+    });
 }
 
 void Session::OnSyncChanged(bool p_Synced) {
@@ -2237,6 +2316,10 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
 
         m_NpcOwner[s_Id] = { s_Change.owner, s_Change.authority };
         m_OwnerChangedAt[s_Id] = m_TickNow;
+        if (s_Change.owner == MyOwner())
+            m_GivenAt.erase(s_Id);
+        else
+            m_GivenAt[s_Id] = m_TickNow;
         m_World.ClearNpcPose(s_Id);
         m_Puppets.erase(s_Id);
         m_PoseSent.erase(s_Id);
@@ -2330,6 +2413,7 @@ void Session::ReleasePuppets() {
     m_Puppets.clear();
     m_NpcOwner.clear();
     m_OwnerChangedAt.clear();
+    m_GivenAt.clear();
     m_ClientChasedUntil.clear();
     m_ClientStoryClaims.clear();
     m_SceneEpisodes.clear();
@@ -2410,7 +2494,7 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 };
 
                 // Who runs its story scene, if one: today from the mission's Talk To grant, the two
-                // games' story talks, and their scene flags and claims (step 3: the scene table's
+                // games' story talks, and their scene flags and claims (later: the scene table's
                 // runner). A grant is known before the initiator's first claim and supersedes any
                 // claim from a previous scene; an accepted Talk To before an ambient screenplay; a
                 // scene in both games, or that has run in both, keeps its current driver.
@@ -3005,7 +3089,8 @@ void Session::LogStats(double p_Now) {
         " | sent %.1f snapshots/s (%.0f npcs/s), %.1f poses/s (%.1f whole, %.0f bones each), %zu posed"
         " | got %.1f snapshots/s (%.0f npcs/s), %.1f poses/s, %u waiting for a whole one, %zu puppets posed"
         " | %u changed hands, puppets +%u -%u (%u absent at owner, %u hit by our 47) | puppet drift avg %.2f m, max %.2f m"
-        " | playback delay npcs %.0f ms, partner %.0f ms | worst drift %016llx, placements protected %u missing %u rejected %u",
+        " | playback delay npcs %.0f ms, partner %.0f ms | worst drift %016llx, placements protected %u missing %u rejected %u"
+        " | first data after %u hand-overs avg %.3f s, max %.3f s",
         IsSynced() ? "together" : "connected, not together", s_Stats.rttMs, m_MinRtt < 1e8 ? m_MinRtt : 0.0, s_Stats.pingMs, s_Stats.lossPercent,
         s_Stats.jitterMs, s_OutKbps, s_InKbps, s_Stats.reliablePending, static_cast<unsigned long long>(s_Stats.unreliableDeferred),
         static_cast<unsigned long long>(s_Stats.unreliableDropped), static_cast<unsigned long long>(s_Stats.unreliableLate),
@@ -3017,7 +3102,8 @@ void Session::LogStats(double p_Now) {
         c.ownerChanges, c.puppetsOn, c.puppetsOff, c.staleReleased, c.claims,
         c.driftCount ? c.driftSum / c.driftCount : 0.0, c.driftMax,
         (m_RemoteAvatar.Delay() + std::max(0.0, m_Config.npcInterval - m_Config.avatarInterval)) * 1000.0, m_RemoteAvatar.Delay() * 1000.0,
-        static_cast<unsigned long long>(c.driftId), c.protectedMoves, c.missingMoves, c.rejectedMoves);
+        static_cast<unsigned long long>(c.driftId), c.protectedMoves, c.missingMoves, c.rejectedMoves,
+        c.handOvers, c.handOvers ? c.handOverSum / c.handOvers : 0.0, c.handOverMax);
 }
 
 } // namespace coop

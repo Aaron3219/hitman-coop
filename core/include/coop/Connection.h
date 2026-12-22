@@ -26,6 +26,7 @@ struct Message {
     // Unreliable, in a packet that came after a newer one (overtaken on the way). Streams with
     // their own timestamps (positions, poses) still use it; state that has none drops it.
     bool late = false;
+    bool reliable = false;
 };
 
 struct ConnectionStats {
@@ -78,7 +79,14 @@ public:
     uint64_t Id() const { return m_Id; }
     double LastReceiveTime() const { return m_LastReceiveTime; }
     bool HasReceived() const { return m_HasRemoteSeq; }
+    // Reliable messages queued and not yet acknowledged.
+    size_t QueuedReliable() const { return m_PendingReliable.size(); }
     bool Overflowed() const { return m_Overflowed; }
+    // Messages that can change the partner's mission (ChangesMission): how many went to SendReliable,
+    // and how many of the partner's came out of PopMessage. Reliable and in order, so what is the
+    // tenth here is the tenth there.
+    uint32_t MissionChangesSent() const { return m_MissionChangesSent; }
+    uint32_t MissionChangesReceived() const { return m_MissionChangesReceived; }
     ConnectionStats Stats() const;
 
     // Reads the connection ID from a complete packet header. Legacy packets have ID zero.
@@ -142,6 +150,7 @@ private:
     };
     std::deque<QueuedUnreliable> m_UnreliableOut;
     std::deque<Message> m_Inbox;
+    uint32_t m_MissionChangesSent = 0, m_MissionChangesReceived = 0;
 
     double m_LastSendTime = -1.0;
     double m_LastReceiveTime = 0.0;

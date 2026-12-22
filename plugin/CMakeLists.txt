@@ -86,6 +86,7 @@ if (COOP_BUILD_TESTS)
             tests/TestStandInRetire.cpp
             tests/TestSceneClearHook.cpp
             tests/TestSceneHold.cpp
+            tests/TestCatalogueRules.cpp
             Src/SceneHold.cpp
             tests/TestHeroMovement.cpp
             tests/TestActorMotion.cpp

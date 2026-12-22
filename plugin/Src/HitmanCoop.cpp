@@ -353,7 +353,7 @@ void HitmanCoop::Init() {
     m_ActorMotionStatus = ActorMotion::Install();
     m_OrderHoldStatus = ActorMotion::InstallOrderHold();
     // Test channel only: the scene controllers' notifications go through SceneHold from the start,
-    // so a scene can be held from the moment a mission loads (docs/sync-design.md, E16b).
+    // so a scene can be held from the moment a mission loads (docs/sync-evidence.md, E16b).
     if (m_Test.Enabled())
         m_SceneHoldStatus = SceneHold::InstallForScenes();
     Logger::Info("[HitmanCoop] Character motion sync: {}.", m_ActorMotionStatus);
@@ -1568,6 +1568,14 @@ void HitmanCoop::ProcessCommands(double p_Now) {
         s_Config.reconnectKey = m_ReconnectKey;
 
         m_Session = std::make_unique<coop::Session>(m_World, s_Config);
+        // Mission sync (docs/sync-design.md). shadow: this game as the guest compares its values with the host's.
+        coop::MissionSync::Config s_Mission;
+        s_Mission.shadow = GetSettingInt("sync", "shadow", 0) != 0;
+        // full: the guest takes the host's values. Needs both games to have it on.
+        s_Mission.full = GetSettingInt("sync", "full", 0) != 0;
+        // acts, with it: the guest's actions go as requests the host answers.
+        s_Mission.acts = GetSettingInt("sync", "acts", 0) != 0;
+        m_Session->SetMissionWorld(&m_World, s_Mission);
         m_Relay.reset();
         m_RelayCodeShown = m_RelayFailShown = false;
         std::string s_Error;
@@ -2005,6 +2013,22 @@ void HitmanCoop::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     }
 }
 
+void HitmanCoop::RecordMission(double p_Now) {
+    if (!m_Recorder || p_Now < m_NextRecord)
+        return;
+    m_NextRecord = p_Now + 0.5;
+    std::vector<coop::state::Value> s_Values;
+    if (!m_World.ReadMissionValues(s_Values)) {
+        // The scene changed: what follows would be another mission's state.
+        m_Test.Trace("missionrec: the mission ended, stopped after " + std::to_string(m_Recorder->Changes()) + " values");
+        m_Recorder.reset();
+        m_RecordFile.close();
+        return;
+    }
+    m_RecordFile << m_Recorder->Read(p_Now, s_Values);
+    m_RecordFile.flush();
+}
+
 void HitmanCoop::RunTestChannel(double p_Now) {
     if (!m_Test.Enabled())
         return;
@@ -2018,6 +2042,7 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             m_PressPending = false;
     }
 
+    RecordMission(p_Now);
     const std::string s_Command = m_Test.Poll(p_Now);
 
     if (!s_Command.empty()) {
@@ -2096,6 +2121,117 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             m_Page = std::clamp(std::atoi(s_Arg.c_str()), 0, 5);
         else if (s_Verb == "diag")
             m_Test.Trace("diag: " + Diagnostics(m_Session ? m_Session->Status() : coop::SessionStatus {}));
+        else if (s_Verb == "shadow") {
+            // "shadow": the comparison's counts; "shadow dump": every compared key, to .shadow.
+            const auto* s_Mission = m_Session ? m_Session->Mission() : nullptr;
+            if (!s_Mission || !s_Mission->Running()) {
+                m_Test.Trace("shadow: not running");
+            }
+            else {
+                const auto s = s_Mission->Summarize(p_Now);
+                m_Test.Trace("mission sync is " + (s_Mission->Status().empty() ? "off" : s_Mission->Status()));
+                if (s.full)
+                    m_Test.Trace("mission sync: applied " + std::to_string(s.applied) + ", repaired " + std::to_string(s.repairs) + ", contested " +
+                        std::to_string(s.contested) + "; " + m_World.DescribeApplies());
+                m_Test.Trace("shadow: " + std::to_string(s.keys) + " keys in " + std::to_string(s.bricksSynced) + " of " +
+                    std::to_string(s.bricksMine) + " bricks: " + std::to_string(s.equal) + " equal, " + std::to_string(s.different) +
+                    " different, " + std::to_string(s.settling) + " changing, " + std::to_string(s.notReceived) + " not received; sent " +
+                    std::to_string(s.valuesSent) + ", received " + std::to_string(s.valuesReceived) + " for " + std::to_string(s.keysReceived) +
+                    " keys" + (s.snapshotDone ? "" : ", snapshot not done"));
+                if (s_Arg == "dump")
+                    std::ofstream(m_Test.Path() + ".shadow", std::ios::trunc) << s_Mission->Dump(p_Now);
+            }
+        }
+        else if (s_Verb == "catalogue" && s_Arg.starts_with("mission")) {
+            // "mission [name]": mission sync's catalogue (CatalogueRules.h) to .mission[-name], so two
+            // loads can be compared: each brick with its digest, then each key with its brick, kind and value.
+            const std::string s_Name = s_Arg.size() > 8 ? "-" + s_Arg.substr(8) : "";
+            std::vector<coop::catalogue::BrickDigest> s_Bricks;
+            std::vector<coop::MissionCatalogueEntry> s_Entries;
+            std::vector<coop::state::Value> s_Values;
+            if (!m_World.MissionCatalogue(s_Bricks, s_Entries) || !m_World.ReadMissionValues(s_Values)) {
+                m_Test.Trace("catalogue: no mission");
+            }
+            else {
+                std::ofstream s_File(m_Test.Path() + ".mission" + s_Name, std::ios::trunc);
+                char s_Line[96];
+                for (const auto& b : s_Bricks) {
+                    std::snprintf(s_Line, sizeof(s_Line), "brick %016llx %016llx\n", static_cast<unsigned long long>(b.brick), static_cast<unsigned long long>(b.digest));
+                    s_File << s_Line;
+                }
+                for (size_t i = 0; i < s_Entries.size(); ++i) {
+                    const auto& e = s_Entries[i];
+                    std::snprintf(s_Line, sizeof(s_Line), "%016llx %016llx %d ", static_cast<unsigned long long>(e.key),
+                        static_cast<unsigned long long>(s_Bricks[e.brick].brick), static_cast<int>(e.kind));
+                    s_File << s_Line << s_Values[i].i << "\n";
+                }
+                m_Test.Trace("catalogue: mission " + std::to_string(s_Entries.size()) + " keys in " + std::to_string(s_Bricks.size()) + " bricks");
+            }
+        }
+        else if (s_Verb == "catalogue" && (s_Arg.starts_with("get ") || s_Arg.starts_with("apply "))) {
+            // "get <key>": what a key of the mission catalogue holds; "apply <key> <value>": a value put
+            // on it as mission sync would (ApplyMissionValue), and what became of it.
+            std::istringstream s_Args(s_Arg);
+            std::string s_What, s_KeyText;
+            int64_t s_Wanted = 0;
+            s_Args >> s_What >> s_KeyText;
+            const bool s_HasValue = static_cast<bool>(s_Args >> s_Wanted);
+            const uint64_t s_Key = std::strtoull(s_KeyText.c_str(), nullptr, 16);
+            std::vector<coop::catalogue::BrickDigest> s_Bricks;
+            std::vector<coop::MissionCatalogueEntry> s_Entries;
+            std::vector<coop::state::Value> s_Values;
+            const bool s_Read = m_World.MissionCatalogue(s_Bricks, s_Entries) && m_World.ReadMissionValues(s_Values);
+            const auto s_It = std::find_if(s_Entries.begin(), s_Entries.end(), [&](const auto& e) { return e.key == s_Key; });
+            const std::string s_Head = "catalogue: " + s_What + " " + s_KeyText + " ";
+            if (!s_Read || s_It == s_Entries.end()) {
+                m_Test.Trace(s_Head + (s_Read ? "is no key" : "no mission"));
+            }
+            else if (s_What == "get" || !s_HasValue) {
+                m_Test.Trace(s_Head + "= " + std::to_string(s_Values[static_cast<size_t>(s_It - s_Entries.begin())].i));
+            }
+            else {
+                static constexpr const char* c_Outcomes[] = { "already", "applied", "refused", "gone" };
+                const auto s_Value = s_It->kind == coop::state::Value::Kind::Bool ? coop::state::Value::Bool(s_Wanted != 0) : coop::state::Value::Int(s_Wanted);
+                coop::state::Value s_Back;
+                const auto s_Outcome = m_World.ApplyMissionValue(static_cast<size_t>(s_It - s_Entries.begin()), s_Value, s_Back);
+                m_Test.Trace(s_Head + std::to_string(s_Wanted) + ": " + c_Outcomes[static_cast<size_t>(s_Outcome)] + ", now " + std::to_string(s_Back.i));
+            }
+        }
+        else if (s_Verb == "missionrec") {
+            // "missionrec start": the mission's state to .rec, every half second; "stop"; "status".
+            if (s_Arg == "start") {
+                std::vector<coop::catalogue::BrickDigest> s_Bricks;
+                std::vector<coop::MissionCatalogueEntry> s_Entries;
+                if (!m_World.MissionCatalogue(s_Bricks, s_Entries)) {
+                    m_Test.Trace("missionrec: no mission");
+                }
+                else {
+                    m_Recorder = std::make_unique<coop::recording::Recorder>();
+                    m_RecordFile = std::ofstream(m_Test.Path() + ".rec", std::ios::trunc);
+                    m_RecordFile << m_Recorder->Begin(s_Bricks, s_Entries);
+                    m_NextRecord = 0.0;
+                    m_Test.Trace("missionrec: recording " + std::to_string(s_Entries.size()) + " keys in " + std::to_string(s_Bricks.size()) + " bricks");
+                }
+            }
+            else if (s_Arg == "stop") {
+                const uint64_t s_Changes = m_Recorder ? m_Recorder->Changes() : 0;
+                m_Recorder.reset();
+                m_RecordFile.close();
+                m_Test.Trace("missionrec: stopped, " + std::to_string(s_Changes) + " values written");
+            }
+            else {
+                m_Test.Trace(m_Recorder ? "missionrec: recording, " + std::to_string(m_Recorder->Changes()) + " values written" : "missionrec: not recording");
+            }
+        }
+        else if (s_Verb == "catalogue" && s_Arg == "shared") {
+            std::ofstream(m_Test.Path() + ".shared", std::ios::trunc) << m_World.DescribeSharedValues();
+            m_Test.Trace("catalogue: shared values written");
+        }
+        else if (s_Verb == "catalogue" && s_Arg == "types") {
+            std::ofstream s_File(m_Test.Path() + ".valuetypes", std::ios::trunc);
+            s_File << m_World.DescribeMissionValueTypes();
+            m_Test.Trace("catalogue: value types written");
+        }
         else if (s_Verb == "restart")
             m_Test.Trace(GamePause::Restart() ? "test: restarted as the pause menu does" : "test: RestartLevel not found");
         else if (s_Verb == "npcs")
@@ -2208,9 +2344,11 @@ void HitmanCoop::RunTestChannel(double p_Now) {
             m_Test.Trace(m_World.TakedownTest(s_Event, s_Behavior));
         }
         else if (s_Verb == "knockout") {
+            // "knockout [type] [context] [npc id]": the NPC nearest our 47, or the one named.
             unsigned s_Type = 8, s_Context = 1;
-            std::sscanf(s_Arg.c_str(), "%u %u", &s_Type, &s_Context);
-            m_Test.Trace(m_World.KnockOutTest(s_Type, s_Context));
+            unsigned long long s_Npc = 0;
+            std::sscanf(s_Arg.c_str(), "%u %u %llx", &s_Type, &s_Context, &s_Npc);
+            m_Test.Trace(m_World.KnockOutTest(s_Type, s_Context, s_Npc));
         }
         else if (s_Verb == "victim")
             m_Test.Trace("victim: " + m_World.DescribeVictim());

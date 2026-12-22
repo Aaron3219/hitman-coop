@@ -13,6 +13,7 @@
 #include "Connection.h"
 #include "Interpolation.h"
 #include "Log.h"
+#include "MissionSync.h"
 #include "Protocol.h"
 #include "Socket.h"
 #include "VictimPair.h"
@@ -274,6 +275,7 @@ struct SessionStatus {
     size_t npcsOwnedByClient = 0;
     std::string ownerCheck;
     NpcSyncReport npcCheck;
+    std::string missionSync;     // what mission sync does (MissionSync::Status), if anybody asked for it
     ConnectionStats stats;
     bool peerBusy = false;       // the partner's game is loading
     bool peerPaused = false;     // the partner has their pause menu open
@@ -349,6 +351,11 @@ public:
     bool Active() const { return m_Role != SessionRole::None; }
     bool Synced() const { return IsSynced(); }
 
+    // Mission sync (docs/sync-design.md): this game's catalogue and values, and how to use them.
+    // Without it, or with its switches off, the session runs as before.
+    void SetMissionWorld(IMissionWorld* p_World, MissionSync::Config p_Config);
+    const MissionSync* Mission() const { return m_MissionSync.get(); }
+
     SessionConfig& Config() { return m_Config; }
 
 private:
@@ -360,6 +367,7 @@ private:
     void RejectStranger(Connection& p_Offer, const std::string& p_Reason, double p_Now);
 
     void UpdateScene();
+    void UpdateMissionSync(double p_Now);
     void UpdateAvatar(double p_Now);
     void QueueNpcOutcome(const MsgNpcDied& p_Outcome, bool p_Dead, double p_Now);
     void UpdateNpcOutcomes(double p_Now);
@@ -423,6 +431,9 @@ private:
         float driftMax = 0.f;
         uint64_t driftId = 0;
         uint32_t protectedMoves = 0, missingMoves = 0, rejectedMoves = 0;
+        // From an NPC going to the partner's game until its first position from there.
+        uint32_t handOvers = 0;
+        double handOverSum = 0.0, handOverMax = 0.0;
     };
     LogCounters m_LogCount;
     double m_NextStatsLog = 0.0;
@@ -535,6 +546,8 @@ private:
 
     std::unique_ptr<IDatagramSocket> m_Socket;
     std::unique_ptr<Connection> m_Conn;
+    std::unique_ptr<MissionSync> m_MissionSync;
+    uint32_t m_MissionEpoch = 0;
     std::unique_ptr<Connection> m_LegacyProbe;
     std::deque<uint64_t> m_RetiredConnectionIds;
 
@@ -706,6 +719,7 @@ private:
         std::optional<NpcPlacement> lastPlacement;
         bool posed = false;
     };
+    std::unordered_map<uint64_t, double> m_GivenAt; // ours until then, no position from the partner's game yet
     std::unordered_map<uint64_t, double> m_OwnerChangedAt; // host: when each NPC last changed hands
     double m_TickNow = 0.0;                                 // the time of the tick under way
     std::unordered_map<uint64_t, Puppet> m_Puppets;   // NPCs the partner runs, as they stream them

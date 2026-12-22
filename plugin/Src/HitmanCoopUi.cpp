@@ -1612,6 +1612,10 @@ void HitmanCoop::DrawPlayTab(const coop::SessionStatus& p_Status, bool p_InMissi
                 ImGui::SetTooltip("Furthest apart: %s", c.worst.c_str());
         }
 
+        // Only while one of the games has mission sync switched on (Session: MissionSync::Status).
+        if (p_Status.synced && !p_Status.missionSync.empty())
+            Kit::Caption("Mission sync is %s.", p_Status.missionSync.c_str());
+
         Kit::EndCard();
 
         bool s_Waiting;
@@ -2296,6 +2300,7 @@ std::string HitmanCoop::Diagnostics(const coop::SessionStatus& p_Status) {
         if (!c.worst.empty())
             s_Out << "  worst: " << c.worst << "\n";
     }
+    s_Out << "Mission sync: " << (p_Status.missionSync.empty() ? "off" : p_Status.missionSync) << "\n";
 
     {
         // The newer machinery, each in a line: what it found in this mission and what it did.
