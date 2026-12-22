@@ -674,6 +674,7 @@ public:
         MissionPresence::Kind kind = MissionPresence::Kind::Volume;
         MissionPresence::State state;
         std::vector<PresenceInput> inputs;
+        std::vector<ZEntityRef> readers; // told to look again when the partner's answer changes ours (MissionGraph::StepReaders)
     };
     std::unordered_map<uint64_t, PresenceBinding> m_Presence;
     std::vector<std::pair<uint64_t, bool>> m_PendingPresence;

@@ -1224,3 +1224,37 @@ TEST(Script_EndedHeldLinesMakeRoomForNewOnes) {
     SetLineHandleReader(nullptr);
     Clear();
 }
+
+// A partner's disguise changed the answer of "47 is Investigator", and the step reading it kept its
+// old one: the objective stayed until the step was told to look again (docs/sync-evidence.md, C7).
+TEST(StepReaders_TheNearestReaderOnTheWayToAStepIsTold) {
+    int disguise, area, inverted, wrapper, step, otherStep, scene, sceneOp;
+    MissionGraph::StepReaders g;
+    g.Step(&step);
+    g.Step(&otherStep);
+    g.Reads(&step, &disguise);
+    g.Reads(&step, &disguise); // named twice
+    g.Reads(&wrapper, &area);  // an operation in between, which tells its own readers
+    g.Reads(&step, &wrapper);
+    g.Reads(&sceneOp, &disguise); // a scene's own condition reads the disguise too
+    g.Reads(&scene, &sceneOp);
+    g.Reads(&inverted, &area); // cannot be told: the reader above it is
+    g.Reads(&otherStep, &inverted);
+    const auto Can = [&](const void* p) { return p != &inverted; };
+    CHECK(g.Nearest(&disguise, Can) == std::vector<const void*> { &step });
+    CHECK((g.Nearest(&area, Can) == std::vector<const void*> { &wrapper, &otherStep }));
+    CHECK(g.Nearest(&step, Can).empty());
+    CHECK(g.Nearest(&scene, Can).empty());
+}
+
+TEST(StepReaders_AReaderThatReadsItselfEnds) {
+    int a, b, step;
+    MissionGraph::StepReaders g;
+    g.Reads(&b, &a);
+    g.Reads(&a, &b);
+    CHECK(g.Nearest(&a, [](const void*) { return true; }).empty()); // leads to no step
+    g.Step(&step);
+    g.Reads(&step, &b);
+    CHECK(g.Nearest(&a, [](const void*) { return false; }).empty());
+    CHECK(g.Nearest(&a, [](const void*) { return true; }) == std::vector<const void*> { &b });
+}
