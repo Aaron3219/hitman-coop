@@ -71,22 +71,27 @@ is": "off, values are compared" in part 2, "on" in part 3.
 The butler talks to nobody but the private investigator. For his prompts it is enough that one of you wears
 the investigator's clothes.
 
-1. **Stand.** Both at the start, 60 seconds still, once the partner appears. Both track the detective's
-   mission story.
+1. **Stand.** Both at the start, 60 seconds still, once the partner appears. The game stops for most of a
+   second when the partner first appears; that is known. Then both track the detective's mission story in
+   the pause menu: without that there is no marker to follow in step 2.
 2. **The disguise.** The host follows the marker to the private investigator, knocks him out where nobody
    sees it, and takes his clothes. (This one is allowed.) The guest does nothing.
-3. **Host talks.** The host goes to the main entrance as the investigator and uses "Introduce yourself" on
-   the butler; if a member of the staff leads the way first, go along. The guest watches from behind the
-   host.
+3. **Host talks.** The host **leaves every weapon behind** (47 is searched at the door) and goes to the main
+   entrance as the investigator. On the way in there may be a maid with a prompt: use it and follow her. At
+   the door a guard searches 47, and in the foyer Alexa Carlisle speaks first. After that the butler has
+   "Introduce yourself": use it. From the maid to the butler takes about two minutes. The guest watches
+   from behind the host.
 4. **Escort (E5).** The butler leads the way to the dead man's room. The host walks **right beside him** to
    the end. The guest stays **behind the host, always further from the butler than the host is**, with a
    clear view, and watches only him: feet, turns, doors, stairs, where he stops. The guest writes down the
    clock time when he sets off and when he stops. (An NPC is run by the game of the player nearest to him:
    with the guest closer, the guest sees his own butler, and the answer is about nothing.)
 5. **Guest acts.** The guest, alone, picks up one item and opens one locked thing.
-6. **Guest talks.** The host waits in another room, still as the investigator. The guest uses the next
-   prompt the butler has. If he has none for the guest, write that down.
-7. **Undo.** The host changes into another disguise, and later back.
+6. **Guest talks.** The host looks around the dead man's room first (his note, the floor plan) until the
+   objective changes, then waits in another room, still as the investigator. The guest uses the next prompt
+   the butler has. If he has none for the guest, write that down.
+7. **Undo.** The host changes into another disguise, and later back. The host's objective goes back to
+   "get the disguise" meanwhile and returns with it: that is the game itself, not a fault.
 8. **Crossing.** Both walk past one patrolling guard from opposite sides, three times.
 9. **Same press** (part 3 only). Both press the **same** interaction at the same moment, three times. One
    of them may be told "That didn't take".
@@ -107,9 +112,10 @@ in the same mode: this is the question the evening is for.
 | 4 | The butler set off / stopped at (guest's clock) | | | |
 | 5 | Did the host see the item gone and the lock open? | | | |
 | 6 | Prompt gone on both, every line once? | | | |
-| 7 | Did either objective go back or fail? | | | |
+| 7 | Did an objective fail, or not come back with the disguise? | | | |
 | 8 | Did the guard jump, slide or turn on the spot? | | | |
 | 9 | The same result in both games, all three times? | - | - | |
+| 10 | With Instinct: does anyone stand below the floor, or several on one spot? | | | |
 | 11 | As 2 and 3, with the roles swapped | | | |
 
 ## Part 4: judging the escort (E5)
