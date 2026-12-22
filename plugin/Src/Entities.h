@@ -39,6 +39,7 @@ MemberKeys KeysFor(const SceneKeys::Conversations& p_Catalog, ZEntityBlueprintFa
 // A property's address in an entity, found by name in the running game's reflection data (so it
 // holds across game versions). Only for plain fields (no getter).
 const uint8_t* PropertyAddress(const ZEntityRef& p_Ref, const char* p_Name, std::string_view* p_TypeName = nullptr);
+const uint8_t* PropertyAddress(const ZEntityRef& p_Ref, uint32_t p_Id, std::string_view* p_TypeName = nullptr);
 // The name of an entity's own class, empty if it cannot be read.
 std::string NativeTypeName(const ZEntityRef& p_Ref);
 

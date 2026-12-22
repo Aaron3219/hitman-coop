@@ -511,6 +511,8 @@ TEST(MissionSync_ABrickIdTwiceIsNotCompared) {
 // --- Full mode: the guest applies ----------------------------------------------------------------
 
 namespace {
+constexpr double c_Joined = 34.0; // a run this old: what the guest changes now is no after-effect of the snapshot
+
 MissionSync::Config Full() {
     MissionSync::Config c;
     c.full = true;
@@ -544,7 +546,7 @@ TEST(MissionSync_InFullModeWhatTheHostDoesNotTakeIsRepaired) {
     p.hostWorld.AddBrick(100, 1000, 10);
     p.guestWorld.AddBrick(100, 1000, 10);
     p.Start();
-    p.Step(3.0);
+    p.Step(c_Joined);
     p.hostWorld.refuses.insert(1004);
     p.guestWorld.Set(1004, true);
     p.Step(2.5);
@@ -565,7 +567,7 @@ struct OfferPair : Pair {
         for (auto* w : { &hostWorld, &guestWorld })
             w->AddBrick(100, 1000, 6);
         Start();
-        Step(3.0);
+        Step(c_Joined);
     }
     // Steps, and says whether the guest's game held the value all the time.
     bool Kept(uint64_t p_Key, bool p_Value, double p_Seconds) {
@@ -623,7 +625,7 @@ TEST(MissionSync_AStepBothGamesTakeCountsOnce) {
                     w->values[0] = Value::Int(3);
                 }
                 p.Start();
-                p.Step(3.0 + 0.05 * s_Phase);
+                p.Step(c_Joined + 0.05 * s_Phase);
                 auto &s_First = s_Behind < 0 ? p.guestWorld : p.hostWorld, &s_Second = s_Behind < 0 ? p.hostWorld : p.guestWorld;
                 ++s_First.values[0].i;
                 p.Step(std::abs(s_Behind));
@@ -646,7 +648,7 @@ TEST(MissionSync_AGuestAheadThroughSeveralStagesIsNotSetBack) {
                     w->values[0] = Value::Int(0);
                 }
                 p.Start();
-                p.Step(3.0 + 0.05 * s_Phase);
+                p.Step(c_Joined + 0.05 * s_Phase);
                 const double s_Began = p.t;
                 int64_t s_Last[2] = {};
                 int s_Back = 0, s_Told[2] = {};
@@ -662,6 +664,57 @@ TEST(MissionSync_AGuestAheadThroughSeveralStagesIsNotSetBack) {
                 }
                 CHECK_MSG(!s_Back && p.guestWorld.applies == 0 && p.hostWorld.values[0].i == 6, "stages of %.1f s, %.1f s ahead, phase %d: went back %d times", s_Stage, s_Ahead, s_Phase, s_Back);
             }
+}
+
+// The guest was away for a moment while the two copies of a scene were some seconds apart: what the host had moved
+// before is still not the guest's to set back.
+TEST(MissionSync_AGuestBehindDoesNotTakeTheHostBackAfterAReconnectEither) {
+    Pair p(Full(), Full());
+    for (auto* w : { &p.hostWorld, &p.guestWorld }) {
+        w->AddBrick(100, 1000, 1);
+        w->entries[0].kind = Value::Kind::Int;
+        w->values[0] = Value::Int(0);
+    }
+    p.Start();
+    p.Step(c_Joined);
+    for (const int v : { 1, 2 }) {
+        p.hostWorld.values[0] = Value::Int(v);
+        p.Step(2.0);
+    }
+    REQUIRE(p.guestWorld.values[0].i == 2);
+    p.host.Stop();
+    p.guest.Stop();
+    p.toHost.clear();
+    p.toGuest.clear();
+    p.sent = p.taken = 0;
+    p.Start();
+    p.Step(4.0);
+    p.guestWorld.values[0] = Value::Int(1); // its own copy
+    p.Step(10.0);
+    CHECK_MSG(p.hostWorld.values[0].i == 2 && p.guestWorld.values[0].i == 2, "%lld there, %lld here", static_cast<long long>(p.hostWorld.values[0].i),
+        static_cast<long long>(p.guestWorld.values[0].i));
+}
+
+// A number both games keep counting, and the guest is one ahead: it is put right while they go on.
+TEST(MissionSync_ACountThatKeepsMovingIsPutRight) {
+    Pair p(Full(), Full());
+    for (auto* w : { &p.hostWorld, &p.guestWorld }) {
+        w->AddBrick(100, 1000, 1);
+        w->entries[0].kind = Value::Kind::Int;
+        w->entries[0].steps = true;
+        w->values[0] = Value::Int(0);
+    }
+    p.Start();
+    p.Step(c_Joined);
+    ++p.guestWorld.values[0].i;
+    int s_Equal = 0;
+    for (int i = 0; i < 30; ++i) {
+        ++p.hostWorld.values[0].i;
+        ++p.guestWorld.values[0].i;
+        p.Step(2.0);
+        s_Equal += p.hostWorld.values[0] == p.guestWorld.values[0];
+    }
+    CHECK_MSG(s_Equal > 20 && p.hostWorld.values[0].i == 30, "equal %d times of 30", s_Equal);
 }
 
 // The guest's copy of a scene runs behind the host's, whose story has moved on: nothing goes back.
@@ -690,7 +743,7 @@ TEST(MissionSync_ANumberTheGuestCountedIsNotCountedTwice) {
         if (s_Wired)
             p.hostWorld.counts[1001] = 1000;
         p.Start();
-        p.Step(3.0);
+        p.Step(c_Joined);
         p.guestWorld.Set(1001, true); // a clue found, and counted
         p.guestWorld.values[0] = Value::Int(4);
         p.Step(8.0);
@@ -730,7 +783,7 @@ TEST(MissionSync_ManyOffersAtOnceAllArrive) {
     for (auto* w : { &p.hostWorld, &p.guestWorld })
         w->AddBrick(100, 1000, 100);
     p.Start();
-    p.Step(3.0);
+    p.Step(c_Joined);
     for (uint64_t k = 1000; k < 1100; ++k)
         p.guestWorld.Set(k, true);
     p.Step(6.0);
@@ -939,7 +992,7 @@ TEST(MissionSync_AChangeNotReadYetIsKeptToo) {
             w->values[0] = Value::Int(2);
         }
         p.Start();
-        p.Step(3.0);
+        p.Step(c_Joined);
         p.Post(MsgType::MissionEvent); // its cause, on the way
         p.guestWorld.values[0] = Value::Int(3);
         if (s_Checkpoint) {
@@ -1150,6 +1203,7 @@ TEST(MissionSync_AnActThatIsSoAlreadyIsNoRefusal) {
 // While an act waits on the host, nothing here that it may be the cause of is taken back.
 TEST(MissionSync_AWaitingActHoldsRepairAndKeepsItsOrder) {
     ActPair p;
+    p.Step(c_Joined);
     p.hostWorld.busy = true;
     p.guestWorld.held.push_back({ 7, 42 });
     p.guestWorld.held.push_back({ 8, 42 });
@@ -1233,7 +1287,7 @@ TEST(MissionSync_WhatAnyMessageCausedIsKeptUntilTheHostHasCarriedItOut) {
         for (auto* w : { &p.hostWorld, &p.guestWorld })
             w->AddBrick(100, 1000, 5);
         p.Start();
-        p.Step(3.0);
+        p.Step(c_Joined);
         p.Post(MsgType::MissionEvent);
         p.guestWorld.Set(1002, true);
         p.hostWorld.carrying = true;

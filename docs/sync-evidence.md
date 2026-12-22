@@ -966,7 +966,11 @@ The first version of the offers had a fault of its own, found by a review of it:
 once each ended one too high in both, in 20 of 20 runs at every distance from 0.1 to 60 s, as the guest's
 own step on top of the host's looked like news. The same for a machine told "next state". It also set a guest
 back that was ahead in a scene of several short stages. Hence the two things that are never offered, and that a
-change has to come to rest (sync-design.md, 4.6).
+change has to come to rest (sync-design.md, 4.6). A second review ran 2,400 random missions of two games: both
+ended equal in every one. It found that half of the stepped machines are told through a proxy, which the first
+count had missed (the property has no known name), and that after a reconnect a guest's copy a few seconds
+behind could set the host back. Both are fixed. How the proxies read in the running game is not checked: the log
+line "mission catalogue" says how many keys are stepped.
 What two real games make of offers is open: how many there are, and whether one leads the host's
 story astray. The host's log names each.
 

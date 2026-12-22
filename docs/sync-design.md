@@ -495,12 +495,14 @@ native action's output or its wrapper's) is check E29.
   there as it did here; otherwise its own value stands. There is no answer: an offer is one of
   the messages that can change a mission, so the host's values and the next checkpoint say
   what became of it. Never offered, so that the host's value stands after the moment, are:
-  - a key the host's game has moved by itself in the last 30 s, or the snapshot has changed here:
+  - a key the host's game has moved by itself in the last 30 s, and every key in the first 30 s of a run:
     both games may be doing the same thing, this one a little behind, and the story must neither go
     back nor take the same step twice;
   - a key something steps from what it holds: every plain number, and a flag or machine with a wire to
-    `Toggle`, `NextState` or `PreviousState` (77 and 57 over every mission). Each game takes that step
-    itself. If a flag that is offered steps it, the host's wiring does so once the flag is taken;
+    `Toggle`, `NextState` or `PreviousState`, also through the proxy that stands for it (77 flags and 109
+    machines over every mission, 52 of these only through a proxy). Each game takes that step
+    itself. If a flag that is offered steps it, the host's wiring does so once the flag is taken, so what is
+    stepped waits until nothing else is on offer, for at most 10 s;
   - a key that never comes to rest for 10 s while the host's does not move.
 
   What applying the host's values changed here, by their wiring, is no change of the guest's own: the
@@ -763,16 +765,23 @@ Each is decided for the first build, with what reverses it.
   right; the speaker may not be.
 - **What the guest offers can be wrong.** The host cannot tell what caused a change:
   - A guest's copy of a scene that ends more than 30 s after the host's (a guest that joined late, an NPC that
-    was elsewhere) can set a value the host has long left, and it is offered as news.
+    was elsewhere) can set a value the host has long left, and it is offered as news. A repair can start such
+    a copy too: a flag of the guest's put back to the host's starts what waits for it, minutes after the
+    host's game did.
   - A guest's copy ahead by more than one stage of a scene, and by more than 3 s, can give the host a later
     stage; the host's own scene then sets the earlier one again before it catches up.
   - A value both players' senses write (each has looked at it, each wears it) follows the last change, so
     one player's "no longer" clears it for both. The presence part (4.7) merges those properly.
   - Within one message delay a value can go away from the base and back; the offer is then taken as if nothing had been.
-  - A machine told "next state" through a proxy, or by something outside its brick, does not show as stepped.
+  - A machine told "next state" by something outside its brick does not show as stepped, and can move
+    twice on the host where the guest is more than 3 s ahead or 30 s behind.
+  - A connection lost between a guest's change and its end (it stepped into an area, the host took that, and it
+    left while away) leaves the first half in both games until something writes the value again.
+- **A key both games keep moving** by themselves every few seconds stays as each has it, and is not named in the
+  log. A stepped one is put right after 10 s.
 - **What only the guest's game counted** is lost, unless a flag that counts it is offered: a number is the host's.
 - **An NPC's machine right after a hand-over.** Where the host's game moved it in the last 30 s, the guest's steps
-  are set back after 3 s, until 30 s have passed.
+  are set back after 3 to 10 s, until 30 s have passed. One that is stepped is always set back.
 - **Writes by acts inside routines** (without `[sync] full`; with it they are offered, 4.6): both games run them and the host's value
   wins; where the guest drives the NPC and the host's copy does not complete the
   act on a puppet, the write is lost (check E24).

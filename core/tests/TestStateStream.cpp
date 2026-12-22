@@ -138,6 +138,14 @@ TEST(StateHost_ASnapshotOfNothingIsStillSaidToBeDone) {
 namespace {
 constexpr int c_Moment = state::Config {}.ownCheckpoints; // how long the host has to come to a change of the guest's
 
+// The first value of a key, equal in both games, and long enough ago that a change of this game's is its own.
+void Joined(state::StateGuest& g, state::Key p_Key, int64_t p_Value) {
+    g.Local(p_Key, Value::Int(p_Value));
+    g.OnState({ { { p_Key, Value::Int(p_Value) } }, 0 });
+    for (int c = 0; c < state::Config {}.hostMovedCheckpoints; ++c)
+        g.OnCheckpoint({ 0 });
+}
+
 // Checkpoints that acknowledge p_Applied, until one makes the guest apply something or offer it; how many it took.
 int Checkpoints(state::StateGuest& g, uint64_t p_Applied, std::vector<std::pair<state::Key, Value>>& p_Applies, std::vector<state::Offer>& p_Offers, int p_Most = 50) {
     for (int c = 1; c <= p_Most; ++c) {
@@ -175,8 +183,7 @@ TEST(StateGuest_WhatAMessageChangedHereIsKeptUntilTheHostHasAppliedIt) {
 
 TEST(StateGuest_WhatAMessageChangedHereAndNotThereIsOfferedOnceApplied) {
     state::StateGuest g;
-    g.Local(1, Value::Int(0));
-    g.OnState(One(1, Value::Int(0), 0));
+    Joined(g, 1, 0);
     g.Sent(3);
     g.Local(1, Value::Int(5));
     std::vector<std::pair<state::Key, Value>> a;
@@ -191,8 +198,7 @@ TEST(StateGuest_WhatAMessageChangedHereAndNotThereIsOfferedOnceApplied) {
 TEST(StateGuest_WhatOnlyThisGameDidIsOffered) {
     for (const int s_How : { 0, 1, 2 }) { // the host takes it, does not take it, has moved on meanwhile
         state::StateGuest g;
-        g.Local(1, Value::Int(0));
-        g.OnState(One(1, Value::Int(0), 0));
+        Joined(g, 1, 0);
         g.Local(1, Value::Int(7));
         std::vector<std::pair<state::Key, Value>> a;
         std::vector<state::Offer> o;
@@ -262,17 +268,18 @@ TEST(StateGuest_WhatTheHostMovedLatelyIsNotOffered) {
     }
 }
 
-// What the snapshot changes here can start scenes the host has long behind it; what was equal says nothing.
-TEST(StateGuest_WhatTheSnapshotChangedIsTheHostsForAWhile) {
-    for (const bool s_Changed : { true, false }) {
+// What the snapshot changes here can start scenes the host has long behind it, and what it had moved before a
+// guest came (back) is not known: for a while nothing is taken for this game's own news.
+TEST(StateGuest_AtTheStartOfARunNothingIsOffered) {
+    for (const int s_Host : { 0, 5 }) {
         state::StateGuest g;
         g.Local(1, Value::Int(0));
-        g.OnState({ { { 1, Value::Int(s_Changed ? 5 : 0) } }, 0, state::StateMsg::Snapshot::Last });
+        g.OnState({ { { 1, Value::Int(s_Host) } }, 0, state::StateMsg::Snapshot::Last });
         g.TakeApplies();
         g.Local(1, Value::Int(3));
         std::vector<std::pair<state::Key, Value>> a;
         std::vector<state::Offer> o;
-        CHECK(Checkpoints(g, 0, a, o) == c_Moment && o.empty() == s_Changed);
+        CHECK(Checkpoints(g, 0, a, o) == c_Moment && o.empty() && AppliedTo(a, 1)->i == s_Host);
     }
 }
 
@@ -280,8 +287,7 @@ TEST(StateGuest_WhatTheSnapshotChangedIsTheHostsForAWhile) {
 TEST(StateGuest_AChangeIsOfferedOnceItRests) {
     for (const bool s_Rests : { true, false }) {
         state::StateGuest g;
-        g.Local(1, Value::Int(0));
-        g.OnState(One(1, Value::Int(0), 0));
+        Joined(g, 1, 0);
         std::vector<std::pair<state::Key, Value>> a;
         std::vector<state::Offer> o;
         int s_At = 0;
@@ -298,11 +304,26 @@ TEST(StateGuest_AChangeIsOfferedOnceItRests) {
     }
 }
 
+// Undone before the answer: the host has taken it by then, so that is the next change, back to where it began.
+TEST(StateGuest_AnOfferUndoneBeforeTheAnswerIsUndoneThereToo) {
+    state::StateGuest g;
+    Joined(g, 1, 0);
+    g.Local(1, Value::Int(1));
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    REQUIRE(Checkpoints(g, 0, a, o) && o.size() == 1);
+    g.Sent(1);
+    g.Local(1, Value::Int(0));
+    g.OnState(One(1, Value::Int(1), 1)); // taken
+    CHECK(Checkpoints(g, 1, a, o) == c_Moment && a.empty());
+    REQUIRE(o.size() == 1);
+    CHECK(o[0].value.i == 0 && o[0].base.i == 1);
+}
+
 // This game goes on while its offer is on the way: what it holds now is the next change, from what the host took.
 TEST(StateGuest_AChangeAfterAnOfferIsOfferedInItsTurn) {
     state::StateGuest g;
-    g.Local(1, Value::Int(0));
-    g.OnState(One(1, Value::Int(0), 0));
+    Joined(g, 1, 0);
     g.Local(1, Value::Int(1));
     std::vector<std::pair<state::Key, Value>> a;
     std::vector<state::Offer> o;
@@ -323,8 +344,7 @@ TEST(StateGuest_AChangeAfterAnOfferIsOfferedInItsTurn) {
 TEST(StateGuest_AnOfferTakenBackAgainAndAgainIsMadeEverMoreRarely) {
     for (const bool s_Takes : { true, false }) {
         state::StateGuest g;
-        g.Local(1, Value::Int(0));
-        g.OnState(One(1, Value::Int(0), 0));
+        Joined(g, 1, 0);
         uint64_t s_Sent = 0;
         int s_Offers = 0;
         for (int i = 0; i < 400; ++i) {
@@ -352,8 +372,7 @@ TEST(StateGuest_AnOfferTakenBackAgainAndAgainIsMadeEverMoreRarely) {
 // Given up, and then equal for a while: what this game changes after that is offered like anything else.
 TEST(StateGuest_AKeyGivenUpIsOfferedAgainOnceItHasSettled) {
     state::StateGuest g;
-    g.Local(1, Value::Int(0));
-    g.OnState(One(1, Value::Int(0), 0));
+    Joined(g, 1, 0);
     std::vector<std::pair<state::Key, Value>> a;
     std::vector<state::Offer> o;
     for (uint64_t n = 1; !g.Contested(1) && n < 10; ++n) {
@@ -376,8 +395,7 @@ TEST(StateGuest_AKeyGivenUpIsOfferedAgainOnceItHasSettled) {
 TEST(StateGuest_AnOfferNotTakenSaysNothingAboutALaterChange) {
     for (const int s_Later : { 1, 2 }) {
         state::StateGuest g;
-        g.Local(1, Value::Int(0));
-        g.OnState(One(1, Value::Int(0), 0));
+        Joined(g, 1, 0);
         g.Local(1, Value::Int(1));
         std::vector<std::pair<state::Key, Value>> a;
         std::vector<state::Offer> o;
@@ -397,11 +415,10 @@ TEST(StateGuest_WhatIsSteppedIsNeverOffered) {
     for (const bool s_Steps : { true, false }) { // whether taking key 2 counts up key 1 in the host's game
         state::StateGuest g;
         g.Steps(1);
-        for (const state::Key k : { 1, 2 }) {
-            g.Local(k, Value::Int(0));
-            g.OnState(One(k, Value::Int(0), 0));
+        for (const state::Key k : { 1, 2 })
+            Joined(g, k, 0);
+        for (const state::Key k : { 1, 2 })
             g.Local(k, Value::Int(1));
-        }
         std::vector<std::pair<state::Key, Value>> a;
         std::vector<state::Offer> o;
         REQUIRE(Checkpoints(g, 0, a, o) == c_Moment && a.empty() && o.size() == 1);

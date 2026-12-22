@@ -354,6 +354,7 @@ void SdkWorld::LetGoOfScene() {
     m_ItemSpawners.clear();
     m_SpawnerPickups.clear();
     m_PendingItems.clear();
+    m_ItemToldAt.clear();
     m_HiddenItemObjects.clear();
     m_WorldItems.clear();
     m_WorldBodyOutfits.clear();
@@ -4446,7 +4447,7 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
 
     m_NextItemScan = m_Now + 0.1;
     for (auto s_It = m_PendingItems.begin(); s_It != m_PendingItems.end();) {
-        if (TryApplyPeerItem(s_It->second.change))
+        if (TryApplyPeerItem(s_It->second))
             s_It = m_PendingItems.erase(s_It);
         else
             ++s_It;
@@ -4640,11 +4641,19 @@ void SdkWorld::ApplyPeerItem(const coop::ItemChange& p_Change) {
         FindDoors();
 
     RememberItemChange(p_Change);
+    if (!ItemUnderWay(p_Change.id))
+        m_ItemToldAt[p_Change.id] = m_Now;
 
     if (TryApplyPeerItem(p_Change))
         m_PendingItems.erase(p_Change.id);
     else if (m_PendingItems.size() < 2048 || m_PendingItems.contains(p_Change.id))
-        m_PendingItems.insert_or_assign(p_Change.id, PendingItem { p_Change, m_Now });
+        m_PendingItems.insert_or_assign(p_Change.id, p_Change);
+}
+
+// The partner told of it, and it has no place here yet, or this game is still making it.
+bool SdkWorld::ItemUnderWay(uint64_t p_Id) const {
+    const auto s_Copy = m_Copies.find(p_Id);
+    return m_PendingItems.contains(p_Id) || (s_Copy != m_Copies.end() && s_Copy->second.ticket && !s_Copy->second.item && !s_Copy->second.hidden);
 }
 
 void SdkWorld::RememberItemChange(const coop::ItemChange& p_Change) {
@@ -4863,7 +4872,7 @@ void SdkWorld::UpdateCopies() {
         }
 
         if (!s_Copy.hidden)
-            m_PendingItems.try_emplace(s_It->first, PendingItem { s_Copy.placement, s_Copy.askedAt });
+            m_PendingItems.try_emplace(s_It->first, s_Copy.placement);
         s_It = m_Copies.erase(s_It);
     }
 }
@@ -7626,14 +7635,14 @@ std::optional<bool> ReadScriptBool(const ZEntityRef& p_Ref, const char* p_Name) 
     return std::nullopt;
 }
 
-ZEntityRef ReadScriptEntity(const ZEntityRef& p_Ref, const char* p_Name) {
+ZEntityRef ReadScriptEntity(const ZEntityRef& p_Ref, uint32_t p_Id) {
     std::string_view s_Type;
-    if (const auto* s_Data = PropertyAddress(p_Ref, p_Name, &s_Type)) {
+    if (const auto* s_Data = PropertyAddress(p_Ref, p_Id, &s_Type)) {
         if (s_Type == "ZEntityRef" || s_Type.starts_with("TEntityRef<"))
             return *reinterpret_cast<const ZEntityRef*>(s_Data);
         return {};
     }
-    const auto s_Resolved = p_Ref.GetProperty<ZEntityRef>(WorldScript::PinId(p_Name));
+    const auto s_Resolved = p_Ref.GetProperty<ZEntityRef>(p_Id);
     const auto* s_Id = s_Resolved.GetTypeID();
     const auto* s_Info = s_Id ? s_Id->GetTypeInfo() : nullptr;
     if (!s_Info || !s_Info->pszTypeName || !s_Resolved.GetData())
@@ -7641,6 +7650,10 @@ ZEntityRef ReadScriptEntity(const ZEntityRef& p_Ref, const char* p_Name) {
     s_Type = s_Info->pszTypeName;
     return s_Type == "ZEntityRef" || s_Type.starts_with("TEntityRef<") ?
         *static_cast<const ZEntityRef*>(s_Resolved.GetData()) : ZEntityRef();
+}
+
+ZEntityRef ReadScriptEntity(const ZEntityRef& p_Ref, const char* p_Name) {
+    return ReadScriptEntity(p_Ref, WorldScript::PinId(p_Name));
 }
 
 using SpeechBinding = TEntityRef<ICharacterSpeakController>;
@@ -8699,8 +8712,14 @@ void SdkWorld::FindDoors() {
                 s_Outcomes.Connect(s_Output(s_Nodes[s_Link.fromID], s_Link.fromPinName), s_Pin(s_Nodes[s_Link.toID].ref, s_Link.toPinName, Side::Output));
 
         for (const auto& s_Link : s_Template.pinConnections) {
-            if (s_Valid(s_Link) && s_Nodes[s_Link.toID].ref && CatalogueRules::StepsValue(s_Link.toPinName))
-                m_SteppedObjects.insert(s_Nodes[s_Link.toID].ref.m_pObj);
+            if (s_Valid(s_Link) && s_Nodes[s_Link.toID].ref && CatalogueRules::StepsValue(s_Link.toPinName)) {
+                const auto& s_Stepped = s_Nodes[s_Link.toID].ref;
+                m_SteppedObjects.insert(s_Stepped.m_pObj);
+                // Or what it stands for: a machine's proxy, a setter or proxy of a value.
+                for (const uint32_t s_Property : { MissionGraph::c_StateControlOfProxy, PinId("m_rValueEntity") })
+                    if (const auto s_Behind = ReadScriptEntity(s_Stepped, s_Property))
+                        m_SteppedObjects.insert(s_Behind.m_pObj);
+            }
             if (!s_Valid(s_Link) || !s_Nodes[s_Link.toID].value || !s_Nodes[s_Link.fromID].ref)
                 continue;
             const bool s_Own = CatalogueRules::IsLocalWriter(NativeTypeName(s_Nodes[s_Link.fromID].ref));
@@ -12006,11 +12025,9 @@ bool SdkWorld::CarryingOut() {
     // The first two give up by themselves. An item or a body can wait for its place for good, and must not
     // hold back everything after it.
     constexpr double c_Patience = 10.0;
-    const auto s_Fresh = [&](const auto& p_Pending) { return m_Now - p_Pending.second.since < c_Patience; };
-    return !m_PendingMissionActions.empty() || !m_PendingPresence.empty() || std::ranges::any_of(m_PendingItems, s_Fresh) ||
-        std::ranges::any_of(m_PendingBodies, s_Fresh) ||
-        // One this game had to have made is asked for, and not there yet.
-        std::ranges::any_of(m_Copies, [&](const auto& p_Copy) { return p_Copy.second.ticket && !p_Copy.second.item && !p_Copy.second.hidden && m_Now - p_Copy.second.askedAt < c_Patience; });
+    std::erase_if(m_ItemToldAt, [&](const auto& p_Item) { return m_Now - p_Item.second >= c_Patience || !ItemUnderWay(p_Item.first); });
+    return !m_PendingMissionActions.empty() || !m_PendingPresence.empty() || !m_ItemToldAt.empty() ||
+        std::ranges::any_of(m_PendingBodies, [&](const auto& p_Body) { return m_Now - p_Body.second.since < c_Patience; });
 }
 
 void SdkWorld::ResolveAct(const coop::MissionAct& p_Act, coop::ActVerdict p_Verdict) {

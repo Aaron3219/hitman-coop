@@ -113,19 +113,19 @@ struct Model {
 
     std::string failure;
 
-    // Both games start in sync: the first snapshot and a checkpoint are delivered.
+    // Both games start in sync: the first snapshot is delivered, and the start of the run is over.
     Model() {
         for (int k = 0; k < c_Keys; ++k) {
             host.Changed(k, Value::Int(0));
             guest.Local(k, Value::Int(0));
         }
-        for (bool s_Checked = false; !s_Checked;) {
-            const auto out = host.Tick(0.0);
+        for (int s_Checked = 0; s_Checked <= c_HostMoved; now += 0.5) {
+            const auto out = host.Tick(now);
             for (const auto& st : out.states)
                 guest.OnState(st);
             if (out.checkpoint)
                 guest.OnCheckpoint(*out.checkpoint);
-            s_Checked = out.checkpoint.has_value();
+            s_Checked += out.checkpoint.has_value();
         }
         guest.TakeApplies();
     }

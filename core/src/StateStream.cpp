@@ -146,7 +146,7 @@ void StateGuest::Repair(Key p_Key, Entry& e) {
 }
 
 // The host's value is another than before (or the first).
-void StateGuest::News(Entry& e, bool p_First) {
+void StateGuest::News(Entry& e) {
     // The repairs were about the value before: whatever took that one back may not mind this one.
     Settle(e);
     if (e.offered == e.host) {
@@ -155,10 +155,11 @@ void StateGuest::News(Entry& e, bool p_First) {
         if (e.local != e.host)
             e.own.emplace();
     }
-    // At the start of a run, only what it changes here: that may start scenes the host has long behind it.
-    else if (!p_First || e.local != e.host) {
+    // The first value of a run too: what it moved before that is not known, and what the snapshot changes here
+    // may start scenes it has long behind it.
+    else {
         e.hostMovedAt = m_Checkpoints;
-        if (e.own)
+        if (e.own && !e.steps)
             e.own->all = 0; // it may be coming through the same stages
     }
     if (e.local == e.host)
@@ -170,7 +171,7 @@ void StateGuest::TakeHostValue(Key p_Key, Entry& e, Value p_Value, uint64_t p_Ap
     const std::optional<Value> s_Before = e.host;
     e.host = p_Value;
     if (s_Before != e.host)
-        News(e, !s_Before);
+        News(e);
     if (CaughtUp(p_Applied))
         e.touched = false;
     // A key that changed here waits for the host to apply whatever this game sent: that may have been

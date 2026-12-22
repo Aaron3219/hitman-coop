@@ -603,11 +603,11 @@ public:
     std::unordered_set<uint64_t> m_SpawnerPickups;
     std::unordered_map<uint64_t, coop::ItemChange> m_WorldItems;
     std::unordered_map<uint64_t, std::string> m_WorldBodyOutfits;
-    struct PendingItem {
-        coop::ItemChange change;
-        double since; // when the partner told of it
-    };
-    std::unordered_map<uint64_t, PendingItem> m_PendingItems;
+    std::unordered_map<uint64_t, coop::ItemChange> m_PendingItems;
+    // When the partner told of an item that is not where it should be yet, for CarryingOut: the first time, while
+    // it is under way.
+    std::unordered_map<uint64_t, double> m_ItemToldAt;
+    bool ItemUnderWay(uint64_t p_Id) const;
     std::unordered_map<uint64_t, const void*> m_HiddenItemObjects;
     void RememberItemChange(const coop::ItemChange& p_Change);
     bool TryApplyPeerItem(const coop::ItemChange& p_Change);

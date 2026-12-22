@@ -324,6 +324,9 @@ inline constexpr uint64_t c_StateTemplate = 0x00C361CD02B71F1E;
 inline constexpr uint64_t c_StateEntity = 0x101C483D6AC6D733;
 inline constexpr uint64_t c_StateSetTemplate = 0x00C854B2D821C680;
 inline constexpr uint64_t c_StateSetProxy = 0xD6ED03FEB3794C79;
+// The state machine a StateControlProxy stands for: the property's id, its name is not known. Of the 238 in the
+// game's missions that are told "next state", each names a StateControl in its own brick.
+inline constexpr uint32_t c_StateControlOfProxy = 0xD5AB91FF;
 inline constexpr uint64_t c_DartmoorScenario = 0x0061ABD80908FB2A;
 // FX_Footsteps_01. The shoe flag starts true and ShouldDoFootsteps normally
 // updates it on an edge. Walking also depends on a cached operation.

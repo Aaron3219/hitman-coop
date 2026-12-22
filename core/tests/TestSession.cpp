@@ -3614,7 +3614,7 @@ TEST(Session_AKillNotCarriedOutYetIsNotSaidToBeApplied) {
         d.Start();
         d.ClientLoads(c_Miami, 4, 0.3f);
         REQUIRE(d.StepUntilSynced(5.0));
-        d.Step(3.0);
+        d.Step(34.0); // past the start of the run, in which nothing is offered
         constexpr uint64_t c_Npc = 0x1002;
         const auto s_Dead = state::Value::Bool(true); // key 0, false until then
         REQUIRE(clientMission.values[0] == state::Value::Bool(false));
@@ -3695,7 +3695,7 @@ TEST(Session_WhatIsNotToldYetIsNotOffered) {
         d.Start();
         d.ClientLoads(c_Miami, 1, 0.f);
         REQUIRE(d.StepUntilSynced(5.0));
-        d.Step(3.0, false);
+        d.Step(34.0, false); // past the start of the run, in which nothing is offered
         constexpr uint64_t c_Npc = 0x1000;
         const auto s_Set = state::Value::Bool(true); // keys 0 and 6, false until then
         const auto Offered = [&] { return d.client.Mission()->Summarize(d.t).offered; };

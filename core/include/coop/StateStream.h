@@ -51,8 +51,9 @@ struct Config {
     int ownCheckpoints = 6;          // a change of the guest's has come to rest after this many, and the host has
                                      // had them to come to it by itself
     int ownCheckpointsMax = 20;      // one that never comes to rest, and the host does not move either: the host's
-                                     // value stands after this many
-    int hostMovedCheckpoints = 60;   // a key the host's game moved by itself is its own business for this many
+                                     // value stands after this many. One that is stepped waits no longer at all
+    int hostMovedCheckpoints = 60;   // a key the host's game moved by itself is its own business for this many; so is
+                                     // every key at the start of a run
     size_t valuesPerMsg = 80;        // a message holds at most this many values
 };
 
@@ -196,7 +197,7 @@ private:
     // The host has applied everything this game has done that it tells it of.
     bool CaughtUp(uint64_t p_Applied) const { return p_Applied >= m_Sent && !m_Untold && m_Offers.empty(); }
     bool HostMovedLately(const Entry& e) const { return e.hostMovedAt && m_Checkpoints - *e.hostMovedAt < static_cast<uint64_t>(m_Config.hostMovedCheckpoints); }
-    void News(Entry& e, bool p_First);
+    void News(Entry& e);
     void Apply(Key p_Key, Entry& e);
     void Repair(Key p_Key, Entry& e);
     static void Settle(Entry& e);

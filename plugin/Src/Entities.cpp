@@ -25,18 +25,20 @@ MemberKeys KeysFor(const SceneKeys::Conversations& p_Catalog, ZEntityBlueprintFa
 }
 
 const uint8_t* PropertyAddress(const ZEntityRef& p_Ref, const char* p_Name, std::string_view* p_TypeName) {
+    return PropertyAddress(p_Ref, Hash::Crc32(p_Name, std::strlen(p_Name)), p_TypeName);
+}
+
+const uint8_t* PropertyAddress(const ZEntityRef& p_Ref, uint32_t p_Id, std::string_view* p_TypeName) {
     const auto* s_Entity = p_Ref.GetEntity();
     const auto* s_Type = s_Entity ? s_Entity->GetType() : nullptr;
 
     if (!s_Type || !s_Type->m_pPropertyData)
         return nullptr;
 
-    const uint32_t s_Id = Hash::Crc32(p_Name, std::strlen(p_Name));
-
     for (uint32_t i = 0; i < s_Type->m_pPropertyData->size(); ++i) {
         const SPropertyData& s_Property = (*s_Type->m_pPropertyData)[i];
 
-        if (s_Property.m_nPropertyID != s_Id)
+        if (s_Property.m_nPropertyID != p_Id)
             continue;
 
         const auto* s_Info = s_Property.GetPropertyInfo();
