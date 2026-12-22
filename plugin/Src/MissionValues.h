@@ -22,9 +22,10 @@ public:
     // A template's blueprint loads (resource loader thread): whether it only holds a value.
     void Capture(uint64_t p_Resource, const STemplateEntityBlueprint& p_Data);
 
-    // Walks the scene's parts, each with its key. p_Private: values that are one player's own.
+    // Walks the scene's parts, each with its key. p_Private: values that are one player's own. p_Stepped:
+    // what an input steps from what it holds (CatalogueRules::StepsValue), or the template it is in.
     void Build(const std::vector<std::pair<ZEntityRef, uint64_t>>& p_Parts, const SceneKeys::Conversations& p_Conversations,
-        const std::unordered_set<const void*>& p_Private);
+        const std::unordered_set<const void*>& p_Private, const std::unordered_set<const void*>& p_Stepped);
     bool Built() const { return m_Built; }
     // The scene is cleared.
     void Clear();
@@ -48,6 +49,7 @@ private:
         ZEntityRef ref;
         CatalogueRules::Rule rule;
         std::string type;
+        bool steps = false;
         std::vector<std::pair<ZEntityRef, const uint8_t*>> states; // a machine's, in its order, with where each says it is current
     };
     struct Holder {
@@ -65,7 +67,7 @@ private:
     };
 
     std::vector<Holder> FindHolders(const std::vector<std::pair<ZEntityRef, uint64_t>>& p_Parts, const SceneKeys::Conversations& p_Conversations,
-        const std::unordered_set<const void*>& p_Private, LeftOut& p_LeftOut);
+        const std::unordered_set<const void*>& p_Private, const std::unordered_set<const void*>& p_Stepped, LeftOut& p_LeftOut);
     static Machines ResolveMachines(std::vector<Holder>& p_Holders);
     bool IsValueTemplate(ZEntityBlueprintFactoryBase* p_Factory);
     // What a holder has now; nothing if it cannot be read.

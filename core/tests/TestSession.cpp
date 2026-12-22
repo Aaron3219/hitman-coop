@@ -3680,6 +3680,51 @@ TEST(Session_AKillNotToldYetIsNotTakenBack) {
         }
 }
 
+// What the guest noticed and has not told of yet is not offered as something the host may have missed: the message
+// about it does that. The wait ends also where there is never a message, or nothing would be offered or repaired again.
+TEST(Session_WhatIsNotToldYetIsNotOffered) {
+    enum class How { LongTakedown, NeverSure, GoneFromTheList };
+    for (const How s_How : { How::LongTakedown, How::NeverSure, How::GoneFromTheList }) {
+        Duo d(4242);
+        SameMission hostMission, clientMission;
+        MissionSync::Config full;
+        full.full = true;
+        d.host.SetMissionWorld(&hostMission, full);
+        d.client.SetMissionWorld(&clientMission, full);
+        d.HostLoads(c_Miami, 1);
+        d.Start();
+        d.ClientLoads(c_Miami, 1, 0.f);
+        REQUIRE(d.StepUntilSynced(5.0));
+        d.Step(3.0, false);
+        constexpr uint64_t c_Npc = 0x1000;
+        const auto s_Set = state::Value::Bool(true); // keys 0 and 6, false until then
+        const auto Offered = [&] { return d.client.Mission()->Summarize(d.t).offered; };
+        if (s_How == How::LongTakedown) {
+            d.clientWorld.pose.rotations.resize(2);
+            d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+            d.clientWorld.victimTakedown = true;
+            d.Step(1.0, false);
+            d.clientWorld.victim.flags = 0;
+        }
+        else {
+            d.clientWorld.noKillEvent.insert(c_Npc); // dead here, and nothing says that it was killed here
+        }
+        d.clientWorld.npcs[c_Npc].flags = 0;
+        clientMission.values[0] = s_Set;
+        d.Step(s_How == How::GoneFromTheList ? 1.0 : 5.5, false);
+        CHECK_MSG(Offered() == 0, "case %d: offered before it was told", static_cast<int>(s_How));
+        if (s_How == How::LongTakedown)
+            d.clientWorld.victim = {};
+        else if (s_How == How::GoneFromTheList)
+            d.clientWorld.npcs.erase(c_Npc);
+        d.Step(4.0, false);
+        clientMission.values[6] = s_Set; // something else, later
+        d.Step(6.0, false);
+        CHECK_MSG(hostMission.values[6] == s_Set && clientMission.values[0] == s_Set && d.client.Mission()->Summarize(d.t).applied == 0,
+            "case %d: %llu offered", static_cast<int>(s_How), static_cast<unsigned long long>(Offered()));
+    }
+}
+
 // A takedown tells its outcome with the end of the pair, not with a message of its own, and the guest's script
 // can note the death while the move still holds the body. The host's game may be slow to follow here too.
 TEST(Session_ATakedownsDeathIsKeptUntilTheHostHasCarriedItOut) {

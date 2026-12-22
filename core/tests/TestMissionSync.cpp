@@ -2,6 +2,7 @@
 #include "coop/MissionSync.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <deque>
 #include <map>
@@ -551,7 +552,7 @@ TEST(MissionSync_InFullModeWhatTheHostDoesNotTakeIsRepaired) {
     p.Step(3.0);
     CHECK(!p.guestWorld.Get(1004) && !p.hostWorld.Get(1004)); // repaired
     CHECK(p.guest.Summarize(p.t).offered == 1 && p.host.Summarize(p.t).offered == 1 && p.host.Summarize(p.t).taken == 0);
-    CHECK(Has(p.hostLog, "00000000000003ec is 1, from 0: not taken"));
+    CHECK(Has(p.hostLog, "00000000000003ec went from 0 to 1: not taken, this game does not accept it (0 here now)"));
     CHECK(p.guest.Summarize(p.t).repairs >= 1);
 }
 
@@ -606,6 +607,63 @@ TEST(MissionSync_WhatOnlyTheGuestDidReachesTheHost) {
     CHECK(!p.hostWorld.Get(1004) && p.guest.Summarize(p.t).equal == 6);
 }
 
+// Both games' copies of a scene count up the same number, or move the same machine to its next state: each
+// game's own step comes on top of what it holds, also where that is the host's value already.
+TEST(MissionSync_AStepBothGamesTakeCountsOnce) {
+    for (const bool s_Known : { true, false }) // the wiring says it is stepped; or it does not show
+        for (const double s_Behind : { -5.0, -1.0, 0.1, 1.0, 5.0, 25.0, 60.0 })
+            for (int s_Phase = 0; s_Phase < 10; ++s_Phase) {
+                if (!s_Known && (s_Behind < -3.0 || s_Behind > 30.0))
+                    continue; // (docs/sync-design.md, section 9)
+                Pair p(Full(), Full());
+                for (auto* w : { &p.hostWorld, &p.guestWorld }) {
+                    w->AddBrick(100, 1000, 1);
+                    w->entries[0].kind = Value::Kind::Int;
+                    w->entries[0].steps = s_Known;
+                    w->values[0] = Value::Int(3);
+                }
+                p.Start();
+                p.Step(3.0 + 0.05 * s_Phase);
+                auto &s_First = s_Behind < 0 ? p.guestWorld : p.hostWorld, &s_Second = s_Behind < 0 ? p.hostWorld : p.guestWorld;
+                ++s_First.values[0].i;
+                p.Step(std::abs(s_Behind));
+                ++s_Second.values[0].i;
+                p.Step(12.0);
+                CHECK_MSG(p.hostWorld.values[0].i == 4 && p.guestWorld.values[0].i == 4, "known %d, guest %.1f s behind, phase %d: %lld there, %lld here", s_Known, s_Behind,
+                    s_Phase, static_cast<long long>(p.hostWorld.values[0].i), static_cast<long long>(p.guestWorld.values[0].i));
+            }
+}
+
+// A scene that goes through several stages, the guest's copy ahead by less than the moment the host has: neither goes back.
+TEST(MissionSync_AGuestAheadThroughSeveralStagesIsNotSetBack) {
+    for (const double s_Stage : { 0.5, 1.0, 2.0, 5.0 })
+        for (const double s_Ahead : { 0.5, 1.5, 2.4 })
+            for (int s_Phase = 0; s_Phase < 10; ++s_Phase) {
+                Pair p(Full(), Full());
+                for (auto* w : { &p.hostWorld, &p.guestWorld }) {
+                    w->AddBrick(100, 1000, 1);
+                    w->entries[0].kind = Value::Kind::Int;
+                    w->values[0] = Value::Int(0);
+                }
+                p.Start();
+                p.Step(3.0 + 0.05 * s_Phase);
+                const double s_Began = p.t;
+                int64_t s_Last[2] = {};
+                int s_Back = 0, s_Told[2] = {};
+                for (; p.t < s_Began + 6 * s_Stage + 10.0; p.Step(0.05)) {
+                    for (const int g : { 0, 1 }) { // the host's scene, the guest's
+                        auto& v = (g ? p.guestWorld : p.hostWorld).values[0];
+                        const int s_Now = std::clamp(static_cast<int>((p.t - s_Began - (g ? 0.0 : s_Ahead)) / s_Stage + 1.0), 0, 6);
+                        if (s_Now > s_Told[g])
+                            v = Value::Int(s_Told[g] = s_Now);
+                        s_Back += v.i < s_Last[g];
+                        s_Last[g] = v.i;
+                    }
+                }
+                CHECK_MSG(!s_Back && p.guestWorld.applies == 0 && p.hostWorld.values[0].i == 6, "stages of %.1f s, %.1f s ahead, phase %d: went back %d times", s_Stage, s_Ahead, s_Phase, s_Back);
+            }
+}
+
 // The guest's copy of a scene runs behind the host's, whose story has moved on: nothing goes back.
 TEST(MissionSync_AGuestBehindTheHostDoesNotTakeItBack) {
     OfferPair p;
@@ -613,7 +671,7 @@ TEST(MissionSync_AGuestBehindTheHostDoesNotTakeItBack) {
     p.Step(4.0);
     REQUIRE(p.guestWorld.Get(1004));
     p.guestWorld.Set(1004, false); // the start of the scene here clears what its end has set there
-    p.Step(3.0);
+    p.Step(4.0);
     CHECK(p.guestWorld.Get(1004));
     p.Step(10.0);
     CHECK(p.hostWorld.Get(1004) && p.hostWorld.applies == 0);
@@ -636,9 +694,10 @@ TEST(MissionSync_ANumberTheGuestCountedIsNotCountedTwice) {
         p.guestWorld.Set(1001, true); // a clue found, and counted
         p.guestWorld.values[0] = Value::Int(4);
         p.Step(8.0);
-        CHECK_MSG(p.hostWorld.values[0].i == 4 && p.guestWorld.values[0].i == 4 && p.hostWorld.Get(1001), "wired %d: %lld there, %lld here", s_Wired,
+        const int64_t s_Count = s_Wired ? 4 : 3; // the host's count stands: what stepped it only here is not known
+        CHECK_MSG(p.hostWorld.values[0].i == s_Count && p.guestWorld.values[0].i == s_Count && p.hostWorld.Get(1001), "wired %d: %lld there, %lld here", s_Wired,
             static_cast<long long>(p.hostWorld.values[0].i), static_cast<long long>(p.guestWorld.values[0].i));
-        CHECK(p.guestWorld.applies == 0);
+        CHECK(p.guestWorld.applies == (s_Wired ? 0 : 1));
     }
 }
 
@@ -652,6 +711,40 @@ TEST(MissionSync_AnOfferThatDoesNotFitIsNotTaken) {
     CHECK(p.hostWorld.applies == 0 && p.host.Summarize(p.t).taken == 0);
     p.host.OnOffer({ 1, { { 1001, Value::Bool(true), Value::Bool(false) } } }, p.t);
     CHECK(p.hostWorld.Get(1001) && p.host.Summarize(p.t).taken == 1);
+}
+
+// The host reads its game before it takes anything, and again after each: a value it changed a moment ago, or one that
+// taking the last has set, is not the one the guest changed.
+TEST(MissionSync_AnOfferIsHeldAgainstWhatTheHostHoldsNow) {
+    OfferPair p;
+    p.hostWorld.Set(1001, true); // not read yet
+    p.hostWorld.wires[1002] = 1003;
+    p.host.OnOffer({ 1, { { 1001, Value::Bool(false), Value::Bool(false) }, { 1002, Value::Bool(true), Value::Bool(false) }, { 1003, Value::Bool(true), Value::Bool(false) } } }, p.t);
+    CHECK(p.hostWorld.Get(1001) && p.hostWorld.applies == 1);
+    CHECK(Has(p.hostLog, "00000000000003e9 went from 0 to 0: not taken, this game's has changed since (1 here now)"));
+    CHECK(Has(p.hostLog, "00000000000003eb went from 0 to 1: so already (1 here now)"));
+}
+
+TEST(MissionSync_ManyOffersAtOnceAllArrive) {
+    Pair p(Full(), Full());
+    for (auto* w : { &p.hostWorld, &p.guestWorld })
+        w->AddBrick(100, 1000, 100);
+    p.Start();
+    p.Step(3.0);
+    for (uint64_t k = 1000; k < 1100; ++k)
+        p.guestWorld.Set(k, true);
+    p.Step(6.0);
+    CHECK_MSG(p.hostWorld.applies == 100 && p.guestWorld.applies == 0, "%d taken", p.hostWorld.applies);
+}
+
+// What waits to be offered, or for the answer, is no value the games disagree on.
+TEST(MissionSync_AnOfferedValueIsNotNamedAsDifferent) {
+    OfferPair p;
+    p.guestWorld.Set(1004, true);
+    p.Step(2.8);
+    CHECK(p.guest.Summarize(p.t).settling == 1 && p.guest.Summarize(p.t).different == 0);
+    p.Step(4.0);
+    CHECK(p.hostWorld.Get(1004) && !Has(p.guestLog, "differs"));
 }
 
 // Only comparing, or with the switch in one game only, nothing of the guest's reaches the host.
@@ -894,7 +987,7 @@ TEST(MissionSync_InFullModeADifferenceCountsOnceItHasLastedToo) {
     p.Step(0.5);
     auto s = p.guest.Summarize(p.t);
     CHECK_MSG(s.settling == 1 && s.different == 0, "%zu settling, %zu different", s.settling, s.different);
-    p.Step(3.0);
+    p.Step(6.0); // offered, not taken, and the host's value not taken here
     s = p.guest.Summarize(p.t);
     CHECK_MSG(s.settling == 0 && s.different == 1, "%zu settling, %zu different", s.settling, s.different);
 }

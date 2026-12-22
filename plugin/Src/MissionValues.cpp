@@ -78,12 +78,13 @@ void MissionValues::Clear() {
 }
 
 std::vector<MissionValues::Holder> MissionValues::FindHolders(const std::vector<std::pair<ZEntityRef, uint64_t>>& p_Parts,
-    const SceneKeys::Conversations& p_Conversations, const std::unordered_set<const void*>& p_Private, LeftOut& p_LeftOut) {
+    const SceneKeys::Conversations& p_Conversations, const std::unordered_set<const void*>& p_Private,
+    const std::unordered_set<const void*>& p_Stepped, LeftOut& p_LeftOut) {
     std::vector<Holder> s_Holders;
     std::unordered_set<const void*> s_Seen;
     for (uint32_t b = 0; b < p_Parts.size(); ++b) {
         const auto& [s_Part, s_PartKey] = p_Parts[b];
-        const auto Add = [&](uint64_t p_Key, const ZEntityRef& p_Ref) {
+        const auto Add = [&](uint64_t p_Key, const ZEntityRef& p_Ref, bool p_Steps) {
             std::string s_Name = NativeTypeName(p_Ref);
             const auto s_Rule = CatalogueRules::Classify(s_Name);
             // A template whose root is the holder shows it twice, as the placement and as its
@@ -102,12 +103,12 @@ std::vector<MissionValues::Holder> MissionValues::FindHolders(const std::vector<
                     CoopLog::Warn("catalog", s_Name + " has no " + s_Rule.field + " in this version of the game");
                 return;
             }
-            s_Holders.push_back({ p_Key, b, { s_At, ValueKind(s_Rule.kind), p_Ref, s_Rule, std::move(s_Name), {} } });
+            s_Holders.push_back({ p_Key, b, { s_At, ValueKind(s_Rule.kind), p_Ref, s_Rule, std::move(s_Name), p_Steps || s_Rule.kind == CatalogueRules::Kind::Int, {} } });
         };
         // Mission state only (CatalogueRules::IsValueTemplate): what the brick places directly,
         // and what sits inside value templates placed there; nothing inside anything else.
-        std::function<void(ZEntityType**, ZEntityBlueprintFactoryBase*, uint64_t, int)> s_Walk =
-            [&](ZEntityType** p_Entity, ZEntityBlueprintFactoryBase* p_Blueprint, uint64_t p_Key, int p_Depth) {
+        std::function<void(ZEntityType**, ZEntityBlueprintFactoryBase*, uint64_t, bool, int)> s_Walk =
+            [&](ZEntityType** p_Entity, ZEntityBlueprintFactoryBase* p_Blueprint, uint64_t p_Key, bool p_Steps, int p_Depth) {
                 if (!p_Entity || !p_Blueprint || p_Depth > 8)
                     return;
                 const int64_t s_Count = p_Blueprint->GetSubEntitiesCount();
@@ -117,14 +118,16 @@ std::vector<MissionValues::Holder> MissionValues::FindHolders(const std::vector<
                     if (!s_Sub)
                         continue;
                     const uint64_t s_Key = s_Keys.Hop(p_Key, p_Blueprint->GetSubEntityId(i));
-                    Add(s_Key, ZEntityRef(s_Sub));
+                    // The input can be the template's, which hands it on to the holder inside.
+                    const bool s_Steps = p_Steps || p_Stepped.contains(s_Sub);
+                    Add(s_Key, ZEntityRef(s_Sub), s_Steps);
                     auto* s_Child = p_Blueprint->GetSubEntityBlueprint(i);
                     if (IsValueTemplate(s_Child))
-                        s_Walk(s_Sub, s_Child, s_Key, p_Depth + 1);
+                        s_Walk(s_Sub, s_Child, s_Key, s_Steps, p_Depth + 1);
                 }
             };
-        Add(s_PartKey, s_Part);
-        s_Walk(s_Part.m_pObj, s_Part.GetBlueprintFactory(), s_PartKey, 0);
+        Add(s_PartKey, s_Part, false);
+        s_Walk(s_Part.m_pObj, s_Part.GetBlueprintFactory(), s_PartKey, false, 0);
     }
     return s_Holders;
 }
@@ -170,29 +173,31 @@ MissionValues::Machines MissionValues::ResolveMachines(std::vector<Holder>& p_Ho
 }
 
 void MissionValues::Build(const std::vector<std::pair<ZEntityRef, uint64_t>>& p_Parts, const SceneKeys::Conversations& p_Conversations,
-    const std::unordered_set<const void*>& p_Private) {
+    const std::unordered_set<const void*>& p_Private, const std::unordered_set<const void*>& p_Stepped) {
     Clear();
     const auto s_Start = std::chrono::steady_clock::now();
     LeftOut s_LeftOut;
-    auto s_Holders = FindHolders(p_Parts, p_Conversations, p_Private, s_LeftOut);
+    auto s_Holders = FindHolders(p_Parts, p_Conversations, p_Private, p_Stepped, s_LeftOut);
     const auto s_Machines = ResolveMachines(s_Holders);
 
     // A brick is named by its key: two scene parts can share a resource id (the scene's root and a
     // brick of the same resource), and their keys tell them apart.
     std::vector<std::vector<coop::catalogue::Entry>> s_Digests(p_Parts.size());
+    size_t s_Steps = 0;
     for (auto& h : s_Holders) {
         if (h.slot.rule.kind == CatalogueRules::Kind::Machine ? h.slot.states.empty() : s_Machines.states.contains(h.slot.ref.m_pObj))
             continue;
         s_Digests[h.brick].push_back({ h.key, static_cast<uint8_t>(h.slot.rule.kind) });
-        m_Entries.push_back({ h.key, h.brick, h.slot.kind, h.slot.rule.kind == CatalogueRules::Kind::Int });
+        m_Entries.push_back({ h.key, h.brick, h.slot.kind, h.slot.steps });
+        s_Steps += h.slot.steps;
         m_Slots.push_back(std::move(h.slot));
     }
     for (size_t b = 0; b < p_Parts.size(); ++b)
         m_Bricks.push_back({ p_Parts[b].second, coop::catalogue::Digest(std::move(s_Digests[b])) });
     m_Built = true;
     CoopLog::Fmt(coop::LogLevel::Info, "catalog", "mission catalogue: %zu keys in %zu bricks, %zu of them state machines (%zu left out: a state not found), "
-        "%zu values left out as one player's own, %zu that cannot be read, built in %.0f ms", m_Entries.size(), m_Bricks.size(), s_Machines.whole,
-        s_Machines.leftOut, s_LeftOut.oneSided, s_LeftOut.unreadable,
+        "%zu stepped from what they hold, %zu values left out as one player's own, %zu that cannot be read, built in %.0f ms", m_Entries.size(), m_Bricks.size(), s_Machines.whole,
+        s_Machines.leftOut, s_Steps, s_LeftOut.oneSided, s_LeftOut.unreadable,
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_Start).count());
 }
 

@@ -33,6 +33,13 @@ TEST(CatalogueRules_WhatTheProfileKeepsIsNotSynced) {
     CHECK(!CatalogueRules::IsValueTemplate("PersistentBool") && !CatalogueRules::IsValueTemplate("persistentbool"));
 }
 
+TEST(CatalogueRules_StepsAreToldByTheirInput) {
+    for (const char* p : { "Increment", "Decrement", "Toggle", "NextState", "PreviousState" })
+        CHECK_MSG(CatalogueRules::StepsValue(p), "%s", p);
+    for (const char* p : { "SetTrue", "SetFalse", "SetValue", "SetCurrent", "InitialState", "Poll", "" })
+        CHECK_MSG(!CatalogueRules::StepsValue(p), "%s", p);
+}
+
 TEST(CatalogueRules_ValueTemplatesAreToldByTheirRootName) {
     for (const char* t : { "State", "State_Default", "ValueBool_Basic", "valuebool_basic", "ValueBool_Timeout", "ValueBool_Monostable", "ValueInt_StepCount",
              "ValueInt_Basic", "ValueInt", "ValueBool", "StateControl" })

@@ -30,7 +30,7 @@ EQUAL = re.compile(r"\bequal again: ([0-9a-f]{16})")
 TOTALS = re.compile(r"(mission sync: \d+ keys.*|values compared: \d+ keys in .*)")
 LEFT_OUT = re.compile(r"\d+ of the mission's \d+ parts left out.*")
 REFUSED = re.compile(r"\| act \d+, [0-9a-f]{16} pin [0-9a-f]{8}: refused")
-OFFERED = re.compile(r"\| the partner's [0-9a-f]{16} is -?\d+, from -?\d+: (taken|not taken),")
+OFFERED = re.compile(r"\| the partner's [0-9a-f]{16} went from -?\d+ to -?\d+: (taken|not taken)\b")
 # The templates a mission brick is known by: the scene and the two Talk Tos (tools/mission-census.py).
 SCENE_TEMPLATES = (0x00BD25C96EAAC850, 0x00C0E761C7C18EA7, 0x0091B55E6C41F785)
 HOLDER_TEMPLATES = ("state", "value", "persistent")

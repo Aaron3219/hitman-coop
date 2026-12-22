@@ -86,6 +86,12 @@ inline bool IsLocalWriter(std::string_view p_Type) {
     return false;
 }
 
+// Inputs that step a value from what it holds. Both games run the wiring that does it, so one's step must
+// never be given to the other, which takes its own (core/include/coop/StateStream.h, StateGuest::Steps).
+inline bool StepsValue(std::string_view p_Pin) {
+    return p_Pin == "Increment" || p_Pin == "Decrement" || p_Pin == "Toggle" || p_Pin == "NextState" || p_Pin == "PreviousState";
+}
+
 // Mission state is what a brick holds as mission state, not what the things it places hold for
 // themselves (docs/sync-design.md, check C6): a state holder placed directly in a brick, or inside
 // a value template placed there (one level or several, value templates only). A value template is

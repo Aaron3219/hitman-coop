@@ -302,7 +302,8 @@ std::string MissionSync::Status() const {
 void MissionSync::Compare(size_t i, double p_Now) {
     if (!m_HostValues[i] || m_Values[i] == *m_HostValues[i])
         m_DifferentSince[i] = -1.0;
-    else if (m_DifferentSince[i] < 0.0)
+    // This game's own change, which the host is yet to come to or to take: no disagreement so far.
+    else if (m_DifferentSince[i] < 0.0 || (m_Guest && m_Guest->Open(m_Entries[i].key)))
         m_DifferentSince[i] = p_Now;
     if (Lasting(i, p_Now) ? !m_Named[i] : m_Named[i] && m_DifferentSince[i] < 0.0)
         Name(i, p_Now);
@@ -521,7 +522,6 @@ void MissionSync::SendOffers(const Send& p_Send) {
         p_Send(MsgType::MissionOffer, Encode(MsgMissionOffer { m_Epoch, { s_From, s_From + static_cast<std::ptrdiff_t>(std::min(s_Offers.size() - i, kMaxOffersPerMsg)) } }));
     }
     m_Offered += s_Offers.size();
-    NoteSent();
 }
 
 // Host: takes what the guest's game changed, unless this game's own value is no longer the one the guest
@@ -533,20 +533,29 @@ void MissionSync::OnOffer(const MsgMissionOffer& p_Msg, double p_Now) {
     for (const auto& o : p_Msg.offers) {
         ++m_Offered;
         const auto s_It = m_HaveCatalogue ? m_Index.find(o.key) : m_Index.end();
-        if (s_It == m_Index.end() || !Synced(s_It->second) || m_Entries[s_It->second].kind != o.value.kind)
-            continue;
-        const state::Value s_Here = m_Values[s_It->second];
-        if (s_Here == o.value)
-            continue; // it came to it by itself
-        state::Value s_Back;
-        const bool s_Took = s_Here == o.base && m_World->ApplyMissionValue(s_It->second, o.value, s_Back) == ApplyOutcome::Applied;
-        m_Taken += s_Took;
+        const char* s_What = "not taken, this game has no such value";
+        state::Value s_Here;
+        if (s_It != m_Index.end() && Synced(s_It->second)) {
+            s_Here = m_Values[s_It->second];
+            if (s_Here == o.value) {
+                s_What = "so already";
+            }
+            else if (s_Here != o.base) {
+                s_What = "not taken, this game's has changed since";
+            }
+            else if (m_World->ApplyMissionValue(s_It->second, o.value, s_Here) == ApplyOutcome::Applied) {
+                s_What = "taken";
+                ++m_Taken;
+                ReadValues(p_Now);
+            }
+            else {
+                s_What = "not taken, this game does not accept it";
+            }
+        }
         char s_Line[200];
-        std::snprintf(s_Line, sizeof(s_Line), "the partner's %016llx is %lld, from %lld: %s, %lld here", static_cast<unsigned long long>(o.key),
-            static_cast<long long>(o.value.i), static_cast<long long>(o.base.i), s_Took ? "taken" : "not taken", static_cast<long long>(s_Here.i));
+        std::snprintf(s_Line, sizeof(s_Line), "the partner's %016llx went from %lld to %lld: %s (%lld here now)", static_cast<unsigned long long>(o.key),
+            static_cast<long long>(o.base.i), static_cast<long long>(o.value.i), s_What, static_cast<long long>(s_Here.i));
         Log(LogLevel::Info, s_Line);
-        if (s_Took)
-            ReadValues(p_Now);
     }
 }
 

@@ -99,26 +99,17 @@ StateGuest::Entry& StateGuest::At(Key p_Key) {
     return s_It->second;
 }
 
-bool StateGuest::Passed(const Entry& e, const Value& p_Value) const {
-    return std::any_of(e.passed.begin(), e.passed.end(), [&](const auto& p) { return p.first == p_Value && p.second >= m_Checkpoints; });
-}
-
 void StateGuest::Local(Key p_Key, Value p_Value) {
     Entry& e = At(p_Key);
     const bool s_Changed = e.local && *e.local != p_Value;
     e.touched |= s_Changed;
     e.local = p_Value;
-    if (s_Changed && e.offered == e.local) {
-        // Undone and done again since it was offered: the answer on its way is about the first time.
-        e.offered.reset();
-        e.ownBase.reset();
-    }
-    // Back at the host's value; or at one the host has been through: this game's copy runs behind.
-    if (e.local == e.host || Passed(e, p_Value))
-        e.ownBase.reset();
-    else if (s_Changed && e.host && !e.ownBase && !e.contested && e.lost < m_Config.offersLost) {
-        e.ownBase = e.host;
-        e.ownFor = 0;
+    if (e.local == e.host)
+        e.own.reset();
+    else if (s_Changed && e.host && !e.contested) {
+        if (!e.own)
+            e.own.emplace();
+        e.own->quiet = 0;
     }
 }
 
@@ -126,20 +117,19 @@ void StateGuest::Applied(Key p_Key, Value p_Value) {
     Entry& e = At(p_Key);
     if (e.local && *e.local != p_Value) {
         e.touched = true;
-        e.ownBase.reset();
+        e.own.reset();
     }
     e.local = p_Value;
 }
 
 void StateGuest::Apply(Key p_Key, Entry& e) {
     e.held = false;
-    e.ownBase.reset();
+    e.own.reset();
     if (!e.host || e.local == e.host)
         return;
     std::erase_if(m_Applies, [p_Key](const auto& p_Apply) { return p_Apply.first == p_Key; });
     m_Applies.emplace_back(p_Key, *e.host);
     e.local = e.host; // until the read-back says otherwise
-    ++m_AppliedCount;
 }
 
 // What was disputed about a key is over.
@@ -155,34 +145,24 @@ void StateGuest::Repair(Key p_Key, Entry& e) {
     Apply(p_Key, e);
 }
 
-// The host's value is another than before.
-void StateGuest::News(Entry& e, const std::optional<Value>& p_Before) {
+// The host's value is another than before (or the first).
+void StateGuest::News(Entry& e, bool p_First) {
     // The repairs were about the value before: whatever took that one back may not mind this one.
     Settle(e);
-    const bool s_Took = e.offered == e.host;
-    const bool s_WasHostLed = e.hostLed;
-    e.hostLed = !s_Took && !(e.ownBase && e.local == e.host);
-    // It has been through the last one, and left it by itself: found here again, that is this game's copy
-    // running behind. (One it left for this game's change can come back from here like any other.)
-    if (p_Before && s_WasHostLed && e.hostLed) {
-        std::erase_if(e.passed, [&](const auto& p) { return p.first == *p_Before || p.second < m_Checkpoints; });
-        e.passed.emplace_back(*p_Before, m_Checkpoints + m_Config.passedCheckpoints);
+    if (e.offered == e.host) {
+        e.offered.reset(); // taken
+        // This game has gone on since it offered that: a new change.
+        if (e.local != e.host)
+            e.own.emplace();
     }
-    if (s_Took) {
-        e.tookOver = p_Before;
-        e.offered.reset();
-        // This game has gone on since it offered that: a new change, from what the host holds now.
-        if (e.local && e.local != e.host) {
-            e.ownBase = e.host;
-            e.ownFor = 0;
-        }
-    }
-    else {
-        e.lost += e.tookOver && e.tookOver == e.host; // took it, and took it back
-        e.tookOver.reset();
+    // At the start of a run, only what it changes here: that may start scenes the host has long behind it.
+    else if (!p_First || e.local != e.host) {
+        e.hostMovedAt = m_Checkpoints;
+        if (e.own)
+            e.own->all = 0; // it may be coming through the same stages
     }
     if (e.local == e.host)
-        e.ownBase.reset();
+        e.own.reset();
 }
 
 // A host value that reflects every guest message up to p_Applied.
@@ -190,7 +170,7 @@ void StateGuest::TakeHostValue(Key p_Key, Entry& e, Value p_Value, uint64_t p_Ap
     const std::optional<Value> s_Before = e.host;
     e.host = p_Value;
     if (s_Before != e.host)
-        News(e, s_Before);
+        News(e, !s_Before);
     if (CaughtUp(p_Applied))
         e.touched = false;
     // A key that changed here waits for the host to apply whatever this game sent: that may have been
@@ -199,7 +179,7 @@ void StateGuest::TakeHostValue(Key p_Key, Entry& e, Value p_Value, uint64_t p_Ap
         e.held = true;
         return;
     }
-    if (Waiting(e)) {
+    if (e.own) {
         e.held = true; // the host may be on its way to what this game has already
         return;
     }
@@ -222,7 +202,7 @@ void StateGuest::Acknowledged(uint64_t p_GuestApplied) {
     for (const Key s_Key : m_Order) {
         Entry& e = m_Keys.at(s_Key);
         e.touched = false;
-        if (e.held && !Waiting(e))
+        if (e.held && !e.own)
             Apply(s_Key, e);
     }
 }
@@ -232,42 +212,43 @@ void StateGuest::OnCheckpoint(const CheckpointMsg& p_Msg) {
     Acknowledged(p_Msg.guestApplied);
 
     const bool s_CaughtUp = CaughtUp(m_HostApplied);
-    std::vector<Key> s_Offers, s_Steps;
+    // What steps a key here may be among these. Offered and taken, it steps the host's too, so what was
+    // stepped keeps until they are settled, or it would go back and forth.
+    const bool s_News = std::any_of(m_Order.begin(), m_Order.end(), [this](Key k) { const Entry& e = m_Keys.at(k); return !e.steps && (e.own || e.offered); });
+    std::vector<Key> s_Offers;
     for (const Key s_Key : m_Order) {
         Entry& e = m_Keys.at(s_Key);
         if (!e.host || !e.local)
             continue;
+        // The host has applied the offer, and its values came first: still offered, it did not take it.
+        const bool s_NotTaken = s_CaughtUp && e.offered;
+        if (s_NotTaken)
+            e.offered.reset();
         if (e.local == e.host) {
             e.differedAtLast = false;
-            if (s_CaughtUp)
-                e.offered.reset();
             // Equal once is not settled: this game may take it back every second, and each repair
             // fires the key's wiring. Its repairs are forgotten once it has stayed equal.
-            if ((e.repairs || e.contested || e.lost) && ++e.settled >= m_Config.settledCheckpoints) {
+            if ((e.repairs || e.contested) && ++e.settled >= m_Config.settledCheckpoints)
                 Settle(e);
-                e.lost = 0;
-            }
             continue;
         }
         e.settled = 0;
-        if (e.ownBase || e.offered) {
+        if (e.own) {
             if (!s_CaughtUp)
                 continue;
-            if (e.ownBase && e.offered && e.offered != e.local) {
-                // Not taken, and this game has gone on since: what it holds now is yet to be offered.
-                e.offered.reset();
-                e.ownFor = 0;
-            }
-            if (!e.offered && ++e.ownFor < m_Config.ownCheckpoints)
+            ++e.own->quiet;
+            const bool s_Over = ++e.own->all >= m_Config.ownCheckpointsMax;
+            const bool s_Rests = e.own->quiet >= m_Config.ownCheckpoints;
+            if (!s_Over && (!s_Rests || (e.steps && s_News)))
                 continue;
-            if (!e.offered && e.host == e.ownBase) {
-                (e.steps ? s_Steps : s_Offers).push_back(s_Key);
+            if (s_Rests && !e.steps && !HostMovedLately(e)) {
+                s_Offers.push_back(s_Key);
                 continue;
             }
-            // The host has answered with its values: it did not take this one, or has moved on by itself.
-            e.lost += e.offered.has_value();
-            e.offered.reset();
-            e.ownBase.reset();
+            e.own.reset();
+            e.differedAtLast = true; // the host has had its moment: its value stands
+        }
+        else if (s_NotTaken) {
             e.differedAtLast = true;
         }
         // Tried again ever more rarely: the host may never send this value again, and what kept this
@@ -299,12 +280,13 @@ void StateGuest::OnCheckpoint(const CheckpointMsg& p_Msg) {
         Repair(s_Key, e);
     }
 
-    for (const Key s_Key : s_Offers.empty() ? s_Steps : s_Offers) {
+    for (const Key s_Key : s_Offers) {
         Entry& e = m_Keys.at(s_Key);
+        e.own.reset();
         e.offered = e.local;
         e.touched = true; // as with any message about it: no older value of the host's in between
-        e.held = false;   // a value of the host's that waited was the one this change began from
-        m_Offers.push_back({ s_Key, *e.local, *e.ownBase });
+        e.held = false;
+        m_Offers.push_back({ s_Key, *e.local, *e.host });
     }
 }
 
@@ -332,6 +314,11 @@ bool StateGuest::Contested(Key p_Key) const {
     return s_It != m_Keys.end() && s_It->second.contested;
 }
 
+bool StateGuest::Open(Key p_Key) const {
+    const auto s_It = m_Keys.find(p_Key);
+    return s_It != m_Keys.end() && (s_It->second.own || s_It->second.offered);
+}
+
 int StateGuest::Repairs(Key p_Key) const {
     const auto s_It = m_Keys.find(p_Key);
     return s_It == m_Keys.end() ? 0 : s_It->second.repairsAll;
@@ -353,19 +340,13 @@ std::string StateGuest::Fingerprint() const {
         Print(s_Out, e.host);
         s_Out += std::to_string(e.touched) + std::to_string(e.held) + std::to_string(e.differedAtLast) + ","
             + std::to_string(e.repairs) + "." + std::to_string(e.settled) + std::to_string(e.contested)
-            + (e.contested ? std::to_string(e.retryWait) + "." + std::to_string(e.retryIn) : "") + "l" + std::to_string(e.lost) + (e.hostLed ? "h" : "g");
-        if (e.ownBase) {
-            Print(s_Out, e.ownBase);
-            s_Out += std::to_string(e.ownFor);
-        }
+            + (e.contested ? std::to_string(e.retryWait) + "." + std::to_string(e.retryIn) : "") ;
+        if (e.own)
+            s_Out += "w" + std::to_string(e.own->quiet) + "." + std::to_string(e.own->all);
+        if (HostMovedLately(e))
+            s_Out += "m" + std::to_string(m_Checkpoints - *e.hostMovedAt);
         s_Out += "o";
         Print(s_Out, e.offered);
-        Print(s_Out, e.tookOver);
-        for (const auto& [s_Value, s_Until] : e.passed)
-            if (s_Until >= m_Checkpoints) {
-                Print(s_Out, s_Value);
-                s_Out += std::to_string(s_Until - m_Checkpoints);
-            }
         s_Out += ";";
     }
     for (const auto& [s_Key, s_Value] : m_Applies) {

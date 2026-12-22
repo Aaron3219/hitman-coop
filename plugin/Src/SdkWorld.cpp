@@ -373,6 +373,7 @@ void SdkWorld::LetGoOfScene() {
     m_DoorsFound = false;
     m_MissionValues.Clear();
     m_PrivateObjects.clear();
+    m_SteppedObjects.clear();
     m_StreamedObjects.clear();
     m_ActsNumbered = false;
     m_HeldActs.clear();
@@ -8503,6 +8504,7 @@ void SdkWorld::FindDoors() {
         return Pin { p_Ref.m_pObj, Hash::Crc32(p_Name.c_str(), p_Name.size()), p_Side };
     };
 
+    m_SteppedObjects.clear();
     std::unordered_map<const void*, bool> s_OnlyLocalWriters; // a value -> nothing but this game's own player or sound writes it
     for (const auto& s_Instance : s_Instances) {
         const auto& s_Template = *s_Instance.wiring->data;
@@ -8697,6 +8699,8 @@ void SdkWorld::FindDoors() {
                 s_Outcomes.Connect(s_Output(s_Nodes[s_Link.fromID], s_Link.fromPinName), s_Pin(s_Nodes[s_Link.toID].ref, s_Link.toPinName, Side::Output));
 
         for (const auto& s_Link : s_Template.pinConnections) {
+            if (s_Valid(s_Link) && s_Nodes[s_Link.toID].ref && CatalogueRules::StepsValue(s_Link.toPinName))
+                m_SteppedObjects.insert(s_Nodes[s_Link.toID].ref.m_pObj);
             if (!s_Valid(s_Link) || !s_Nodes[s_Link.toID].value || !s_Nodes[s_Link.fromID].ref)
                 continue;
             const bool s_Own = CatalogueRules::IsLocalWriter(NativeTypeName(s_Nodes[s_Link.fromID].ref));
@@ -11917,7 +11921,7 @@ bool SdkWorld::MissionCatalogue(std::vector<coop::catalogue::BrickDigest>& p_Bri
         ForEachScenePart([&](const ZEntityRef& p_Part, uint64_t p_Key) { s_Parts.emplace_back(p_Part, p_Key); });
         if (s_Parts.empty())
             return false;
-        m_MissionValues.Build(s_Parts, m_Conversations, m_PrivateObjects);
+        m_MissionValues.Build(s_Parts, m_Conversations, m_PrivateObjects, m_SteppedObjects);
     }
     p_Bricks = m_MissionValues.Bricks();
     p_Entries = m_MissionValues.Entries();
@@ -12004,7 +12008,9 @@ bool SdkWorld::CarryingOut() {
     constexpr double c_Patience = 10.0;
     const auto s_Fresh = [&](const auto& p_Pending) { return m_Now - p_Pending.second.since < c_Patience; };
     return !m_PendingMissionActions.empty() || !m_PendingPresence.empty() || std::ranges::any_of(m_PendingItems, s_Fresh) ||
-        std::ranges::any_of(m_PendingBodies, s_Fresh);
+        std::ranges::any_of(m_PendingBodies, s_Fresh) ||
+        // One this game had to have made is asked for, and not there yet.
+        std::ranges::any_of(m_Copies, [&](const auto& p_Copy) { return p_Copy.second.ticket && !p_Copy.second.item && !p_Copy.second.hidden && m_Now - p_Copy.second.askedAt < c_Patience; });
 }
 
 void SdkWorld::ResolveAct(const coop::MissionAct& p_Act, coop::ActVerdict p_Verdict) {

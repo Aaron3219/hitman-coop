@@ -2132,7 +2132,7 @@ void HitmanCoop::RunTestChannel(double p_Now) {
                 m_Test.Trace("mission sync is " + (s_Mission->Status().empty() ? "off" : s_Mission->Status()));
                 if (s.full)
                     m_Test.Trace("mission sync: applied " + std::to_string(s.applied) + ", repaired " + std::to_string(s.repairs) + ", contested " +
-                        std::to_string(s.contested) + "; " + m_World.DescribeApplies());
+                        std::to_string(s.contested) + ", offered " + std::to_string(s.offered) + ", taken from the partner " + std::to_string(s.taken) + "; " + m_World.DescribeApplies());
                 m_Test.Trace("shadow: " + std::to_string(s.keys) + " keys in " + std::to_string(s.bricksSynced) + " of " +
                     std::to_string(s.bricksMine) + " bricks: " + std::to_string(s.equal) + " equal, " + std::to_string(s.different) +
                     " different, " + std::to_string(s.settling) + " changing, " + std::to_string(s.notReceived) + " not received; sent " +

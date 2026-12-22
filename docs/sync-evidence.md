@@ -959,8 +959,14 @@ games' copies of a scene set, 200 starting points each, no other messages:
 
 Main's full set every 5 s would hit such a value in about 19 % of cases at 1 s and 59 % at 3 s (worked
 out, not run). The same review found that a kill of someone already knocked out was taken back in 30 of 30
-runs, as it is told a second later than it is noted, and that 50 persistent bools in 25 bricks, no story's, would have
+runs, as it is told a second later than it is noted, and that 50 persistent bools in 25 bricks, read or set by no scene or Talk To, would have
 been written into the guest's game. All three are fixed, each with a test that failed before.
+
+The first version of the offers had a fault of its own, found by a review of it: a number both games count up
+once each ended one too high in both, in 20 of 20 runs at every distance from 0.1 to 60 s, as the guest's
+own step on top of the host's looked like news. The same for a machine told "next state". It also set a guest
+back that was ahead in a scene of several short stages. Hence the two things that are never offered, and that a
+change has to come to rest (sync-design.md, 4.6).
 What two real games make of offers is open: how many there are, and whether one leads the host's
 story astray. The host's log names each.
 
@@ -1024,20 +1030,20 @@ It found seven defects, all fixed:
 It also showed the one-message race that no design on two machines can order
 (sync-design.md, section 9).
 
-**`StateStream`** (`TestStateStreamModel.cpp`; about 1.5 million states). The host's game
+**`StateStream`** (`TestStateStreamModel.cpp`; about 1.2 million states). The host's game
 changing keys by its own deeds and by taking or refusing the guest's outputs and offers; the guest's
 by its own outputs with their wiring, its own logic, deeds it tells of only later, and what it applies; snapshots that start
 at any time and go out in parts; a game that ignores what is applied. It checks that no
 host value replaces a local change while a guest message that can change state is
 unapplied, that an own change the host took is never rolled back, that no key is contested
-without repeated predictions, and that every other key is equal soon after play stops (I10), and that a change of the guest's own logic is not
-taken back before the host was asked, unless the host has moved or once held that value. It found that waiting per key for the guest's own messages lets the
+without repeated predictions, and that every other key is equal soon after play stops (I10), and that a change of the guest's own logic that has come to rest is not
+taken back before the host was asked, unless the host has moved lately or the key was given up. It found that waiting per key for the guest's own messages lets the
 wiring of a later output, or a rewrite of the same value, be rolled back early, and that a
 change undone at once has to count as one; the rule in 4.6 waits for every guest message. With offers it found three more: a value of the host's from
 before an offer replaced what was offered; a change undone and done again took the answer to the first
 time for its own; and one that had gone on since its offer was taken back with it. What it leaves out: a
-guest that never stops sending (each of its messages puts off offers and repairs), and that the host
-applies a message in one step. `MissionSync` sends
+guest that never stops sending (each of its messages puts off offers and repairs), a host that applies a
+message in more than one step, and values that both games step from what they hold (`TestMissionSync.cpp`). `MissionSync` sends
 through the same `StateHost` the check drives.
 
 **`MissionSync`** ties it to the messages and carries the acts. Two of them, joined by

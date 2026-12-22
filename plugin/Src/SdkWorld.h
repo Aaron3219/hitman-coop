@@ -355,6 +355,8 @@ public:
     // Values and states only one player's game means (the mission scan's private prefabs: a hero or
     // camera sequence's own, the shoe prints; where 47 sits or stands): not mission state.
     std::unordered_set<const void*> m_PrivateObjects;
+    // Whatever an input steps from what it holds (the mission scan, CatalogueRules::StepsValue).
+    std::unordered_set<const void*> m_SteppedObjects;
     // While mission sync runs (MissionSyncTakes): the values it keeps equal, by entity, and the guest's
     // actions waiting to go as acts.
     std::unordered_set<const void*> m_StreamedObjects;

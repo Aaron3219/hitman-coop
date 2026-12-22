@@ -23,11 +23,11 @@ using namespace coop::state;
 // can happen between two parts of it.
 // Checked on every apply and after every drain:
 //   - a host value that does not reflect an own change of the guest's is never applied over it;
-//   - once play stops and the network drains, every key that is not contested is equal (I10),
-//     within three checkpoints of the last delivery;
+//   - once play stops and the network drains, every key that is not contested is equal (I10), within
+//     three checkpoints of the last delivery; one the guest's game changed alone, once it was offered too;
 //   - an own change the host took is not rolled back;
-//   - a change of the guest's own logic is not taken back while the host has not moved, has not been
-//     asked, and never held that value itself;
+//   - a change of the guest's own logic that has come to rest is not taken back while the host has not
+//     moved lately and has not been asked, unless the key was given up;
 //   - the host takes what is offered only over the value the guest changed;
 //   - the guest's belief of a key is what its game holds, also where the game ignores an apply;
 //   - a key is repaired at most three times for one host value before it has settled again, whatever
@@ -66,14 +66,15 @@ struct Model {
     const Scenario* scenario = nullptr;
     static constexpr int c_Settled = 2;
     static constexpr int c_Retry = 3, c_RetryMax = 6;
-    static constexpr int c_Own = 2, c_Passed = 3;
+    static constexpr int c_Own = 2, c_OwnMax = 4, c_HostMoved = 3;
     static Config GuestConfig() {
         Config c;
         c.settledCheckpoints = c_Settled;
         c.contestedRetry = c_Retry;
         c.contestedRetryMax = c_RetryMax;
         c.ownCheckpoints = c_Own;
-        c.passedCheckpoints = c_Passed;
+        c.ownCheckpointsMax = c_OwnMax;
+        c.hostMovedCheckpoints = c_HostMoved;
         return c;
     }
     static Config HostConfig() {
@@ -106,7 +107,8 @@ struct Model {
     std::array<int, c_Keys> sinceRepair{};       // checkpoints since its last repair
     std::array<int, c_Keys> alone{ -1, -1 };     // what the guest's own logic made of a key, from the host's value,
     std::array<bool, c_Keys> asked{};            // and whether the host has been offered something for it
-    std::array<unsigned, c_Keys> everHost{ 1, 1 }; // the values the host ever held, one bit each
+    std::array<int, c_Keys> sinceMoved{ 9, 9 };  // checkpoints since the host's own game last moved it, as the guest saw it,
+    std::array<int, c_Keys> rested{};            // and since the guest's own logic did
     int untold = -1, untoldValue = 0;            // the key of a deed the guest has not told of yet
 
     std::string failure;
@@ -157,7 +159,7 @@ struct Model {
                 Fail("rolled back own change " + std::to_string(ownSeq[key]) + " the host took, key " + std::to_string(key));
             if (untold == key)
                 Fail("applied the host's " + std::to_string(v.i) + " over key " + std::to_string(key) + ", whose change it was not told of yet");
-            if (alone[key] >= 0 && !asked[key] && !(everHost[key] & 1u << alone[key]))
+            if (alone[key] >= 0 && !asked[key] && rested[key] >= c_Own && sinceMoved[key] > c_HostMoved && !guest.Contested(k))
                 Fail("took back key " + std::to_string(key) + ", which the host has not been asked about");
             alone[key] = -1;
             if (!deaf[key])
@@ -228,6 +230,7 @@ struct Model {
         }
         else if (alone[k] >= 0)
             alone[k] = v == lastHost[k] ? -1 : v;
+        rested[k] = 0;
         ++timers[k];
         guestVal[k] = v;
         guest.Local(k, Value::Int(v));
@@ -246,6 +249,8 @@ struct Model {
             if (lastHost[k] != m_HostBefore[k]) {
                 spell[k] = equalRun[k] = timers[k] = 0; // a new value of the host's: a new start
                 alone[k] = -1;
+                if (!asked[k] || lastHost[k] != ownValue[k])
+                    sinceMoved[k] = 0;
             }
         if (const auto* s = std::get_if<StateMsg>(&m.msg)) {
             ackSeen = std::max(ackSeen, s->guestApplied);
@@ -254,8 +259,11 @@ struct Model {
         else if (const auto* c = std::get_if<CheckpointMsg>(&m.msg)) {
             ackSeen = std::max(ackSeen, c->guestApplied);
             std::array<int, c_Keys> s_Repairs{};
-            for (int k = 0; k < c_Keys; ++k)
+            for (int k = 0; k < c_Keys; ++k) {
                 s_Repairs[k] = guest.Repairs(k);
+                sinceMoved[k] = std::min(sinceMoved[k] + 1, c_HostMoved + 1);
+                rested[k] = std::min(rested[k] + 1, c_Own);
+            }
             guest.OnCheckpoint(*c);
             for (int k = 0; k < c_Keys; ++k) {
                 equalRun[k] = guestVal[k] == lastHost[k] ? std::min(equalRun[k] + 1, c_Settled) : 0;
@@ -278,7 +286,6 @@ struct Model {
 
     void HostDeed(int k, int v) {
         hostVal[k] = v;
-        everHost[k] |= 1u << v;
         hostChangedSince[k] = true;
         host.Changed(k, Value::Int(v));
     }
@@ -288,11 +295,9 @@ struct Model {
         toHost.pop_front();
         if (!p_Refuse && (m.base < 0 || m.base == hostVal[m.key])) {
             hostVal[m.key] = m.value;
-            everHost[m.key] |= 1u << m.value;
             host.Changed(m.key, Value::Int(m.value));
             if (scenario->wiring && m.base < 0) {
                 hostVal[1 - m.key] = m.value;
-                everHost[1 - m.key] |= 1u << m.value;
                 hostChangedSince[1 - m.key] = true; // changed on the host after any own change it took
                 host.Changed(1 - m.key, Value::Int(m.value));
             }
@@ -363,8 +368,8 @@ struct Model {
         return e;
     }
 
-    // Play stops: everything is delivered, the host ticks on; within three checkpoints of that, after the
-    // moment an own change has and the round an offer of it takes, every key that is not contested is equal.
+    // Play stops: everything is delivered, the host ticks on; within three checkpoints of that every key that is
+    // not contested is equal. One the guest's game changed alone has its moment before, and the round an offer takes.
     void Drain() {
         if (untold >= 0)
             GuestTells();
@@ -375,8 +380,19 @@ struct Model {
             while (!toGuest.empty())
                 DeliverToGuest();
         }
+        std::array<bool, c_Keys> s_Open{};
+        for (int k = 0; k < c_Keys; ++k)
+            s_Open[k] = guest.Open(k);
+        const auto Equal = [&](int p_Within) {
+            for (int k = 0; k < c_Keys; ++k)
+                if (!guest.Contested(k) && !deaf[k] && guestVal[k] != hostVal[k] && !(p_Within == 3 && s_Open[k]))
+                    Fail("I10: key " + std::to_string(k) + " still differs (" + std::to_string(guestVal[k]) + " here, "
+                        + std::to_string(hostVal[k]) + " on the host) " + std::to_string(p_Within) + " checkpoints after play stopped");
+        };
         int s_Checkpoints = 0;
         for (int i = 0; i < 40 && s_Checkpoints < 3 + c_Own + 1 && failure.empty(); ++i) {
+            if (s_Checkpoints == 3)
+                Equal(3);
             while (!toHost.empty())
                 DeliverToHost(false);
             HostTick();
@@ -385,10 +401,7 @@ struct Model {
                 DeliverToGuest();
             }
         }
-        for (int k = 0; k < c_Keys; ++k)
-            if (!guest.Contested(k) && !deaf[k] && guestVal[k] != hostVal[k])
-                Fail("I10: key " + std::to_string(k) + " still differs (" + std::to_string(guestVal[k]) + " here, "
-                    + std::to_string(hostVal[k]) + " on the host) three checkpoints after play stopped");
+        Equal(3 + c_Own + 1);
         for (int i = 0; i < 2 * c_RetryMax && failure.empty() && guest.ContestedCount(); ++i) {
             while (!toHost.empty())
                 DeliverToHost(false);
@@ -406,7 +419,7 @@ struct Model {
         for (int i = 0; i < c_Keys; ++i)
             k += std::to_string(hostVal[i]) + std::to_string(guestVal[i]) + "," + std::to_string(ownSeq[i]) + ","
                 + std::to_string(tookOwn[i]) + std::to_string(hostChangedSince[i]) + "," + std::to_string(std::min(timers[i], 4)) + ","
-                + std::to_string(alone[i]) + std::to_string(asked[i]) + std::to_string(everHost[i]) + "." + std::to_string(lastHost[i]) + std::to_string(deaf[i]) + std::to_string(wasDeaf[i]) + std::to_string(spell[i]) + std::to_string(equalRun[i]) + std::to_string(sinceRepair[i]) + ";";
+                + std::to_string(alone[i]) + std::to_string(asked[i]) + std::to_string(sinceMoved[i]) + std::to_string(rested[i]) + "." + std::to_string(lastHost[i]) + std::to_string(deaf[i]) + std::to_string(wasDeaf[i]) + std::to_string(spell[i]) + std::to_string(equalRun[i]) + std::to_string(sinceRepair[i]) + ";";
         for (const auto& m : toGuest) {
             if (const auto* s = std::get_if<StateMsg>(&m.msg))
                 k += "s" + std::to_string(s->values[0].first) + ":" + std::to_string(s->values[0].second.i) + ":" + std::to_string(s->guestApplied);
@@ -515,8 +528,10 @@ TEST(StateStreamModel_AGameThatIgnoresApplies) {
     Run(s);
 }
 
-// Long runs of one key: predictions that take it back again and again, at every spacing.
+// Long runs of one key: this game's own logic changes it again and again, at every spacing, and the host never
+// takes it, or always takes it and goes back.
 TEST(StateStreamModel_RepairsAreBounded) {
+    for (const bool s_Takes : { false, true })
     for (int gap = 1; gap <= 6; ++gap) {
         Scenario s{ "taken back", false, true, false, 0 };
         Model m;
@@ -524,11 +539,17 @@ TEST(StateStreamModel_RepairsAreBounded) {
         for (int i = 0; i < 30 && m.failure.empty(); ++i) {
             m.GuestPredict(0, 1);
             for (int c = 0; c < gap; ++c) {
+                while (!m.toHost.empty()) {
+                    m.DeliverToHost(!s_Takes);
+                    if (s_Takes)
+                        m.HostDeed(0, 0);
+                }
                 m.HostTick();
                 while (!m.toGuest.empty())
                     m.DeliverToGuest();
             }
         }
         CHECK_MSG(m.failure.empty(), "every %d checkpoints: %s", gap, m.failure.c_str());
+        CHECK_MSG(m.guest.Repairs() > 0, "every %d checkpoints: nothing was repaired", gap);
     }
 }

@@ -18,11 +18,14 @@ namespace coop::state {
 // prediction).
 //
 // A change of the guest's own that no message told of (its copy of a scene is ahead, an NPC only it
-// runs, something only its 47 saw) stays for a moment, in which the host's game can come to it by
-// itself. If it does not, the guest offers it, and the host takes it unless its own value has changed
-// since. What the host does not take, what it had been through and left (the guest's copy is behind),
-// and what applying the host's values changed here is no news to it: that is repaired, soon at first,
-// and ever more rarely where this game keeps taking it back.
+// runs, something only its 47 saw) stays until it has come to rest for a moment, in which the host's
+// game can come to it by itself. If it does not, the guest offers it, and the host takes it unless its
+// own value has changed since. Two kinds are never offered, as both games may be doing the same thing,
+// one a little behind the other, and it would count twice: a key the host's game has moved by itself a
+// short while ago, and one that something steps from what it holds (a counter, "next state").
+//
+// Whatever else differs is repaired: soon at first, and ever more rarely where this game keeps taking
+// it back.
 //
 // Nothing here knows the game or the network: MissionSync feeds it and sends what it returns.
 //
@@ -45,9 +48,11 @@ struct Config {
     int contestedRetry = 20;         // a contested key is tried again after this many checkpoints,
     int contestedRetryMax = 120;     // then after twice as many each time, up to this many
     int settledCheckpoints = 20;     // equal at this many checkpoints in a row: its repairs are forgotten
-    int ownCheckpoints = 6;          // the host has this many to come to a change of the guest's by itself
-    int passedCheckpoints = 60;      // a value the host left is not taken for news for this many
-    int offersLost = 3;              // a key the host did not take, or took back, this often is offered no more
+    int ownCheckpoints = 6;          // a change of the guest's has come to rest after this many, and the host has
+                                     // had them to come to it by itself
+    int ownCheckpointsMax = 20;      // one that never comes to rest, and the host does not move either: the host's
+                                     // value stands after this many
+    int hostMovedCheckpoints = 60;   // a key the host's game moved by itself is its own business for this many
     size_t valuesPerMsg = 80;        // a message holds at most this many values
 };
 
@@ -67,7 +72,7 @@ struct CheckpointMsg {
 struct Offer {
     Key key = 0;
     Value value;
-    Value base; // what the host held when the guest's game changed it
+    Value base; // the host's value, as the guest knows it
 };
 
 // --- The host's side ---------------------------------------------------------------------------
@@ -126,8 +131,8 @@ public:
     // The same for what applying the host's values made of it: read back after every apply, and what
     // their wiring changed. The host's game has done all that itself, so it is never offered.
     void Applied(Key p_Key, Value p_Value);
-    // A plain number, which the wiring of other values can step: offered after those, once the host's
-    // game has run it, or it would be stepped twice there.
+    // Something steps this key from what it holds: a counter, a toggle, a machine told "next state". Never
+    // offered. What stepped it here is, and steps it there in turn.
     void Steps(Key p_Key) { At(p_Key).steps = true; }
     // How many messages that can change state there this game has sent the host so far, and whether it has
     // noticed something it will only tell later (someone dead, but not told yet): the host has not applied
@@ -140,7 +145,7 @@ public:
     void OnState(const StateMsg& p_Msg);
     void OnCheckpoint(const CheckpointMsg& p_Msg);
 
-    // Values to apply in this game, inside the apply scope; each is read back through Local().
+    // Values to apply in this game, inside the apply scope; each is read back through Applied().
     std::vector<std::pair<Key, Value>> TakeApplies();
     // Changes of this game's own to offer the host, in order. To be sent at once as a message that counts
     // (Sent): the host's next values and checkpoints then say what became of them.
@@ -154,7 +159,8 @@ public:
     uint64_t Repairs() const { return m_RepairCount; }
     // How often one key was repaired in this sync run: what the log names when repairs do not settle.
     int Repairs(Key p_Key) const;
-    uint64_t AppliedCount() const { return m_AppliedCount; }
+    // It differs because this game changed it, and what becomes of that is not settled yet.
+    bool Open(Key p_Key) const;
 
     // Everything that decides what happens next, for the exhaustive check.
     std::string Fingerprint() const;
@@ -172,26 +178,25 @@ private:
         int retryWait = 0;     // contested: checkpoints between two tries,
         int retryIn = 0;       // and how many are left until the next
         int repairsAll = 0;    // in this sync run
-        // A change of this game's own that no message told of:
-        std::optional<Value> ownBase; // what the host held when it began
-        int ownFor = 0;               // checkpoints since, with the host caught up
-        std::optional<Value> offered; // what the host was offered, until it says what became of it
-        std::optional<Value> tookOver; // the host's value is one it took from here: what it held before
-        int lost = 0;                 // offers it did not take, or took back, since the key last settled
-        bool steps = false;
-        // The host's value is its own, not one this game had first; and those of its own it has left, each
-        // until a checkpoint.
-        bool hostLed = false;
-        std::vector<std::pair<Value, uint64_t>> passed;
+        bool steps = false;    // never offered (Steps)
+        std::optional<uint64_t> hostMovedAt; // the checkpoint before which the host's game last moved it by itself
+
+        // A change of this game's own that no message told of, while the host has a moment to come to it.
+        struct Own {
+            int quiet = 0; // checkpoints since it last changed here,
+            int all = 0;   // and since it first did or the host last moved; both only with the host caught up
+        };
+        std::optional<Own> own;
+        // What the host was offered, until its values say what became of it. This game can go on meanwhile:
+        // then there is a new `own` beside it.
+        std::optional<Value> offered;
     };
 
     Entry& At(Key p_Key);
     // The host has applied everything this game has done that it tells it of.
     bool CaughtUp(uint64_t p_Applied) const { return p_Applied >= m_Sent && !m_Untold && m_Offers.empty(); }
-    // The host still has a moment to come to this game's change by itself.
-    static bool Waiting(const Entry& e) { return e.ownBase && !e.offered; }
-    bool Passed(const Entry& e, const Value& p_Value) const;
-    void News(Entry& e, const std::optional<Value>& p_Before);
+    bool HostMovedLately(const Entry& e) const { return e.hostMovedAt && m_Checkpoints - *e.hostMovedAt < static_cast<uint64_t>(m_Config.hostMovedCheckpoints); }
+    void News(Entry& e, bool p_First);
     void Apply(Key p_Key, Entry& e);
     void Repair(Key p_Key, Entry& e);
     static void Settle(Entry& e);
@@ -208,7 +213,6 @@ private:
     std::vector<Offer> m_Offers;
     uint64_t m_Checkpoints = 0;
     uint64_t m_RepairCount = 0;
-    uint64_t m_AppliedCount = 0;
 };
 
 } // namespace coop::state

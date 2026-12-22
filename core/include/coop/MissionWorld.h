@@ -15,7 +15,7 @@ struct MissionCatalogueEntry {
     uint64_t key = 0;        // the key both games name the state holder by
     uint32_t brick = 0;      // its brick, as an index into the bricks returned with it
     state::Value::Kind kind = state::Value::Kind::Bool;
-    bool steps = false; // a plain number: the wiring of other values can count it up or down
+    bool steps = false; // something steps it from what it holds: a counter, a toggle, a machine told "next state"
 };
 
 // What became of a host value given to this game to apply.

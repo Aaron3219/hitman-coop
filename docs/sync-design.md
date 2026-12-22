@@ -223,7 +223,8 @@ then finds nearly everything equal and corrects the rest.
   both logs name the brick, and F2 says how many are left out.
 - **State holders** (`CatalogueRules.h`): `ZValueBoolBasic`, `ZValueBool`,
   and `ZHM5ValueEntity_bool` (field `m_bValue`, `m_Value`; not `ZPersistentBool`: what a
-  profile keeps between playthroughs is its player's own, and no story reads or sets one),
+  profile keeps between playthroughs is its player's own. No scene or Talk To reads or sets one; whether a
+  mission story starts unlocked does, per player, C7),
   `ZValueInt_Basic`, `ZValueInt` and `ZHM5ValueEntity_int32` (`m_nValue`,
   `m_Value`), `ZStateControllerEntity` (which of `m_States` is current), and a
   `ZStateEntity` in no machine (`m_bIsCurrent`). A machine is synced whole or not
@@ -283,7 +284,7 @@ notification, and stays held except while its game is the runner.
     every other game the copy is stopped by telling its controller its enable
     condition is false (E18 checks that this ends a story scene), its queued
     outputs are dropped, and what it wrote is a prediction the state stream
-    corrects.
+    corrects. In the guest's game that has to be said to the stream, or the guest offers it as its own (4.6).
 - **A scene that ran elsewhere.** One authored to end for good gets
   `m_bIsTerminated` written on the held copy, which then does not start when
   let go (E17). A repeatable one stays held.
@@ -487,20 +488,24 @@ native action's output or its wrapper's) is check E29.
   is not possible: the guest does not know which keys the host's wiring will
   change for a message.
 - **Offer (guest):** what the guest's own game changed and no message told of (its copy of a
-  scene is ahead, an act of an NPC it drives, something only its 47 saw or holds) stays for six
-  checkpoints (3 s), in which the host's game can come to it by itself. If the host has not, and
-  its value is still the one the change began from, the guest offers the value, with that one as
-  the base. The host takes it if it still holds the base, through the value's own input, so its wiring runs
+  scene is ahead, an act of an NPC it drives, something only its 47 saw or holds) stays until it has
+  come to rest for six checkpoints (3 s), in which the host's game can come to it by itself. If the
+  host has not, the guest offers the value, with the host's as the base. The host takes it if it
+  still holds the base, through the value's own input, so its wiring runs
   there as it did here; otherwise its own value stands. There is no answer: an offer is one of
   the messages that can change a mission, so the host's values and the next checkpoint say
-  what became of it. Not offered are:
-  - what applying the host's values changed here, by their wiring: the host has done that itself (I8);
-  - a value the host came to and left by itself in the last 30 s: the guest's copy runs behind,
-    and the story must not go back;
-  - a key the host did not take, or took back, three times, until it has been equal for 10 s.
+  what became of it. Never offered, so that the host's value stands after the moment, are:
+  - a key the host's game has moved by itself in the last 30 s, or the snapshot has changed here:
+    both games may be doing the same thing, this one a little behind, and the story must neither go
+    back nor take the same step twice;
+  - a key something steps from what it holds: every plain number, and a flag or machine with a wire to
+    `Toggle`, `NextState` or `PreviousState` (77 and 57 over every mission). Each game takes that step
+    itself. If a flag that is offered steps it, the host's wiring does so once the flag is taken;
+  - a key that never comes to rest for 10 s while the host's does not move.
 
-  A plain number is offered after everything else, once the host has run that: the wiring of a
-  flag may have counted it up there already.
+  What applying the host's values changed here, by their wiring, is no change of the guest's own: the
+  host has done that itself (I8). It is repaired at once, and so is a key the host did not take; after
+  three repairs that did not hold it is contested (below), and offered no more until it has settled.
 - **Repair (guest):** the host sends a **checkpoint** every 0.5 s: how many of the
   guest's messages it has applied, sent after that
   tick's values, so its acknowledgement covers everything applying those
@@ -719,7 +724,7 @@ delay and cuts, with the failing seed printed.
 - I9. Every queue is bounded; exceeding a bound ends the run or the connection, or is
   told to the player, never a silent drop.
 - I10. Once play stops, every shared key that is not contested is equal within
-  three checkpoints, or for one the guest's game changed alone, ten, and a contested one at its next try, if the guest's game takes it.
+  three checkpoints; one the guest's game changed alone has its moment first, and the round an offer takes, and a contested one at its next try, if the guest's game takes it.
 
 ## 7. Failure handling
 
@@ -757,14 +762,18 @@ Each is decided for the first build, with what reverses it.
   guest's earlier deed set the state (78 placed scenes game-wide). State is
   right; the speaker may not be.
 - **What the guest offers can be wrong.** The host cannot tell what caused a change:
-  - A guest that joins late applies the snapshot, which can start a scene the host has long had
-    behind it. If that scene sets a value the host has left since, before the guest came, it is offered as news.
+  - A guest's copy of a scene that ends more than 30 s after the host's (a guest that joined late, an NPC that
+    was elsewhere) can set a value the host has long left, and it is offered as news.
+  - A guest's copy ahead by more than one stage of a scene, and by more than 3 s, can give the host a later
+    stage; the host's own scene then sets the earlier one again before it catches up.
   - A value both players' senses write (each has looked at it, each wears it) follows the last change, so
     one player's "no longer" clears it for both. The presence part (4.7) merges those properly.
   - Within one message delay a value can go away from the base and back; the offer is then taken as if nothing had been.
-- **An NPC's machine right after a hand-over.** Where the host's game moved it in the last 30 s, a step of
-  the guest's to a state the host has just been through is taken for a copy running behind, and set back.
-- **Writes by acts inside routines**: both games run them and the host's value
+  - A machine told "next state" through a proxy, or by something outside its brick, does not show as stepped.
+- **What only the guest's game counted** is lost, unless a flag that counts it is offered: a number is the host's.
+- **An NPC's machine right after a hand-over.** Where the host's game moved it in the last 30 s, the guest's steps
+  are set back after 3 s, until 30 s have passed.
+- **Writes by acts inside routines** (without `[sync] full`; with it they are offered, 4.6): both games run them and the host's value
   wins; where the guest drives the NPC and the host's copy does not complete the
   act on a puppet, the write is lost (check E24).
 - **Plain counters** announce nothing (E22): compared by polling only.
@@ -775,7 +784,7 @@ Each is decided for the first build, with what reverses it.
 - **Kills, bodies, items and doors** keep their own channels. An NPC knocked out
   in one game and killed in the other is marked dead without the engine's kill.
 - **Escaped scenes** run briefly in the guest before they are stopped; what they
-  wrote is corrected, a line they started is not.
+  wrote is corrected (4.2), a line they started is not.
 - **A wrong prediction's side effects stay**: a line of narration, an objective
   event (check E31).
 - **A snapshot at a late join** applies values through their inputs, so
@@ -851,7 +860,7 @@ everything).
 | Part | Delivers | Accepted when |
 |---|---|---|
 | Shadow mode | The catalogue, its digests, the host's values compared at the guest | Solo (done, Dartmoor): the same keys and digests after a restart and a fresh load, no measurable frame cost. Paired: which keys differ, and for how long |
-| Value sync | The state stream, applied and repaired | Core: I8 and I10 over every order of events. Paired: no key differs once play stops, except free-running timers (section 9) |
+| Value sync | The state stream, applied and repaired, and what only the guest changed offered | Core: I8 and I10 over every order of events. Paired: no key differs once play stops, except free-running timers (section 9) |
 | Answered actions | The guest's actions as requests, each answered once | Core: I2, I3, I9. Paired: both press the same thing, and both games end the same |
 | **The paired session** | The numbers of main's sync today; E5, whether an NPC driven by the host looks right to the guest during an escort; E7, how long a hand-over takes when a scene needs an NPC | E5 decides whether host-run scenes are acceptable on the guest's screen (below) |
 | Scenes | Only works as one piece: holds from load, asks with their origins, grant, letting go, outputs both ways, presence merged at outputs, lifecycle mirrored, `sceneOwner`, routine disabling, the escape check. The host bot runs the real `SceneTable`, with scripted host asks and a catalogue the game dumps | The checks below. Solo, scripted, the game as the bot's guest and as its host: a story scene runs in the game only under its own grant, once per grant; a scene granted to the bot stays held (counted per 4.11). Paired: a used prompt leaves both screens; stages change together |
@@ -918,7 +927,8 @@ core and plugin (4.10). D1 to D7 are made with their reasons; a review can
 overturn any of them without changing the model.
 
 **Built and waiting** are in the table at the top. The checks one PC can make on the
-value sync and the answered actions are made (sync-evidence.md). Each open check in
+value sync and the answered actions are made up to protocol 53 (sync-evidence.md); a run with the
+bot is still to do for the guest's offers. Each open check in
 section 11 has a fallback that keeps the model; only E5 can change where scenes run.
 
 **How it was checked:** four rounds of outside review against the code and the
