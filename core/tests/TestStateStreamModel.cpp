@@ -9,6 +9,7 @@
 #include <functional>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 
 using namespace coop::state;
@@ -16,14 +17,18 @@ using namespace coop::state;
 // An exhaustive check of the state stream against two simulated games (docs/sync-design.md, 4.6):
 // every order of the events below up to a depth. The host's game changes keys by its own deeds and
 // by applying the guest's outputs (or refusing them); the guest's game changes keys by outputs it
-// sends to the host, by predictions of its own (a timer: nothing sent), and by applying what the host
-// sends. One ordered stream each way. A snapshot starts at any time and goes out one value a tick, so
-// everything can happen between two parts of it.
+// sends to the host, by its own logic (a scene or timer of its own: no message tells of it, so the guest
+// offers it in the end), by deeds it only tells of later (a death), and by applying what the host sends.
+// One ordered stream each way. A snapshot starts at any time and goes out one value a tick, so everything
+// can happen between two parts of it.
 // Checked on every apply and after every drain:
 //   - a host value that does not reflect an own change of the guest's is never applied over it;
 //   - once play stops and the network drains, every key that is not contested is equal (I10),
 //     within three checkpoints of the last delivery;
 //   - an own change the host took is not rolled back;
+//   - a change of the guest's own logic is not taken back while the host has not moved, has not been
+//     asked, and never held that value itself;
+//   - the host takes what is offered only over the value the guest changed;
 //   - the guest's belief of a key is what its game holds, also where the game ignores an apply;
 //   - a key is repaired at most three times for one host value before it has settled again, whatever
 //     takes it back, and is contested only after that many; then only after ever longer waits;
@@ -42,6 +47,7 @@ struct ToHost {
     uint64_t seq = 0;
     int key = 0;
     int value = 0;
+    int base = -1; // an offer: taken only while the host holds this
 };
 
 struct Scenario {
@@ -52,17 +58,22 @@ struct Scenario {
     int depth = 8;
     bool wiring = false;     // an output's wiring also writes the other key, in both games
     bool deaf = false;       // the guest's game may stop taking applies to a key, and take them again
+    bool late = false;       // the guest may change a key and tell of it only later
+    int values = c_Values;
 };
 
 struct Model {
     const Scenario* scenario = nullptr;
     static constexpr int c_Settled = 2;
     static constexpr int c_Retry = 3, c_RetryMax = 6;
+    static constexpr int c_Own = 2, c_Passed = 3;
     static Config GuestConfig() {
         Config c;
         c.settledCheckpoints = c_Settled;
         c.contestedRetry = c_Retry;
         c.contestedRetryMax = c_RetryMax;
+        c.ownCheckpoints = c_Own;
+        c.passedCheckpoints = c_Passed;
         return c;
     }
     static Config HostConfig() {
@@ -93,6 +104,10 @@ struct Model {
     std::array<int, c_Keys> spell{};             // repairs since it last settled
     std::array<int, c_Keys> equalRun{};          // checkpoints in a row it was equal at
     std::array<int, c_Keys> sinceRepair{};       // checkpoints since its last repair
+    std::array<int, c_Keys> alone{ -1, -1 };     // what the guest's own logic made of a key, from the host's value,
+    std::array<bool, c_Keys> asked{};            // and whether the host has been offered something for it
+    std::array<unsigned, c_Keys> everHost{ 1, 1 }; // the values the host ever held, one bit each
+    int untold = -1, untoldValue = 0;            // the key of a deed the guest has not told of yet
 
     std::string failure;
 
@@ -140,9 +155,25 @@ struct Model {
             // An own change the host took, and has not changed since, stays.
             if (tookOwn[key] && tookOwn[key] == ownSeq[key] && !hostChangedSince[key] && v.i != ownValue[key])
                 Fail("rolled back own change " + std::to_string(ownSeq[key]) + " the host took, key " + std::to_string(key));
+            if (untold == key)
+                Fail("applied the host's " + std::to_string(v.i) + " over key " + std::to_string(key) + ", whose change it was not told of yet");
+            if (alone[key] >= 0 && !asked[key] && !(everHost[key] & 1u << alone[key]))
+                Fail("took back key " + std::to_string(key) + ", which the host has not been asked about");
+            alone[key] = -1;
             if (!deaf[key])
                 guestVal[key] = static_cast<int>(v.i);
-            guest.Local(k, Value::Int(guestVal[key])); // read back
+            guest.Applied(k, Value::Int(guestVal[key])); // read back
+        }
+        for (const auto& o : guest.TakeOffers()) {
+            const int key = static_cast<int>(o.key);
+            if (o.value.i != guestVal[key] || o.base.i != lastHost[key])
+                Fail("offered " + std::to_string(o.value.i) + " from " + std::to_string(o.base.i) + " for key " + std::to_string(key));
+            asked[key] = true;
+            guest.Sent(++guestSeq, untold >= 0);
+            toHost.push_back({ guestSeq, key, static_cast<int>(o.value.i), static_cast<int>(o.base.i) });
+            ownSeq[key] = guestSeq;
+            ownValue[key] = static_cast<int>(o.value.i);
+            tookOwn[key] = 0;
         }
         for (int k = 0; k < c_Keys; ++k)
             if ((guest.Report(k) == StateGuest::Compare::Equal) != (guestVal[k] == lastHost[k]))
@@ -153,9 +184,12 @@ struct Model {
     // writes the key, and the other key too (a prediction, not sent).
     void GuestOwn(int k, int v) {
         ++guestSeq;
-        guest.Sent(guestSeq);
+        guest.Sent(guestSeq, untold >= 0);
         toHost.push_back({ guestSeq, k, v });
         guestVal[k] = v;
+        alone[k] = -1;
+        if (scenario->wiring)
+            alone[1 - k] = -1;
         ownSeq[k] = guestSeq;
         ownValue[k] = v;
         tookOwn[k] = 0;
@@ -166,7 +200,34 @@ struct Model {
         }
     }
 
+    // A deed whose message goes out later (GuestTells): someone is dead here, and it is not sure yet.
+    void GuestDeed(int k, int v) {
+        untold = k;
+        untoldValue = v;
+        guest.Sent(guestSeq, true);
+        guestVal[k] = v;
+        alone[k] = -1;
+        guest.Local(k, Value::Int(v));
+    }
+
+    void GuestTells() {
+        const int k = std::exchange(untold, -1);
+        guest.Sent(++guestSeq);
+        toHost.push_back({ guestSeq, k, untoldValue });
+        if (guestVal[k] == untoldValue) {
+            ownSeq[k] = guestSeq;
+            ownValue[k] = untoldValue;
+            tookOwn[k] = 0;
+        }
+    }
+
     void GuestPredict(int k, int v) {
+        if (guestVal[k] == lastHost[k]) {
+            alone[k] = v;
+            asked[k] = false;
+        }
+        else if (alone[k] >= 0)
+            alone[k] = v == lastHost[k] ? -1 : v;
         ++timers[k];
         guestVal[k] = v;
         guest.Local(k, Value::Int(v));
@@ -182,8 +243,10 @@ struct Model {
             for (const auto& [k, v] : st->values)
                 lastHost[k] = static_cast<int>(v.i);
         for (int k = 0; k < c_Keys; ++k)
-            if (lastHost[k] != m_HostBefore[k])
+            if (lastHost[k] != m_HostBefore[k]) {
                 spell[k] = equalRun[k] = timers[k] = 0; // a new value of the host's: a new start
+                alone[k] = -1;
+            }
         if (const auto* s = std::get_if<StateMsg>(&m.msg)) {
             ackSeen = std::max(ackSeen, s->guestApplied);
             guest.OnState(*s);
@@ -215,6 +278,7 @@ struct Model {
 
     void HostDeed(int k, int v) {
         hostVal[k] = v;
+        everHost[k] |= 1u << v;
         hostChangedSince[k] = true;
         host.Changed(k, Value::Int(v));
     }
@@ -222,11 +286,13 @@ struct Model {
     void DeliverToHost(bool p_Refuse) {
         const ToHost m = toHost.front();
         toHost.pop_front();
-        if (!p_Refuse) {
+        if (!p_Refuse && (m.base < 0 || m.base == hostVal[m.key])) {
             hostVal[m.key] = m.value;
+            everHost[m.key] |= 1u << m.value;
             host.Changed(m.key, Value::Int(m.value));
-            if (scenario->wiring) {
+            if (scenario->wiring && m.base < 0) {
                 hostVal[1 - m.key] = m.value;
+                everHost[1 - m.key] |= 1u << m.value;
                 hostChangedSince[1 - m.key] = true; // changed on the host after any own change it took
                 host.Changed(1 - m.key, Value::Int(m.value));
             }
@@ -234,6 +300,8 @@ struct Model {
                 tookOwn[m.key] = m.seq;
                 hostChangedSince[m.key] = false;
             }
+            else
+                hostChangedSince[m.key] = true; // a deed told of only after a later change here
         }
         host.GuestApplied(m.seq); // refused or not, it was applied
     }
@@ -261,7 +329,7 @@ struct Model {
         std::vector<Event> e;
         for (int k = 0; k < c_Keys; ++k) {
             const std::string n = std::to_string(k);
-            for (int v = 0; v < c_Values; ++v) {
+            for (int v = 0; v < scenario->values; ++v) {
                 const std::string w = std::to_string(v);
                 if (hostVal[k] != v)
                     e.push_back({ "h" + n + "=" + w, [k, v](Model& m) { m.HostDeed(k, v); } });
@@ -275,6 +343,13 @@ struct Model {
         if (scenario->deaf)
             for (int k = 0; k < c_Keys; ++k)
                 e.push_back({ (deaf[k] ? "hears" : "deaf") + std::to_string(k), [k](Model& m) { m.deaf[k] = !m.deaf[k]; m.wasDeaf[k] = true; } });
+        if (scenario->late && untold < 0)
+            for (int k = 0; k < c_Keys; ++k)
+                for (int v = 0; v < scenario->values; ++v)
+                    if (guestVal[k] != v)
+                        e.push_back({ "deed" + std::to_string(k) + "=" + std::to_string(v), [k, v](Model& m) { m.GuestDeed(k, v); } });
+        if (untold >= 0)
+            e.push_back({ "tells", [](Model& m) { m.GuestTells(); } });
         e.push_back({ "tick", [](Model& m) { m.HostTick(); } });
         if (!toGuest.empty())
             e.push_back({ "toGuest", [](Model& m) { m.DeliverToGuest(); } });
@@ -288,9 +363,11 @@ struct Model {
         return e;
     }
 
-    // Play stops: everything is delivered, the host ticks on; within three checkpoints of that,
-    // every key that is not contested is equal.
+    // Play stops: everything is delivered, the host ticks on; within three checkpoints of that, after the
+    // moment an own change has and the round an offer of it takes, every key that is not contested is equal.
     void Drain() {
+        if (untold >= 0)
+            GuestTells();
         for (int i = 0; i < 40 && failure.empty() && (!toGuest.empty() || !toHost.empty()); ++i) {
             while (!toHost.empty())
                 DeliverToHost(false);
@@ -299,7 +376,9 @@ struct Model {
                 DeliverToGuest();
         }
         int s_Checkpoints = 0;
-        for (int i = 0; i < 40 && s_Checkpoints < 3 && failure.empty(); ++i) {
+        for (int i = 0; i < 40 && s_Checkpoints < 3 + c_Own + 1 && failure.empty(); ++i) {
+            while (!toHost.empty())
+                DeliverToHost(false);
             HostTick();
             while (!toGuest.empty()) {
                 s_Checkpoints += std::holds_alternative<CheckpointMsg>(toGuest.front().msg);
@@ -311,6 +390,8 @@ struct Model {
                 Fail("I10: key " + std::to_string(k) + " still differs (" + std::to_string(guestVal[k]) + " here, "
                     + std::to_string(hostVal[k]) + " on the host) three checkpoints after play stopped");
         for (int i = 0; i < 2 * c_RetryMax && failure.empty() && guest.ContestedCount(); ++i) {
+            while (!toHost.empty())
+                DeliverToHost(false);
             HostTick();
             while (!toGuest.empty())
                 DeliverToGuest();
@@ -325,7 +406,7 @@ struct Model {
         for (int i = 0; i < c_Keys; ++i)
             k += std::to_string(hostVal[i]) + std::to_string(guestVal[i]) + "," + std::to_string(ownSeq[i]) + ","
                 + std::to_string(tookOwn[i]) + std::to_string(hostChangedSince[i]) + "," + std::to_string(std::min(timers[i], 4)) + ","
-                + std::to_string(lastHost[i]) + std::to_string(deaf[i]) + std::to_string(wasDeaf[i]) + std::to_string(spell[i]) + std::to_string(equalRun[i]) + std::to_string(sinceRepair[i]) + ";";
+                + std::to_string(alone[i]) + std::to_string(asked[i]) + std::to_string(everHost[i]) + "." + std::to_string(lastHost[i]) + std::to_string(deaf[i]) + std::to_string(wasDeaf[i]) + std::to_string(spell[i]) + std::to_string(equalRun[i]) + std::to_string(sinceRepair[i]) + ";";
         for (const auto& m : toGuest) {
             if (const auto* s = std::get_if<StateMsg>(&m.msg))
                 k += "s" + std::to_string(s->values[0].first) + ":" + std::to_string(s->values[0].second.i) + ":" + std::to_string(s->guestApplied);
@@ -334,8 +415,8 @@ struct Model {
         }
         k += "|";
         for (const auto& m : toHost)
-            k += "o" + std::to_string(m.seq) + ":" + std::to_string(m.key) + ":" + std::to_string(m.value);
-        k += "|" + std::to_string(guestSeq) + "," + std::to_string(ackSeen);
+            k += "o" + std::to_string(m.seq) + ":" + std::to_string(m.key) + ":" + std::to_string(m.value) + ":" + std::to_string(m.base);
+        k += "|" + std::to_string(untold) + std::to_string(untoldValue) + "," + std::to_string(guestSeq) + "," + std::to_string(ackSeen);
         return k;
     }
 };
@@ -415,6 +496,15 @@ TEST(StateStreamModel_OutputsWithWiring) {
 
 TEST(StateStreamModel_NoPredictionsDeeper) {
     Run({ "state stream, no timers", true, false, false, 7 });
+}
+
+// The guest's own changes and those it tells of late, over two values, so that it goes far enough for an
+// offer to be made, answered and undone.
+TEST(StateStreamModel_OffersDeeper) {
+    Scenario s{ "offers", true, true, false, 7 };
+    s.values = 2;
+    s.late = true;
+    Run(s);
 }
 
 // The guest's game ignores applies to a key for a while (a disabled state machine, an input it does

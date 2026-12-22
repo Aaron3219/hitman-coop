@@ -301,11 +301,11 @@ class CatalogueRule(unittest.TestCase):
 
     def test_the_same_types_as_the_mod(self):
         for name in ("state", "state_default", "valuebool_basic", "valuebool_timeout", "valuebool_monostable", "valueint_stepcount", "valueint_basic",
-                     "valueint", "valuebool", "persistentbool", "zpersistentbool", "zvaluebool"):
+                     "valueint", "valuebool", "zvaluebool"):
             self.assertTrue(tool["kept_by_catalogue"](name), name)
         for name in ("valuefloat_get", "valuefloat", "valuefloat_basic", "valuebool_set", "valuebool_poll", "valuebool_operation_signal", "valuebool_preserved",
                      "valueinterpolator_startstop", "valueint_comparator", "npcactor", "dramasituation", "dramahelper_talkto", "role",
-                     "statecontrolproxy", "valueint_evaluation", "state_get", "state_set"):
+                     "statecontrolproxy", "valueint_evaluation", "state_get", "state_set", "persistentbool", "zpersistentbool"):
             self.assertFalse(tool["kept_by_catalogue"](name), name)
 
     def test_what_a_scene_reads_through_a_getter_and_sets(self):

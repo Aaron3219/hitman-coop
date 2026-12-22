@@ -313,11 +313,11 @@ def scene_tags(brick, scene):
 # root entity's name. This is the same rule, by the names this tool uses.
 def kept_by_catalogue(name):
     """Whether the run-time catalogue keeps a member of this type as mission state (CatalogueRules.h).
-    Floats are left out: no scene's or Talk To's condition refers to one."""
+    Floats are left out: no scene's or Talk To's condition refers to one. So is what a profile keeps
+    between playthroughs (persistent bools): it is one player's own."""
     if name == "state":
         return True
-    if not name.startswith(("state_", "valuebool", "valueint", "persistentbool", "zvaluebool", "zvalueint",
-                            "zpersistentbool", "zstateentity", "zhm5valueentity_")):
+    if not name.startswith(("state_", "valuebool", "valueint", "zvaluebool", "zvalueint", "zstateentity", "zhm5valueentity_")):
         return False
     return "interpolator" not in name and "float" not in name and not name.endswith(WORKED_OUT)
 

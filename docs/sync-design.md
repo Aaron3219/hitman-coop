@@ -6,7 +6,7 @@ used throughout this document and in the code:
 | Part | Switch (both games, off by default) | Replaces in main | State on `tooling/scene-hold-load`, 2026-12-22 |
 |---|---|---|---|
 | **Shadow mode** | `[sync] shadow`, the guest's alone | nothing: it compares | Done. Run with the test bot; never between two games |
-| **Value sync** (4.6) | `[sync] full` | `Coop_StoryState` | Built, checked on one PC |
+| **Value sync** (4.6) | `[sync] full` | `Coop_StoryState`, for the values in its catalogue (192 of the 779 main shares in Dartmoor); the others stay on it | Built. Checked on one PC up to protocol 53; the guest's offers (54) in core only |
 | **Answered actions** (4.5) | `[sync] acts`, with `full` | `RequestAction`, `Coop_ActionRequest` | Built, checked on one PC |
 | **Scenes** (4.2 to 4.4, 4.7, 4.8) | to come | `StorySync`, the story part of `Coop_Pin`, the story inputs of NPC driving | In core, tested and not connected: the scene table and the NPC policy. The rest is not built |
 | **Lines** (4.9), then the per-mission ids | to come | story lines on `Coop_Voice`, the ids in `MissionGraph.h` and `SdkWorld.cpp` | Not started |
@@ -115,7 +115,7 @@ What travels:
 |---|---|---|
 | Outputs (what a scene or act signals to the rest of the script) | From the game that ran it | The output pin, in order, once |
 | Asks and grants | Guest to host and back | Request and answer |
-| State | Host to guest | Every change of every shared key, in order |
+| State | Host to guest; from the guest, what only its game changed | Every change of every shared key, in order; an offer the host takes or not (4.6) |
 | Presence | Both ways | One bit per sensor and player |
 | Scene lifecycle (granted, running, done, ended for good) | From the host, and from the runner | Sequenced messages |
 | Lines | From the runner | Keyed events |
@@ -222,7 +222,8 @@ then finds nearly everything equal and corrects the rest.
   not synced: its story scenes are let go in both games, which run them as today,
   both logs name the brick, and F2 says how many are left out.
 - **State holders** (`CatalogueRules.h`): `ZValueBoolBasic`, `ZValueBool`,
-  `ZPersistentBool` and `ZHM5ValueEntity_bool` (field `m_bValue`, `m_Value`),
+  and `ZHM5ValueEntity_bool` (field `m_bValue`, `m_Value`; not `ZPersistentBool`: what a
+  profile keeps between playthroughs is its player's own, and no story reads or sets one),
   `ZValueInt_Basic`, `ZValueInt` and `ZHM5ValueEntity_int32` (`m_nValue`,
   `m_Value`), `ZStateControllerEntity` (which of `m_States` is current), and a
   `ZStateEntity` in no machine (`m_bIsCurrent`). A machine is synced whole or not
@@ -475,23 +476,37 @@ native action's output or its wrapper's) is check E29.
   may be its cause or
   change it again on the host; so does one that still differs from an earlier change.
   A change undone at once is still a change. A host value that arrived meanwhile is
-  applied as soon as the host has caught up, and what the host did not do is repaired
-  then. Applied means carried out: while the host's game is still working on one (an
-  item the guest picked up is on its way, someone the guest killed has not been activated
-  there), it does not say so, for at most 10 s. A takedown counts from its first frame to
-  the message that ends it, since the guest's script can note the death before that. The guest reads its own values before it
+  applied as soon as the host has caught up, unless the key waits for an offer (below).
+  Applied means carried out: while the host's game is still working on one (an
+  item or a body the guest put down has no place there yet, someone the guest killed has not been activated
+  there), it does not say so, for at most 10 s. What the guest has noticed and will only tell later
+  (a takedown until it lets go, a death until it is sure of it) counts as not applied either,
+  since its script can note the death before that. The guest reads its own values before it
   takes the host's, so a change it had not seen yet counts too. This is client-side
   prediction. Waiting per key instead
   is not possible: the guest does not know which keys the host's wiring will
   change for a message.
-- **The guest's own writes** (timers, NPC triggers, routines) are predictions;
-  nothing sends them.
+- **Offer (guest):** what the guest's own game changed and no message told of (its copy of a
+  scene is ahead, an act of an NPC it drives, something only its 47 saw or holds) stays for six
+  checkpoints (3 s), in which the host's game can come to it by itself. If the host has not, and
+  its value is still the one the change began from, the guest offers the value, with that one as
+  the base. The host takes it if it still holds the base, through the value's own input, so its wiring runs
+  there as it did here; otherwise its own value stands. There is no answer: an offer is one of
+  the messages that can change a mission, so the host's values and the next checkpoint say
+  what became of it. Not offered are:
+  - what applying the host's values changed here, by their wiring: the host has done that itself (I8);
+  - a value the host came to and left by itself in the last 30 s: the guest's copy runs behind,
+    and the story must not go back;
+  - a key the host did not take, or took back, three times, until it has been equal for 10 s.
+
+  A plain number is offered after everything else, once the host has run that: the wiring of a
+  flag may have counted it up there already.
 - **Repair (guest):** the host sends a **checkpoint** every 0.5 s: how many of the
   guest's messages it has applied, sent after that
   tick's values, so its acknowledgement covers everything applying those
   messages changed. A key that differs from the host's copy at two checkpoints
-  in a row is repaired once with the host's value, once the host has applied
-  every guest message that can change state. Keys
+  in a row, and is not waiting for an offer or its outcome, is repaired once with the host's value, once the host has applied
+  every guest message that can change state. With the scenes part (not built), keys
   written by the boundary outputs of a scene the guest is running are compared
   after its run; nothing else is exempt, so a wrong key behind an open ask is
   repaired too. A key still different after three repairs is **contested**: tried again
@@ -644,12 +659,12 @@ repairs, contested keys (with what last wrote each), and digests that
 differ. The test channel's status adds the same counters, so the acceptance
 checks in section 11 read numbers. Built for the value sync and the acts: the guest's
 log counts values every ten seconds and names each that stays different for 2 s, and
-its end; the host's log says what became of each act and why; F2 says whether mission
+its end; the host's log says what became of each act and why, and of each value the guest offered; F2 says whether mission
 sync is on, and if not, why.
 
 ## 5. Protocol
 
-The protocol number (`kProtocolVersion`) is 47 in main and 53 on this branch; every
+The protocol number (`kProtocolVersion`) is 47 in main and 54 on this branch; every
 change of a message raises it, and games of different numbers do not connect, as today.
 Everything except the NPC stream travels on the one reliable ordered stream.
 Every message carries the mission's epoch. The messages are in `core/include/coop/Protocol.h`;
@@ -668,6 +683,7 @@ has left is recognised.
 | CatalogueDigest | guest to host, then back | the guest's run, the sender's switches; per brick: id, digest |
 | State | host to guest | (key, value) pairs, how many guest messages the host has applied; whether it is a part of the snapshot, or its last (with the scene table* and presence bits*) |
 | Checkpoint | host to guest | how many guest messages the host has applied |
+| Offer | guest to host | (key, value, base) triples: what only the guest's game changed (4.6) |
 | Output* | runner to the other | scene or act key, pin, value; the revision for a scene, none for an act |
 | Request / Answer | guest to host, and back | id, key, pin, value / id, the verdict: done, so already, impossible or busy |
 | SceneAsk / SceneWithdraw* | guest to host | scene key; the origin of a rise; values of the keys its conditions read; for a withdraw, whether the grant lapsed |
@@ -703,7 +719,7 @@ delay and cuts, with the failing seed printed.
 - I9. Every queue is bounded; exceeding a bound ends the run or the connection, or is
   told to the player, never a silent drop.
 - I10. Once play stops, every shared key that is not contested is equal within
-  three checkpoints, and a contested one at its next try, if the guest's game takes it.
+  three checkpoints, or for one the guest's game changed alone, ten, and a contested one at its next try, if the guest's game takes it.
 
 ## 7. Failure handling
 
@@ -732,6 +748,7 @@ Each is decided for the first build, with what reverses it.
 | D4 | The host is lost | Holds stay, story sync ends, the game says so | Letting go risks re-running scenes that already ran | The let-go procedure (E17's two levers) passes a solo run with the bot as host |
 | D5 | Port protocol 50's NPC hand-over handshake and stability gate | No | Main's `authority` fence and the order hold cover the drift that was found (E34 to E38) | A paired run shows hand-over glitches the order hold does not cover |
 | D6 | Which mission story is tracked | One for both, as main does: either player's change, the last in the host's order. A choice like an act (4.5) that the host orders, applied in both games through the mission story template's own `SetTracked` input, never its inner flags | Tracking only drives guidance (marker, objective text, sounds, music, the "story completed" line); nothing in the story reads it, so this is about the players, not about consistency. One shared target steers both toward one story | Players want to follow different stories; then tracking is a local key |
+| D7 | What becomes of a value only the guest's game changed | The guest offers it, and the host takes it unless its own has changed since (4.6; decided 2026-12-22). Until then nothing sent it, and it was taken back within a second | With both games running every scene, the guest's story was set back whenever it was ahead, in the only game that ran an NPC, and for what only its 47 found. One rule covers all three, without lists of what may be sent | Paired runs show the guest's game leading the host's story astray; then only values whose cause is the guest's (its player, an NPC it drives) are offered |
 
 ## 9. Known gaps
 
@@ -739,6 +756,14 @@ Each is decided for the first build, with what reverses it.
   shared state alone: it runs on the host, so the host's 47 speaks even when the
   guest's earlier deed set the state (78 placed scenes game-wide). State is
   right; the speaker may not be.
+- **What the guest offers can be wrong.** The host cannot tell what caused a change:
+  - A guest that joins late applies the snapshot, which can start a scene the host has long had
+    behind it. If that scene sets a value the host has left since, before the guest came, it is offered as news.
+  - A value both players' senses write (each has looked at it, each wears it) follows the last change, so
+    one player's "no longer" clears it for both. The presence part (4.7) merges those properly.
+  - Within one message delay a value can go away from the base and back; the offer is then taken as if nothing had been.
+- **An NPC's machine right after a hand-over.** Where the host's game moved it in the last 30 s, a step of
+  the guest's to a state the host has just been through is taken for a copy running behind, and set back.
 - **Writes by acts inside routines**: both games run them and the host's value
   wins; where the guest drives the NPC and the host's copy does not complete the
   act on a puppet, the write is lost (check E24).
@@ -878,7 +903,7 @@ none against the model:
 - That the grant rule (4.3), with the two levels decided on the host and the
   origin of a rise, places every kind of scene in one game and runs it once per
   rise, under loss, stalls and reconnect.
-- That D1 to D6 are acceptable, and the escape handling (4.2) for scenes that
+- That D1 to D7 are acceptable, and the escape handling (4.2) for scenes that
   start without a notification.
 - That nothing in sections 4 to 7 needs per-mission knowledge.
 - That the build plan's gate and fallbacks cover what is not yet shown. E5 is
@@ -889,7 +914,7 @@ none against the model:
 
 **Decided:** the model (section 2), every component's rules (4.1 to 4.11), the
 protocol (5), the invariants (6), failure handling (7) and the interface between
-core and plugin (4.10). D1 to D6 are made with their reasons; a review can
+core and plugin (4.10). D1 to D7 are made with their reasons; a review can
 overturn any of them without changing the model.
 
 **Built and waiting** are in the table at the top. The checks one PC can make on the

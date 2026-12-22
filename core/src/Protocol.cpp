@@ -44,6 +44,7 @@ const char* MsgTypeName(MsgType p_Type) {
         case MsgType::MissionCheckpoint: return "MissionCheckpoint";
         case MsgType::MissionRequest: return "MissionRequest";
         case MsgType::MissionAnswer: return "MissionAnswer";
+        case MsgType::MissionOffer: return "MissionOffer";
         case MsgType::Pose: return "Pose";
         case MsgType::VictimPose: return "VictimPose";
         default: return "Unknown";

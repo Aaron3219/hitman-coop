@@ -70,6 +70,7 @@ void MissionSync::Forget(bool p_Tell) {
     m_Primed = false;
     m_Applied = 0;
     m_Refused = 0;
+    m_Offered = m_Taken = 0;
     m_Contested = 0;
     m_GuestApplied = 0;
     m_HaveCatalogue = false;
@@ -330,11 +331,13 @@ void MissionSync::Name(size_t i, double p_Now) {
 
 // Guest: what changes here from now on may come from anything this game has sent.
 void MissionSync::NoteSent() {
-    if (m_Guest)
-        m_Guest->Sent(m_GuestChanges().count);
+    if (!m_Guest)
+        return;
+    const GuestChanges s_Changes = m_GuestChanges();
+    m_Guest->Sent(s_Changes.count, s_Changes.untold);
 }
 
-void MissionSync::ReadValues(double p_Now) {
+void MissionSync::ReadValues(double p_Now, bool p_OfApplied) {
     NoteSent();
     if (!LoadCatalogue())
         return;
@@ -352,13 +355,17 @@ void MissionSync::ReadValues(double p_Now) {
         return;
     }
     if (m_Guest) {
-        // This game's own changes to what it holds (a timer, its wiring): the state stream's
-        // predictions, until the host's values or repair settle them.
+        // This game's own changes to what it holds (a scene, a timer, its wiring): the state stream's
+        // predictions, until the host comes to them, takes them or puts its own value back.
         if (m_Prev.size() != m_Values.size())
             m_Prev.assign(m_Values.size(), state::Value {});
-        for (size_t i = 0; i < m_Entries.size(); ++i)
-            if (Synced(i) && (!m_Primed || m_Values[i] != m_Prev[i]))
-                m_Guest->Local(m_Entries[i].key, m_Values[i]);
+        for (size_t i = 0; i < m_Entries.size(); ++i) {
+            if (!Synced(i) || (m_Primed && m_Values[i] == m_Prev[i]))
+                continue;
+            if (!m_Primed && m_Entries[i].steps)
+                m_Guest->Steps(m_Entries[i].key);
+            p_OfApplied ? m_Guest->Applied(m_Entries[i].key, m_Values[i]) : m_Guest->Local(m_Entries[i].key, m_Values[i]);
+        }
         m_Prev = m_Values;
         m_Primed = true;
     }
@@ -403,11 +410,11 @@ void MissionSync::ApplyPending(double p_Now) {
         m_Values[s_It->second] = s_Back;
         if (s_It->second < m_Prev.size())
             m_Prev[s_It->second] = s_Back;
-        m_Guest->Local(s_Key, s_Back); // read back
+        m_Guest->Applied(s_Key, s_Back); // read back
     }
     // What the applied values' own wiring changed.
     if (s_Signalled)
-        ReadValues(p_Now);
+        ReadValues(p_Now, true);
 }
 
 void MissionSync::OnCheckpoint(const MsgMissionCheckpoint& p_Msg, double p_Now) {
@@ -506,6 +513,43 @@ void MissionSync::SendActs(const Send& p_Send, double p_Now) {
     }
 }
 
+// Guest: what only its own game changed, for the host to take.
+void MissionSync::SendOffers(const Send& p_Send) {
+    auto s_Offers = m_Guest->TakeOffers();
+    for (size_t i = 0; i < s_Offers.size(); i += kMaxOffersPerMsg) {
+        const auto s_From = s_Offers.begin() + static_cast<std::ptrdiff_t>(i);
+        p_Send(MsgType::MissionOffer, Encode(MsgMissionOffer { m_Epoch, { s_From, s_From + static_cast<std::ptrdiff_t>(std::min(s_Offers.size() - i, kMaxOffersPerMsg)) } }));
+    }
+    m_Offered += s_Offers.size();
+    NoteSent();
+}
+
+// Host: takes what the guest's game changed, unless this game's own value is no longer the one the guest
+// changed it from. Each is read anew: the wiring of the one before may have set it, or counted it up.
+void MissionSync::OnOffer(const MsgMissionOffer& p_Msg, double p_Now) {
+    if (!m_Running || !m_Host || !m_Full || p_Msg.epoch != m_Epoch)
+        return;
+    ReadValues(p_Now);
+    for (const auto& o : p_Msg.offers) {
+        ++m_Offered;
+        const auto s_It = m_HaveCatalogue ? m_Index.find(o.key) : m_Index.end();
+        if (s_It == m_Index.end() || !Synced(s_It->second) || m_Entries[s_It->second].kind != o.value.kind)
+            continue;
+        const state::Value s_Here = m_Values[s_It->second];
+        if (s_Here == o.value)
+            continue; // it came to it by itself
+        state::Value s_Back;
+        const bool s_Took = s_Here == o.base && m_World->ApplyMissionValue(s_It->second, o.value, s_Back) == ApplyOutcome::Applied;
+        m_Taken += s_Took;
+        char s_Line[200];
+        std::snprintf(s_Line, sizeof(s_Line), "the partner's %016llx is %lld, from %lld: %s, %lld here", static_cast<unsigned long long>(o.key),
+            static_cast<long long>(o.value.i), static_cast<long long>(o.base.i), s_Took ? "taken" : "not taken", static_cast<long long>(s_Here.i));
+        Log(LogLevel::Info, s_Line);
+        if (s_Took)
+            ReadValues(p_Now);
+    }
+}
+
 void MissionSync::OnAnswer(const MsgMissionAnswer& p_Msg, double p_Now) {
     if (!m_Running || m_Host || p_Msg.epoch != m_Epoch)
         return;
@@ -528,6 +572,8 @@ void MissionSync::Tick(double p_Now, size_t p_PendingReliable, const Send& p_Sen
     SendDigest(p_Send);
     if (m_Acts)
         m_Host ? AnswerActs(p_Send, p_Now) : SendActs(p_Send, p_Now);
+    if (m_Guest)
+        SendOffers(p_Send);
     if (m_Host && m_Full)
         AcknowledgeGuest();
     if (m_Active && p_Now >= m_NextRead) {
@@ -580,6 +626,8 @@ MissionSync::Summary MissionSync::Summarize(double p_Now) const {
     s.snapshotDone = m_SnapshotDone;
     s.keysReceived = m_Unmatched.size();
     s.full = m_Full;
+    s.offered = m_Offered;
+    s.taken = m_Taken;
     s.actsAsked = m_ActsAsked;
     s.actsAccepted = m_ActsAccepted;
     s.actsAlreadySo = m_ActsAlreadySo;
@@ -641,9 +689,9 @@ void MissionSync::Report(double p_Now) {
     char s_Line[600];
     if (s.full) {
         std::snprintf(s_Line, sizeof(s_Line),
-            "mission sync: %zu keys in %zu of %zu bricks: %zu equal, %zu different, %zu changing, %zu not received; %llu applied, %llu refused, %llu repaired, %zu contested; acts %llu asked, %llu accepted, %llu so already, %llu refused%s",
+            "mission sync: %zu keys in %zu of %zu bricks: %zu equal, %zu different, %zu changing, %zu not received; %llu applied, %llu refused, %llu repaired, %zu contested, %llu offered; acts %llu asked, %llu accepted, %llu so already, %llu refused%s",
             s.keys, s.bricksSynced, s.bricksMine, s.equal, s.different, s.settling, s.notReceived, static_cast<unsigned long long>(s.applied),
-            static_cast<unsigned long long>(s.refused), static_cast<unsigned long long>(s.repairs), s.contested, static_cast<unsigned long long>(s.actsAsked),
+            static_cast<unsigned long long>(s.refused), static_cast<unsigned long long>(s.repairs), s.contested, static_cast<unsigned long long>(s.offered), static_cast<unsigned long long>(s.actsAsked),
             static_cast<unsigned long long>(s.actsAccepted), static_cast<unsigned long long>(s.actsAlreadySo), static_cast<unsigned long long>(s.actsRefused), MostRepaired().c_str());
         Log(LogLevel::Info, s_Line);
         return;

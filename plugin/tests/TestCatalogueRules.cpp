@@ -11,7 +11,6 @@ using How = CatalogueRules::ApplyStep::How;
 TEST(CatalogueRules_ValueTypesHoldStateInTheirOwnField) {
     CHECK(Classify("ZValueBoolBasic").kind == Kind::Bool && std::strcmp(Classify("ZValueBoolBasic").field, "m_bValue") == 0);
     CHECK(Classify("ZValueBool").kind == Kind::Bool);
-    CHECK(Classify("ZPersistentBool").kind == Kind::Bool);
     CHECK(Classify("ZValueInt_Basic").kind == Kind::Int && std::strcmp(Classify("ZValueInt_Basic").field, "m_nValue") == 0);
     CHECK(Classify("ZValueInt").kind == Kind::Int);
     CHECK(Classify("ZValueFloat_Basic").kind == Kind::Float && std::strcmp(Classify("ZValueFloat_Basic").field, "m_fValue") == 0);
@@ -28,9 +27,15 @@ TEST(CatalogueRules_TypesThatWorkAValueOutOrPassItOnAreNotState) {
         CHECK_MSG(Classify(t).kind == Kind::None, "%s", t);
 }
 
+// What a player's profile keeps from one playthrough to the next ("Completed Death In The family") is theirs.
+TEST(CatalogueRules_WhatTheProfileKeepsIsNotSynced) {
+    CHECK(!CatalogueRules::InCatalogue(Classify("ZPersistentBool").kind));
+    CHECK(!CatalogueRules::IsValueTemplate("PersistentBool") && !CatalogueRules::IsValueTemplate("persistentbool"));
+}
+
 TEST(CatalogueRules_ValueTemplatesAreToldByTheirRootName) {
     for (const char* t : { "State", "State_Default", "ValueBool_Basic", "valuebool_basic", "ValueBool_Timeout", "ValueBool_Monostable", "ValueInt_StepCount",
-             "ValueInt_Basic", "ValueInt", "ValueBool", "PersistentBool", "StateControl" })
+             "ValueInt_Basic", "ValueInt", "ValueBool", "StateControl" })
         CHECK_MSG(CatalogueRules::IsValueTemplate(t), "%s", t);
     for (const char* t : { "ValueFloat_Get", "ValueFloat_Basic", "ValueFloat", "ValueBool_Set", "ValueBool_Poll", "ValueBool_Operation_Signal", "ValueBool_Preserved",
              "ValueInterpolator_StartStop", "ValueInt_Comparator", "NPCActor", "DramaSituation", "DramaHelper_TalkTo", "Role", "Act_MR_Stand_Basic",

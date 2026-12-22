@@ -3601,7 +3601,7 @@ TEST(Session_MissionSyncConvergesOverALossyNetwork) {
 }
 
 // The guest's 47 kills someone, and its script notes it at once. The host's copy can take a while to be put
-// down (not activated yet): until then what the guest's game noted stands. It does not wait for ever.
+// down (not activated yet): what the guest's game noted stands. The wait for it ends, and the host takes the note.
 TEST(Session_AKillNotCarriedOutYetIsNotSaidToBeApplied) {
     for (const bool s_EverActive : { true, false }) {
         Duo d(4242);
@@ -3636,10 +3636,48 @@ TEST(Session_AKillNotCarriedOutYetIsNotSaidToBeApplied) {
             CHECK(clientMission.values[0] == s_Dead && d.client.Mission()->Summarize(d.t).applied == 0);
         }
         else {
+            CHECK(hostMission.values[0] != s_Dead);
             d.Step(10.0);
-            CHECK(clientMission.values[0] == state::Value::Bool(false));
+            CHECK(clientMission.values[0] == s_Dead && hostMission.values[0] == s_Dead && d.client.Mission()->Summarize(d.t).applied == 0);
         }
     }
+}
+
+// Someone knocked out reads as dead for a second before the kill is told (deathConfirmDown), and the guest's
+// script has noted it by then: until it is told, the host cannot have applied it.
+TEST(Session_AKillNotToldYetIsNotTakenBack) {
+    for (const double s_Latency : { 0.02, 0.06 })
+        for (int s_Phase = 0; s_Phase < 10; ++s_Phase) { // against the checkpoints' half second
+            Duo d(4242);
+            d.net->config.minLatency = d.net->config.maxLatency = s_Latency;
+            SameMission hostMission, clientMission;
+            MissionSync::Config full;
+            full.full = true;
+            d.host.SetMissionWorld(&hostMission, full);
+            d.client.SetMissionWorld(&clientMission, full);
+            d.HostLoads(c_Miami, 4);
+            d.Start();
+            d.ClientLoads(c_Miami, 4, 0.3f);
+            REQUIRE(d.StepUntilSynced(5.0));
+            d.Step(3.0);
+            constexpr uint64_t c_Npc = 0x1002;
+            const auto s_Dead = state::Value::Bool(true); // key 0, false until then
+            for (auto* w : { &d.hostWorld, &d.clientWorld })
+                w->npcs[c_Npc].flags |= NpcFlag_Pacified;
+            d.Step(2.0 + 0.05 * s_Phase);
+            bool s_TakenBack = false, s_Noted = false;
+            d.onStep = [&](double) {
+                if (!d.hostWorld.npcs[c_Npc].Alive())
+                    hostMission.values[0] = s_Dead;
+                s_TakenBack |= s_Noted && clientMission.values[0] != s_Dead;
+            };
+            d.clientWorld.npcs[c_Npc].flags &= ~NpcFlag_Alive;
+            clientMission.values[0] = s_Dead;
+            s_Noted = true;
+            d.Step(8.0);
+            CHECK_MSG(!s_TakenBack && d.client.Mission()->Summarize(d.t).applied == 0, "latency %.2f, phase %d: taken back", s_Latency, s_Phase);
+            CHECK(!d.hostWorld.npcs[c_Npc].Alive() && hostMission.values[0] == s_Dead);
+        }
 }
 
 // A takedown tells its outcome with the end of the pair, not with a message of its own, and the guest's script

@@ -948,6 +948,22 @@ plugin's:
   may have run in part;
 - a milestone the host was too busy for was never asked for again.
 
+**Protocol 54: what only the guest's game changed (2026-12-22, core and plugin tests only, not
+run in the game).** A second review ran the stream's two sides against each other with one value both
+games' copies of a scene set, 200 starting points each, no other messages:
+
+| The guest's copy is ahead by | Taken back before | With offers |
+|---|---|---|
+| 0.6 s | 30 % | 0 % |
+| 1 s and more | 100 %, after 0.75 s on average | 0 % |
+
+Main's full set every 5 s would hit such a value in about 19 % of cases at 1 s and 59 % at 3 s (worked
+out, not run). The same review found that a kill of someone already knocked out was taken back in 30 of 30
+runs, as it is told a second later than it is noted, and that 50 persistent bools in 25 bricks, no story's, would have
+been written into the guest's game. All three are fixed, each with a test that failed before.
+What two real games make of offers is open: how many there are, and whether one leads the host's
+story astray. The host's log names each.
+
 ### The session's route, played once alone (2026-12-22, with the test bot as the guest)
 
 **NPCs under the floor, found and fixed.** Guards and staff stood below the manor's
@@ -1008,16 +1024,20 @@ It found seven defects, all fixed:
 It also showed the one-message race that no design on two machines can order
 (sync-design.md, section 9).
 
-**`StateStream`** (`TestStateStreamModel.cpp`; about 900,000 states). The host's game
-changing keys by its own deeds and by taking or refusing the guest's outputs; the guest's
-by its own outputs with their wiring, its timers and what it applies; snapshots that start
+**`StateStream`** (`TestStateStreamModel.cpp`; about 1.5 million states). The host's game
+changing keys by its own deeds and by taking or refusing the guest's outputs and offers; the guest's
+by its own outputs with their wiring, its own logic, deeds it tells of only later, and what it applies; snapshots that start
 at any time and go out in parts; a game that ignores what is applied. It checks that no
 host value replaces a local change while a guest message that can change state is
 unapplied, that an own change the host took is never rolled back, that no key is contested
-without repeated predictions, and that every other key is equal within three checkpoints
-once play stops (I10). It found that waiting per key for the guest's own messages lets the
+without repeated predictions, and that every other key is equal soon after play stops (I10), and that a change of the guest's own logic is not
+taken back before the host was asked, unless the host has moved or once held that value. It found that waiting per key for the guest's own messages lets the
 wiring of a later output, or a rewrite of the same value, be rolled back early, and that a
-change undone at once has to count as one; the rule in 4.6 waits for every guest message. `MissionSync` sends
+change undone at once has to count as one; the rule in 4.6 waits for every guest message. With offers it found three more: a value of the host's from
+before an offer replaced what was offered; a change undone and done again took the answer to the first
+time for its own; and one that had gone on since its offer was taken back with it. What it leaves out: a
+guest that never stops sending (each of its messages puts off offers and repairs), and that the host
+applies a message in one step. `MissionSync` sends
 through the same `StateHost` the check drives.
 
 **`MissionSync`** ties it to the messages and carries the acts. Two of them, joined by

@@ -16,7 +16,7 @@ One build covers every part: main, with the new sync behind switches.
 
 ## Before
 
-1. Both players extract the same kit, `HitmanCoop-paired-p53.zip`, anywhere outside the game's folder.
+1. Both players extract the same kit, `HitmanCoop-paired-p54.zip`, anywhere outside the game's folder.
    Both need game 3.290 or newer. The kit asks for the game's folder, the one with `Retail` in it.
    Steam: right-click the game, Manage, Browse local files. Epic: the three dots at the game, Manage,
    the folder symbol at "Installation".
@@ -162,6 +162,7 @@ one game being picked first. The value sync, the actions and the scene table sta
 | Part 2: every value that differed was equal again later, or runs by itself (a timer, smoke, an idle: in Miami about 8 of 1,481 at any time) | The value sync can replace main's story values |
 | Part 2: a value "still different at the end" that runs by nothing of the kind | Which game is right? The host's: the value sync repairs it. Neither: it belongs to one player and leaves the catalogue by a rule, never by name |
 | Part 3: values as in part 2 or better, and none of these rows clearly worse than in part 1: over 5 m apart, alive in one and down in the other, only in one game, warnings and errors (all per check or per minute, so the runs need not be equally long); and no answer in the table above worse | Switch the value sync and the actions on for everyone |
+| Part 3: the row "partner's values this game took" in the host's column | Each is something only the guest's game did. Its line in the host's log (`the partner's ... is ...: taken`) has the time: if the host's story went wrong then, decision D7 is up again |
 | Part 3: an action refused that should have worked | The host's log has a line `act ... refused` at that time, with the reason |
 | Two lines of values in one part | One per start of the mission: step 11 restarts it, and each start counts afresh |
 

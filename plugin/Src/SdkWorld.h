@@ -443,6 +443,7 @@ public:
         double until;
         bool snapshot;
         double retryAt;
+        double since;
     };
     std::unordered_map<uint64_t, PendingBody> m_PendingBodies;
     std::vector<PoseHook::Bone> m_BodyPoseScratch;
@@ -600,7 +601,11 @@ public:
     std::unordered_set<uint64_t> m_SpawnerPickups;
     std::unordered_map<uint64_t, coop::ItemChange> m_WorldItems;
     std::unordered_map<uint64_t, std::string> m_WorldBodyOutfits;
-    std::unordered_map<uint64_t, coop::ItemChange> m_PendingItems;
+    struct PendingItem {
+        coop::ItemChange change;
+        double since; // when the partner told of it
+    };
+    std::unordered_map<uint64_t, PendingItem> m_PendingItems;
     std::unordered_map<uint64_t, const void*> m_HiddenItemObjects;
     void RememberItemChange(const coop::ItemChange& p_Change);
     bool TryApplyPeerItem(const coop::ItemChange& p_Change);
@@ -823,7 +828,7 @@ public:
     // those alone, and a guest's actions go as acts instead of Coop_ActionRequest.
     void MissionSyncTakes(const std::vector<bool>& p_Entries, bool p_Acts) override;
     void TakeActs(std::vector<coop::MissionAct>& p_Acts) override;
-    bool CarryingOut() override { return !m_PendingMissionActions.empty() || !m_PendingPresence.empty(); }
+    bool CarryingOut() override;
     coop::ActResult PerformAct(const coop::MissionAct& p_Act) override;
     void ResolveAct(const coop::MissionAct& p_Act, coop::ActVerdict p_Verdict) override;
 

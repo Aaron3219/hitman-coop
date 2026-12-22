@@ -11,6 +11,8 @@
 // `_Operation...`, `_EntityProperty`, `_Proxy`, comparators, delayed values) and is never synced:
 // the game works it out again from what is. The list and the fields come from the types found in a
 // running mission (`catalogue types`), and match tools/mission-census.py's "values and states".
+// ZPersistentBool is none of them: it is what the player's profile keeps from one playthrough to the next
+// ("Completed Death In The family"), so it is theirs. No scene or Talk To in any mission reads or sets one.
 namespace CatalogueRules {
 
 // Machine: a state controller, whose value is the index of its current state in its own list
@@ -38,7 +40,6 @@ inline Rule Classify(std::string_view p_Type) {
     static constexpr Entry c_Rules[] = {
         { "ZValueBoolBasic", { Kind::Bool, "m_bValue", Apply::BoolPins } },
         { "ZValueBool", { Kind::Bool, "m_bValue", Apply::BoolPins } },
-        { "ZPersistentBool", { Kind::Bool, "m_bValue", Apply::BoolPins } },
         { "ZHM5ValueEntity_bool", { Kind::Bool, "m_Value", Apply::SetValue } },
         { "ZValueInt_Basic", { Kind::Int, "m_nValue", Apply::SetValue } },
         { "ZValueInt", { Kind::Int, "m_nValue", Apply::FieldOnly } },
@@ -99,7 +100,7 @@ inline bool IsValueTemplate(std::string_view p_RootName) {
     for (char& c : s_Name)
         c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
     const bool s_Value = s_Name == "state" || s_Name == "statecontrol" || s_Name.starts_with("state_") || s_Name.starts_with("valuebool") ||
-        s_Name.starts_with("valueint") || s_Name.starts_with("persistentbool");
+        s_Name.starts_with("valueint");
     if (!s_Value || s_Name.find("interpolator") != std::string::npos)
         return false;
     static constexpr std::string_view c_WorkedOut[] = { "_set", "_get", "_operation", "_operation_signal", "_poll", "_changed", "_comparator",

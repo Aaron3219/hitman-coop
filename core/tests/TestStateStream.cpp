@@ -135,6 +135,22 @@ TEST(StateHost_ASnapshotOfNothingIsStillSaidToBeDone) {
 
 // --- The guest's side -----------------------------------------------------------------------------
 
+namespace {
+constexpr int c_Moment = state::Config {}.ownCheckpoints; // how long the host has to come to a change of the guest's
+
+// Checkpoints that acknowledge p_Applied, until one makes the guest apply something or offer it; how many it took.
+int Checkpoints(state::StateGuest& g, uint64_t p_Applied, std::vector<std::pair<state::Key, Value>>& p_Applies, std::vector<state::Offer>& p_Offers, int p_Most = 50) {
+    for (int c = 1; c <= p_Most; ++c) {
+        g.OnCheckpoint({ p_Applied });
+        p_Applies = g.TakeApplies();
+        p_Offers = g.TakeOffers();
+        if (!p_Applies.empty() || !p_Offers.empty())
+            return c;
+    }
+    return 0;
+}
+}
+
 TEST(StateGuest_AppliesTheHostsValueWhenItDiffers) {
     state::StateGuest g;
     g.Local(1, Value::Int(0));
@@ -157,7 +173,7 @@ TEST(StateGuest_WhatAMessageChangedHereIsKeptUntilTheHostHasAppliedIt) {
     CHECK(g.TakeApplies().empty());
 }
 
-TEST(StateGuest_WhatAMessageChangedHereAndNotThereIsTakenBackOnceApplied) {
+TEST(StateGuest_WhatAMessageChangedHereAndNotThereIsOfferedOnceApplied) {
     state::StateGuest g;
     g.Local(1, Value::Int(0));
     g.OnState(One(1, Value::Int(4), 0));
@@ -166,17 +182,179 @@ TEST(StateGuest_WhatAMessageChangedHereAndNotThereIsTakenBackOnceApplied) {
 
     g.Sent(3);
     g.Local(1, Value::Int(5));
-    g.OnCheckpoint({ 2 });
-    CHECK(g.TakeApplies().empty());
-    g.OnCheckpoint({ 3 }); // the host applied message 3 and its value is still 4 (it refused it)
-    CHECK(AppliedTo(g.TakeApplies(), 1)->i == 4);
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    CHECK(Checkpoints(g, 2, a, o) == 0); // not before the host has applied message 3
+    CHECK(Checkpoints(g, 3, a, o) == c_Moment && a.empty()); // it has, and its value is still 4
+    REQUIRE(o.size() == 1);
+    CHECK(o[0].key == 1 && o[0].value.i == 5 && o[0].base.i == 4);
 }
 
-TEST(StateGuest_APredictionIsRepairedAtTheSecondCheckpoint) {
+// A change of this game's own that no message told of: the host has a moment to come to it, then it is offered.
+TEST(StateGuest_WhatOnlyThisGameDidIsOffered) {
+    for (const int s_How : { 0, 1, 2 }) { // the host takes it, does not take it, has moved on meanwhile
+        state::StateGuest g;
+        g.Local(1, Value::Int(0));
+        g.OnState(One(1, Value::Int(0), 0));
+        g.Local(1, Value::Int(7));
+        std::vector<std::pair<state::Key, Value>> a;
+        std::vector<state::Offer> o;
+        CHECK(Checkpoints(g, 0, a, o) == c_Moment && a.empty());
+        REQUIRE(o.size() == 1);
+        CHECK(o[0].value.i == 7 && o[0].base.i == 0);
+        g.Sent(1); // the offer is a message of its own
+        CHECK(Checkpoints(g, 0, a, o) == 0); // nothing more until the host has answered
+        if (s_How == 0) {
+            g.OnState(One(1, Value::Int(7), 1));
+            CHECK(Checkpoints(g, 1, a, o) == 0 && g.Report(1) == state::StateGuest::Compare::Equal);
+            continue;
+        }
+        if (s_How == 2)
+            g.OnState(One(1, Value::Int(3), 0));
+        CHECK(Checkpoints(g, 1, a, o) == 1 && o.empty());
+        CHECK(AppliedTo(a, 1)->i == (s_How == 2 ? 3 : 0));
+    }
+}
+
+TEST(StateGuest_AHostThatComesToItByItselfIsOfferedNothing) {
     state::StateGuest g;
     g.Local(1, Value::Int(0));
     g.OnState(One(1, Value::Int(0), 0));
-    g.Local(1, Value::Int(7)); // a timer of this game's own
+    g.Local(1, Value::Int(2)); // this game's copy of a scene is two stages ahead
+    g.OnCheckpoint({ 0 });
+    g.OnState(One(1, Value::Int(1), 0));
+    CHECK(g.TakeApplies().empty()); // the host may be on its way
+    g.OnCheckpoint({ 0 });
+    g.OnState(One(1, Value::Int(2), 0));
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    CHECK(Checkpoints(g, 0, a, o) == 0 && g.Repairs() == 0);
+}
+
+// The host went elsewhere while this game's change waited: the host decides.
+TEST(StateGuest_AHostThatWentElsewhereMeanwhileStands) {
+    state::StateGuest g;
+    g.Local(1, Value::Int(0));
+    g.OnState(One(1, Value::Int(0), 0));
+    g.Local(1, Value::Int(2));
+    g.OnState(One(1, Value::Int(5), 0));
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    CHECK(Checkpoints(g, 0, a, o) == c_Moment && o.empty());
+    CHECK(AppliedTo(a, 1)->i == 5);
+}
+
+// A value the host has been through and left is this game's copy running behind, for a while.
+TEST(StateGuest_AValueTheHostHasLeftIsNotOffered) {
+    state::StateGuest g;
+    g.Local(1, Value::Int(0));
+    for (const int v : { 0, 1, 2 }) {
+        g.OnState(One(1, Value::Int(v), 0));
+        for (const auto& [k, w] : g.TakeApplies())
+            g.Applied(k, w);
+    }
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    for (const int v : { 1, 0 }) {
+        g.Local(1, Value::Int(v));
+        CHECK(Checkpoints(g, 0, a, o) == 2 && o.empty() && AppliedTo(a, 1)->i == 2);
+        g.Applied(1, Value::Int(2));
+    }
+    CHECK(Checkpoints(g, 0, a, o, state::Config {}.passedCheckpoints) == 0);
+    g.Local(1, Value::Int(1)); // long after: something has happened here
+    CHECK(Checkpoints(g, 0, a, o) == c_Moment && o.size() == 1);
+}
+
+// This game goes on while its offer is on the way: what it holds now is the next change, from what the host took.
+TEST(StateGuest_AChangeAfterAnOfferIsOfferedInItsTurn) {
+    state::StateGuest g;
+    g.Local(1, Value::Int(0));
+    g.OnState(One(1, Value::Int(0), 0));
+    g.Local(1, Value::Int(1));
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    REQUIRE(Checkpoints(g, 0, a, o) && o.size() == 1);
+    g.Sent(1);
+    g.Local(1, Value::Int(2));
+    g.OnState(One(1, Value::Int(1), 1)); // taken
+    CHECK(Checkpoints(g, 1, a, o) == c_Moment && a.empty());
+    REQUIRE(o.size() == 1);
+    CHECK(o[0].value.i == 2 && o[0].base.i == 1);
+    g.Sent(2);
+    g.Local(1, Value::Int(0)); // and back to where it began: the host left that for this game's sake only
+    g.OnState(One(1, Value::Int(2), 2));
+    CHECK(Checkpoints(g, 2, a, o) == c_Moment && a.empty() && o.size() == 1);
+}
+
+// A host that takes what it is offered and always goes back is not asked for ever: each time runs its wiring.
+TEST(StateGuest_AnOfferTakenBackAgainAndAgainIsGivenUp) {
+    for (const bool s_Takes : { true, false }) {
+        state::StateGuest g;
+        g.Local(1, Value::Int(0));
+        g.OnState(One(1, Value::Int(0), 0));
+        uint64_t s_Sent = 0;
+        int s_Offers = 0;
+        for (int i = 0; i < 400; ++i) {
+            g.Local(1, Value::Int(1)); // this game's own logic, every time
+            g.OnCheckpoint({ s_Sent });
+            for (const auto& [k, v] : g.TakeApplies())
+                g.Applied(k, v);
+            if (g.TakeOffers().empty())
+                continue;
+            ++s_Offers;
+            g.Sent(++s_Sent);
+            if (s_Takes) {
+                g.OnState(One(1, Value::Int(1), s_Sent));
+                g.OnState(One(1, Value::Int(0), s_Sent));
+                for (const auto& [k, v] : g.TakeApplies())
+                    g.Applied(k, v);
+            }
+        }
+        CHECK_MSG(s_Offers == state::Config {}.offersLost, "taken %d: offered %d times", s_Takes, s_Offers);
+        CHECK(g.Contested(1));
+    }
+}
+
+// Setting the host's flag counts its clue up there. The number is offered after the flag has run, if it still differs.
+TEST(StateGuest_ANumberIsOfferedAfterWhatMayStepIt) {
+    state::StateGuest g;
+    g.Steps(1);
+    for (const state::Key k : { 1, 2, 3 }) {
+        g.Local(k, Value::Int(0));
+        g.OnState(One(k, Value::Int(0), 0));
+        g.Local(k, Value::Int(1));
+    }
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    REQUIRE(Checkpoints(g, 0, a, o) == c_Moment && o.size() == 2);
+    CHECK(o[0].key == 2 && o[1].key == 3);
+    g.Sent(1);
+    g.OnState({ { { 2, Value::Int(1) }, { 3, Value::Int(1) } }, 1 });
+    CHECK(Checkpoints(g, 1, a, o) == 1 && a.empty() && o.size() == 1 && o[0].key == 1);
+}
+
+// Something noticed here that will only be told later counts as on its way.
+TEST(StateGuest_WhatIsNotToldYetWaitsToo) {
+    state::StateGuest g;
+    g.Local(1, Value::Int(0));
+    g.OnState(One(1, Value::Int(0), 0));
+    g.Sent(0, true);
+    g.Local(1, Value::Int(1));
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    CHECK(Checkpoints(g, 0, a, o) == 0);
+    g.Sent(1); // told
+    CHECK(Checkpoints(g, 0, a, o) == 0);
+    g.OnState(One(1, Value::Int(1), 1));
+    CHECK(Checkpoints(g, 1, a, o) == 0);
+}
+
+// What applying the host's values changed here (their wiring; or the game did not take one) is no news to the host.
+TEST(StateGuest_WhatApplyingChangedIsRepairedAtTheSecondCheckpoint) {
+    state::StateGuest g;
+    g.Local(1, Value::Int(0));
+    g.OnState(One(1, Value::Int(0), 0));
+    g.Applied(1, Value::Int(7));
     g.OnCheckpoint({ 0 });
     CHECK(g.TakeApplies().empty());
     g.OnCheckpoint({ 0 });
@@ -189,7 +367,7 @@ TEST(StateGuest_RepairWaitsForTheHostToApplyEverythingSentBefore) {
     g.Local(1, Value::Int(0));
     g.OnState(One(1, Value::Int(0), 0));
     g.Sent(1); // an ask the host has not applied yet
-    g.Local(1, Value::Int(7));
+    g.Applied(1, Value::Int(7));
     g.OnCheckpoint({ 0 });
     g.OnCheckpoint({ 0 });
     CHECK(g.TakeApplies().empty()); // the host may still be about to change it
@@ -203,12 +381,12 @@ TEST(StateGuest_AKeyStillDifferentAfterThreeRepairsIsContested) {
     g.OnState(One(1, Value::Int(0), 0));
     g.TakeApplies();
     for (int i = 0; i < 3; ++i) {
-        g.Local(1, Value::Int(9)); // this game writes it again every time
+        g.Applied(1, Value::Int(9)); // this game does not take it
         g.OnCheckpoint({ 0 });
         g.OnCheckpoint({ 0 });
         CHECK(AppliedTo(g.TakeApplies(), 1));
     }
-    g.Local(1, Value::Int(9));
+    g.Applied(1, Value::Int(9));
     g.OnCheckpoint({ 0 });
     g.OnCheckpoint({ 0 });
     CHECK(g.TakeApplies().empty());
@@ -229,13 +407,13 @@ TEST(StateGuest_AContestedKeyIsTriedAgainLater) {
     state::StateGuest g;
     g.OnState(One(1, Value::Int(1), 0));
     g.TakeApplies();
-    g.Local(1, Value::Int(0)); // this game does not take it
+    g.Applied(1, Value::Int(0)); // this game does not take it
     std::vector<int> s_At;     // the checkpoints it was tried at
     for (int c = 1; c <= 600; ++c) {
         g.OnCheckpoint({ 0 });
         if (AppliedTo(g.TakeApplies(), 1)) {
             s_At.push_back(c);
-            g.Local(1, Value::Int(0));
+            g.Applied(1, Value::Int(0));
         }
     }
     REQUIRE(s_At.size() >= 7);
@@ -249,7 +427,7 @@ TEST(StateGuest_AContestedKeyIsTriedAgainLater) {
     for (int c = 0; c < 125 && g.Report(1) != state::StateGuest::Compare::Equal; ++c) {
         g.OnCheckpoint({ 0 });
         for (const auto& [k, v] : g.TakeApplies())
-            g.Local(k, v);
+            g.Applied(k, v);
     }
     CHECK(g.Report(1) == state::StateGuest::Compare::Equal);
     for (int c = 0; c < 20; ++c)
@@ -262,17 +440,18 @@ TEST(StateGuest_AContestedKeyIsNotTriedOverAChangeOnItsWay) {
     state::StateGuest g;
     g.OnState(One(1, Value::Int(1), 0));
     g.TakeApplies();
-    g.Local(1, Value::Int(0));
-    while (!g.Contested(1)) {
+    g.Applied(1, Value::Int(0));
+    for (int c = 0; c < 20 && !g.Contested(1); ++c) {
         g.OnCheckpoint({ 0 });
         if (!g.TakeApplies().empty())
-            g.Local(1, Value::Int(0));
+            g.Applied(1, Value::Int(0));
     }
+    REQUIRE(g.Contested(1));
     g.Sent(1);
     g.Local(1, Value::Int(2));
     for (int c = 0; c < 100; ++c)
         g.OnCheckpoint({ 0 });
-    CHECK(g.TakeApplies().empty());
+    CHECK(g.TakeApplies().empty() && g.TakeOffers().empty());
     g.OnCheckpoint({ 1 });
     CHECK(AppliedTo(g.TakeApplies(), 1)->i == 1);
 }
@@ -285,13 +464,15 @@ TEST(StateGuest_AKeyStillDifferentFromAnEarlierChangeWaitsToo) {
     g.OnState(One(1, Value::Int(0), 0));
     g.Sent(1);
     g.Local(1, Value::Int(1));
-    g.OnCheckpoint({ 1 }); // applied there, without this change: different, and repaired at the next
+    g.OnCheckpoint({ 1 }); // applied there, without this change: different, and offered in a moment
     CHECK(g.TakeApplies().empty());
     g.Sent(2);
     g.OnState(One(1, Value::Int(2), 1));
-    CHECK(g.TakeApplies().empty());
-    g.OnCheckpoint({ 2 });
-    CHECK(AppliedTo(g.TakeApplies(), 1)->i == 2);
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    CHECK(Checkpoints(g, 1, a, o) == 0);
+    CHECK(Checkpoints(g, 2, a, o) == c_Moment - 1 && o.empty()); // the host went elsewhere meanwhile
+    CHECK(AppliedTo(a, 1)->i == 2);
 }
 
 TEST(StateGuest_ASnapshotIsAppliedUnderTheSameRule) {
@@ -315,9 +496,11 @@ TEST(StateGuest_APredictionWaitsForTheHostToApplyWhatWasSent) {
     g.Sent(1);                 // an output on another key, whose wiring...
     g.Local(1, Value::Int(7)); // ...wrote this one here too
     g.OnState(One(1, Value::Int(5), 0)); // a change on the host before it applied message 1
-    CHECK(g.TakeApplies().empty());
-    g.OnCheckpoint({ 1 }); // caught up: the host's value stands at once
-    CHECK(AppliedTo(g.TakeApplies(), 1)->i == 5);
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    CHECK(Checkpoints(g, 0, a, o) == 0);
+    CHECK(Checkpoints(g, 1, a, o) == c_Moment && o.empty()); // caught up, and not on its way to ours: its value stands
+    CHECK(AppliedTo(a, 1)->i == 5);
 }
 
 // Found by the exhaustive check: done and undone at once, a key looks as the host last said, and still
@@ -337,8 +520,7 @@ TEST(StateGuest_AChangeUndoneAtOnceIsStillAChange) {
     CHECK(g.Report(1) == state::StateGuest::Compare::Equal);
 }
 
-// A value that waited is over once a newer one is applied: what changes here afterwards is a new
-// prediction, and repaired at the second checkpoint like any other.
+// A value that waited is over once a newer one is applied: what changes here afterwards is a new change.
 TEST(StateGuest_AValueThatWaitedDoesNotUndoWhatChangesLater) {
     state::StateGuest g;
     g.Local(1, Value::Int(0));
@@ -346,13 +528,16 @@ TEST(StateGuest_AValueThatWaitedDoesNotUndoWhatChangesLater) {
     g.Sent(1);
     g.Local(1, Value::Int(7));
     g.OnState(One(1, Value::Int(5), 0)); // waits
-    g.OnState(One(1, Value::Int(6), 1)); // the host has caught up: applied
-    CHECK(AppliedTo(g.TakeApplies(), 1)->i == 6);
-    g.Local(1, Value::Int(9)); // a timer
-    g.OnCheckpoint({ 1 });
-    CHECK(g.TakeApplies().empty());
-    g.OnCheckpoint({ 1 });
-    CHECK(AppliedTo(g.TakeApplies(), 1)->i == 6);
+    g.OnState(One(1, Value::Int(6), 1)); // the host has caught up, and is still elsewhere
+    std::vector<std::pair<state::Key, Value>> a;
+    std::vector<state::Offer> o;
+    CHECK(Checkpoints(g, 1, a, o) == c_Moment && o.empty());
+    CHECK(AppliedTo(a, 1)->i == 6);
+    g.Applied(1, Value::Int(6));
+    g.Local(1, Value::Int(9));
+    CHECK(Checkpoints(g, 1, a, o) == c_Moment && a.empty());
+    REQUIRE(o.size() == 1);
+    CHECK(o[0].value.i == 9 && o[0].base.i == 6);
 }
 
 TEST(StateGuest_ReportsWhetherThisGameHoldsTheHostsValue) {
@@ -363,6 +548,6 @@ TEST(StateGuest_ReportsWhetherThisGameHoldsTheHostsValue) {
     g.OnState(One(1, Value::Int(0), 0));
     g.OnState(One(2, Value::Int(5), 0));
     g.TakeApplies();
-    g.Local(2, Value::Int(0)); // the game did not take it
+    g.Applied(2, Value::Int(0)); // the game did not take it
     CHECK(g.Report(1) == Compare::Equal && g.Report(2) == Compare::Different && g.Report(3) == Compare::NotReceived);
 }

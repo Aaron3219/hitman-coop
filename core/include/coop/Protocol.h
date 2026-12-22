@@ -41,7 +41,10 @@ namespace coop {
 // 46: name-based conversations and shared NPC authority with local dragging,
 //     release poses and support for the extended drag contact format.
 // 47: host grants Talk To activations and publishes mission controller state.
-constexpr uint32_t kProtocolVersion = 53; // (50 was another branch's)
+// 48 to 53: mission sync, behind switches: the host's values and answered actions
+//     (docs/sync-design.md; 50 was another branch's).
+// 54: the guest offers the host what only its own game changed.
+constexpr uint32_t kProtocolVersion = 54;
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -91,6 +94,7 @@ enum class MsgType : uint8_t {
     MissionCheckpoint,
     MissionRequest,
     MissionAnswer,
+    MissionOffer,
     Count,
 };
 
@@ -102,6 +106,7 @@ constexpr bool ChangesMission(MsgType p_Type) {
     switch (p_Type) {
     case MsgType::MissionEvent:
     case MsgType::MissionRequest:
+    case MsgType::MissionOffer:
     case MsgType::Item:
     case MsgType::Body:
     case MsgType::NpcKillRequest:
@@ -671,6 +676,48 @@ struct MsgMissionAnswer {
     void Write(ByteWriter& w) const { w.U32(epoch); w.U32(id); w.U8(verdict); }
     bool Read(ByteReader& r) {
         return r.U32(epoch) && r.U32(id) && r.U8(verdict) && (verdict <= static_cast<uint8_t>(ActVerdict::AlreadySo) || r.Fail());
+    }
+};
+
+// Guest to host: values its own game changed and no message told of (docs/sync-design.md, 4.6). The host
+// takes each only while it holds the base. No answer: its values and the next checkpoint say it.
+constexpr size_t kMaxOffersPerMsg = 32;
+
+struct MsgMissionOffer {
+    uint32_t epoch = 0;
+    std::vector<state::Offer> offers;
+
+    void Write(ByteWriter& w) const {
+        w.U32(epoch);
+        const size_t n = std::min(offers.size(), kMaxOffersPerMsg);
+        w.U8(static_cast<uint8_t>(n));
+        for (size_t i = 0; i < n; ++i) {
+            w.U64(offers[i].key);
+            w.U8(static_cast<uint8_t>(offers[i].value.kind));
+            w.I32(static_cast<int32_t>(offers[i].value.i));
+            w.I32(static_cast<int32_t>(offers[i].base.i));
+        }
+    }
+    bool Read(ByteReader& r) {
+        uint8_t n = 0;
+        if (!r.U32(epoch) || !r.U8(n))
+            return false;
+        if (n > kMaxOffersPerMsg)
+            return r.Fail();
+        offers.resize(n);
+        for (auto& o : offers) {
+            uint8_t kind = 0;
+            int32_t value = 0, base = 0;
+            if (!r.U64(o.key) || !r.U8(kind))
+                return false;
+            if (kind > static_cast<uint8_t>(state::Value::Kind::Int))
+                return r.Fail();
+            if (!r.I32(value) || !r.I32(base))
+                return false;
+            o.value = { static_cast<state::Value::Kind>(kind), value };
+            o.base = { o.value.kind, base };
+        }
+        return true;
     }
 };
 

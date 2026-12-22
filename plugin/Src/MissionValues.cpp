@@ -184,7 +184,7 @@ void MissionValues::Build(const std::vector<std::pair<ZEntityRef, uint64_t>>& p_
         if (h.slot.rule.kind == CatalogueRules::Kind::Machine ? h.slot.states.empty() : s_Machines.states.contains(h.slot.ref.m_pObj))
             continue;
         s_Digests[h.brick].push_back({ h.key, static_cast<uint8_t>(h.slot.rule.kind) });
-        m_Entries.push_back({ h.key, h.brick, h.slot.kind });
+        m_Entries.push_back({ h.key, h.brick, h.slot.kind, h.slot.rule.kind == CatalogueRules::Kind::Int });
         m_Slots.push_back(std::move(h.slot));
     }
     for (size_t b = 0; b < p_Parts.size(); ++b)
@@ -246,7 +246,7 @@ coop::ApplyOutcome MissionValues::Apply(size_t p_Entry, const coop::state::Value
     const ZEntityRef s_Target = s_Machine ? s_Slot.states[static_cast<size_t>(p_Value.i)].first : s_Slot.ref;
 
     using How = CatalogueRules::ApplyStep::How;
-    const BlackBox::Guarded s_Guarded("applying the host's mission value");
+    const BlackBox::Guarded s_Guarded("applying the partner's mission value");
     const WorldScript::ReplayScope s_Scope;
     const auto s_Plan = CatalogueRules::ApplyPlan(s_Slot.rule, s_Machine || p_Value.i != 0);
     const auto* s_Took = CatalogueRules::FirstThatTakes(s_Plan, [&](const CatalogueRules::ApplyStep& p_Step) {

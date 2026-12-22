@@ -65,6 +65,9 @@ struct FakeMission final : IMissionWorld {
         ++applies;
         if (!ignores.contains(entries[p_Entry].key))
             values[p_Entry] = p_Value;
+        if (const auto s_Count = counts.find(entries[p_Entry].key); s_Count != counts.end())
+            for (size_t i = 0; i < entries.size(); ++i)
+                values[i].i += entries[i].key == s_Count->second;
         if (const auto s_Wire = wires.find(entries[p_Entry].key); s_Wire != wires.end())
             Set(s_Wire->second, p_Value.i != 0);
         p_Back = values[p_Entry];
@@ -72,6 +75,7 @@ struct FakeMission final : IMissionWorld {
     }
     std::set<uint64_t> refuses, ignores, gone;   // keys this game cannot set, sets without effect, cannot reach
     std::map<uint64_t, uint64_t> wires;          // applying the first also writes the second
+    std::map<uint64_t, uint64_t> counts;         // or counts it up
     int asked = 0;
 
     // Acts: the game holds the output, asks, and runs it when told.
@@ -174,6 +178,11 @@ struct Pair {
                 if (Decode(payload, m))
                     p_To.OnAnswer(m, t);
             }
+            else if (type == MsgType::MissionOffer) {
+                MsgMissionOffer m;
+                if (Decode(payload, m))
+                    p_To.OnOffer(m, t);
+            }
         }
     }
 
@@ -212,6 +221,14 @@ TEST(MissionSync_MessagesSurviveEncoding) {
     MsgCatalogueDigest dback;
     REQUIRE(Decode(Encode(d), dback));
     CHECK(dback.run == 3 && dback.flags == CatalogueFlag_Shadow && dback.bricks.size() == 2 && dback.bricks[1].digest == 40);
+
+    const MsgMissionOffer o { 7, { { 1, Value::Bool(true), Value::Bool(false) }, { 2, Value::Int(-5), Value::Int(70000) } } };
+    MsgMissionOffer oback;
+    auto s_Bytes = Encode(o);
+    REQUIRE(Decode(s_Bytes, oback));
+    CHECK(oback.epoch == 7 && oback.offers.size() == 2 && oback.offers[1].key == 2 && oback.offers[1].value == Value::Int(-5) && oback.offers[1].base == Value::Int(70000));
+    s_Bytes[4] = static_cast<uint8_t>(kMaxOffersPerMsg + 1); // more than a message holds
+    CHECK(!Decode(s_Bytes, oback));
 }
 
 TEST(MissionSync_TheSameMissionComparesEqual) {
@@ -520,18 +537,131 @@ TEST(MissionSync_InFullModeTheGuestTakesTheHostsValues) {
     CHECK(p.guestWorld.Get(1003));
 }
 
-TEST(MissionSync_InFullModeAPredictionIsRepaired) {
+// What the guest's game did alone and the host's does not take is put back.
+TEST(MissionSync_InFullModeWhatTheHostDoesNotTakeIsRepaired) {
     Pair p(Full(), Full());
     p.hostWorld.AddBrick(100, 1000, 10);
     p.guestWorld.AddBrick(100, 1000, 10);
     p.Start();
     p.Step(3.0);
-    p.guestWorld.Set(1004, true); // a timer of the guest's own
-    p.Step(0.6);
+    p.hostWorld.refuses.insert(1004);
+    p.guestWorld.Set(1004, true);
+    p.Step(2.5);
     CHECK(p.guestWorld.Get(1004)); // not at once
-    p.Step(2.0);
-    CHECK(!p.guestWorld.Get(1004)); // repaired
+    p.Step(3.0);
+    CHECK(!p.guestWorld.Get(1004) && !p.hostWorld.Get(1004)); // repaired
+    CHECK(p.guest.Summarize(p.t).offered == 1 && p.host.Summarize(p.t).offered == 1 && p.host.Summarize(p.t).taken == 0);
+    CHECK(Has(p.hostLog, "00000000000003ec is 1, from 0: not taken"));
     CHECK(p.guest.Summarize(p.t).repairs >= 1);
+}
+
+// --- What only the guest's game did (docs/sync-design.md, 4.6) ---------------------------------------
+
+namespace {
+// Both games run the scenes of the mission, each on its own clock.
+struct OfferPair : Pair {
+    explicit OfferPair(MissionSync::Config p_Guest = Full(), MissionSync::Config p_Host = Full()) : Pair(p_Guest, p_Host) {
+        for (auto* w : { &hostWorld, &guestWorld })
+            w->AddBrick(100, 1000, 6);
+        Start();
+        Step(3.0);
+    }
+    // Steps, and says whether the guest's game held the value all the time.
+    bool Kept(uint64_t p_Key, bool p_Value, double p_Seconds) {
+        bool s_Kept = true;
+        for (const double s_End = t + p_Seconds; t < s_End;) {
+            Step(0.05);
+            s_Kept &= guestWorld.Get(p_Key) == p_Value;
+        }
+        return s_Kept;
+    }
+};
+}
+
+// The guest's copy of a scene ends a little before the host's: what it did stays.
+TEST(MissionSync_AGuestAheadOfTheHostIsNotSetBack) {
+    for (const double s_Ahead : { 0.3, 1.0, 2.0, 2.8, 5.0 })
+        for (int s_Phase = 0; s_Phase < 10; ++s_Phase) { // against the checkpoints' half second
+            OfferPair p;
+            p.Step(0.05 * s_Phase);
+            p.guestWorld.Set(1004, true);
+            bool s_Kept = p.Kept(1004, true, s_Ahead);
+            p.hostWorld.Set(1004, true);
+            s_Kept &= p.Kept(1004, true, 8.0);
+            CHECK_MSG(s_Kept && p.guestWorld.applies == 0, "%.1f s ahead, phase %d: set back", s_Ahead, s_Phase);
+            CHECK(p.hostWorld.Get(1004) && p.guest.Summarize(p.t).equal == 6);
+        }
+}
+
+// Something only the guest's 47 saw, or an NPC only the guest's game runs: it counts for both.
+TEST(MissionSync_WhatOnlyTheGuestDidReachesTheHost) {
+    OfferPair p;
+    p.guestWorld.Set(1004, true);
+    CHECK(p.Kept(1004, true, 2.0));
+    CHECK(!p.hostWorld.Get(1004)); // it gets a moment to come to it by itself
+    CHECK(p.Kept(1004, true, 8.0));
+    CHECK(p.hostWorld.Get(1004) && p.hostWorld.applies == 1 && p.guestWorld.applies == 0);
+    p.guestWorld.Set(1004, false); // and the guest can take back what it set
+    CHECK(p.Kept(1004, false, 8.0));
+    CHECK(!p.hostWorld.Get(1004) && p.guest.Summarize(p.t).equal == 6);
+}
+
+// The guest's copy of a scene runs behind the host's, whose story has moved on: nothing goes back.
+TEST(MissionSync_AGuestBehindTheHostDoesNotTakeItBack) {
+    OfferPair p;
+    p.hostWorld.Set(1004, true);
+    p.Step(4.0);
+    REQUIRE(p.guestWorld.Get(1004));
+    p.guestWorld.Set(1004, false); // the start of the scene here clears what its end has set there
+    p.Step(3.0);
+    CHECK(p.guestWorld.Get(1004));
+    p.Step(10.0);
+    CHECK(p.hostWorld.Get(1004) && p.hostWorld.applies == 0);
+}
+
+// Taking the first of two in the host's game counts up the second there: the guest's own count is not added to it.
+TEST(MissionSync_ANumberTheGuestCountedIsNotCountedTwice) {
+    for (const bool s_Wired : { true, false }) { // in the host's game too, or only in the guest's
+        Pair p(Full(), Full());
+        for (auto* w : { &p.hostWorld, &p.guestWorld }) {
+            w->AddBrick(100, 1000, 2);
+            w->entries[0].kind = Value::Kind::Int; // the count comes first in the catalogue
+            w->entries[0].steps = true;
+            w->values[0] = Value::Int(3);
+        }
+        if (s_Wired)
+            p.hostWorld.counts[1001] = 1000;
+        p.Start();
+        p.Step(3.0);
+        p.guestWorld.Set(1001, true); // a clue found, and counted
+        p.guestWorld.values[0] = Value::Int(4);
+        p.Step(8.0);
+        CHECK_MSG(p.hostWorld.values[0].i == 4 && p.guestWorld.values[0].i == 4 && p.hostWorld.Get(1001), "wired %d: %lld there, %lld here", s_Wired,
+            static_cast<long long>(p.hostWorld.values[0].i), static_cast<long long>(p.guestWorld.values[0].i));
+        CHECK(p.guestWorld.applies == 0);
+    }
+}
+
+// What a partner sends is not trusted: a key the host has not, of another kind, or from a value it no longer has.
+TEST(MissionSync_AnOfferThatDoesNotFitIsNotTaken) {
+    OfferPair p;
+    p.hostWorld.Set(1003, true);
+    p.host.OnOffer({ 1, { { 99, Value::Bool(true), Value::Bool(false) }, { 1002, Value::Int(1), Value::Int(0) }, { 1003, Value::Bool(false), Value::Bool(false) },
+        { 1001, Value::Bool(true), Value::Bool(true) } } }, p.t);
+    p.host.OnOffer({ 2, { { 1001, Value::Bool(true), Value::Bool(false) } } }, p.t); // another mission
+    CHECK(p.hostWorld.applies == 0 && p.host.Summarize(p.t).taken == 0);
+    p.host.OnOffer({ 1, { { 1001, Value::Bool(true), Value::Bool(false) } } }, p.t);
+    CHECK(p.hostWorld.Get(1001) && p.host.Summarize(p.t).taken == 1);
+}
+
+// Only comparing, or with the switch in one game only, nothing of the guest's reaches the host.
+TEST(MissionSync_NothingIsOfferedWithoutTheSwitchInBothGames) {
+    for (const bool s_HostOn : { true, false }) {
+        OfferPair p(s_HostOn ? Pair::Shadow() : Full(), s_HostOn ? Full() : MissionSync::Config {});
+        p.guestWorld.Set(1004, true);
+        p.Step(10.0);
+        CHECK(!p.hostWorld.Get(1004) && p.guestWorld.Get(1004) && p.guest.Summarize(p.t).offered == 0);
+    }
 }
 
 // A paired run in full mode is read from the log too: which value the games could not agree on.
@@ -613,6 +743,7 @@ TEST(MissionSync_RepairsOfAKeyThatKeepsGoingBackEnd) {
     Pair p(Full(), Full());
     p.hostWorld.AddBrick(100, 1000, 5);
     p.guestWorld.AddBrick(100, 1000, 5);
+    p.hostWorld.refuses.insert(1004); // and the host's game does not take the guest's either
     p.Start();
     p.Step(3.0);
     for (int i = 0; i < 40; ++i) {
@@ -663,6 +794,8 @@ TEST(MissionSync_WhatTheWiringOfAnAppliedValueChangedIsSeenAtOnce) {
     CHECK(p.guest.Summarize(p.t).settling == 1);
     p.Step(2.0);
     CHECK(!p.guestWorld.Get(1002)); // and repaired
+    p.Step(6.0);
+    CHECK(!p.hostWorld.Get(1002) && p.guest.Summarize(p.t).offered == 0); // the host's own doing, and no news to it
 }
 
 // Refused for a while (a machine disabled, "no state current"), then the host moves on to a value this
@@ -717,11 +850,13 @@ TEST(MissionSync_AChangeNotReadYetIsKeptToo) {
         p.Post(MsgType::MissionEvent); // its cause, on the way
         p.guestWorld.values[0] = Value::Int(3);
         if (s_Checkpoint) {
-            // Seen only here: counted from this checkpoint on, so it is repaired at the next, not later.
-            p.guest.OnCheckpoint({ 1, 1 }, p.t);
-            CHECK(p.guestWorld.applies == 0);
-            p.guest.OnCheckpoint({ 1, 1 }, p.t);
-            CHECK_MSG(p.guestWorld.applies == 1 && p.guestWorld.values[0].i == 2, "%d applied", p.guestWorld.applies);
+            // Seen only here, and counted from this checkpoint on.
+            for (int c = 0; c < 6; ++c) {
+                CHECK(p.guest.Summarize(p.t).offered == 0);
+                p.guest.OnCheckpoint({ 1, 1 }, p.t);
+            }
+            p.Step(0.05);
+            CHECK_MSG(p.guestWorld.applies == 0 && p.guest.Summarize(p.t).offered == 1, "%d applied", p.guestWorld.applies);
             continue;
         }
         p.guest.OnState({ 1, 0, 0, { { 1000, Value::Int(4) } } }, p.t); // the host's own, before it
@@ -754,6 +889,7 @@ TEST(MissionSync_InFullModeADifferenceCountsOnceItHasLastedToo) {
     p.Start();
     p.Step(3.0);
     p.guestWorld.ignores.insert(1004);
+    p.hostWorld.refuses.insert(1004); // and the host does not take the guest's
     p.guestWorld.Set(1004, true);
     p.Step(0.5);
     auto s = p.guest.Summarize(p.t);
@@ -931,7 +1067,8 @@ TEST(MissionSync_AWaitingActHoldsRepairAndKeepsItsOrder) {
     p.Step(3.0);
     CHECK((p.hostWorld.performed == std::vector<uint64_t> { 7, 8 }));
     CHECK(p.guestWorld.answers.size() == 2);
-    CHECK(!p.guestWorld.Get(1002)); // the host did not do that: repaired
+    p.Step(2.0);
+    CHECK(p.guestWorld.Get(1002) && p.hostWorld.Get(1002) && p.guestWorld.applies == 0); // the host did not do that by itself, and takes it
 }
 
 TEST(MissionSync_AnActThatStaysImpossibleIsRefusedInTheEnd) {
@@ -1014,10 +1151,10 @@ TEST(MissionSync_WhatAnyMessageCausedIsKeptUntilTheHostHasCarriedItOut) {
         p.Step(3.0);
         CHECK_MSG(p.guestWorld.applies == 0 && p.guest.Summarize(p.t).equal == 5, "acts %d: %d applied", s_Acts, p.guestWorld.applies);
 
-        p.Post(MsgType::MissionEvent); // and one whose outcome the host's game does not share
+        p.Post(MsgType::MissionEvent); // and one that did not do all of it in the host's game
         p.guestWorld.Set(1003, true);
-        p.Step(3.0);
-        CHECK(!p.guestWorld.Get(1003));
+        p.Step(5.0);
+        CHECK(p.guestWorld.Get(1003) && p.hostWorld.Get(1003) && p.guestWorld.applies == 0);
     }
 }
 

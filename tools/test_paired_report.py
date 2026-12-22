@@ -183,11 +183,15 @@ class PairedReport(unittest.TestCase):
 
     def test_the_report_names_both_games_and_the_values(self):
         host = paired.read([line("10:00:00", CHECK), line("10:00:01", "act 3, 00000000000003ec pin a22af3b5: refused, not possible here (any more) after 0.1 s"),
-                            line("10:00:02", "act 4, 00000000000003ec pin a22af3b5: done after 0.1 s")])
+                            line("10:00:02", "act 4, 00000000000003ec pin a22af3b5: done after 0.1 s"),
+                            line("10:00:03", "the partner's 00000000000003ec is 1, from 0: taken, 0 here"),
+                            line("10:00:04", "the partner's 00000000000003ed is 1, from 0: taken, 0 here"),
+                            line("10:00:05", "the partner's 00000000000003ec is 4, from 2: not taken, 3 here")])
         guest = paired.read([line("10:00:00", "differs: 00000000000003ec here 1, host 0 (for 2.0 s)"), line("10:00:01", "x", "WARN"), line("10:00:02", "no more values are named in this run")])
         text = paired.report(host, guest)
         self.assertIn("1.00 %", text)
         self.assertRegex(text, r"partner's actions this game refused\s+1\s+0\n")
+        self.assertRegex(text, r"partner's values this game took / did not\s+2 / 1\s+0 / 0\n")
         self.assertIn("not complete", text)
         self.assertIn("00000000000003ec", text)
         self.assertIn("nothing logged", text)

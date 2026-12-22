@@ -15,6 +15,7 @@ struct MissionCatalogueEntry {
     uint64_t key = 0;        // the key both games name the state holder by
     uint32_t brick = 0;      // its brick, as an index into the bricks returned with it
     state::Value::Kind kind = state::Value::Kind::Bool;
+    bool steps = false; // a plain number: the wiring of other values can count it up or down
 };
 
 // What became of a host value given to this game to apply.
@@ -45,9 +46,9 @@ public:
     // scene changed); a holder that cannot be read keeps its last value.
     virtual bool ReadMissionValues(std::vector<state::Value>& p_Values) = 0;
 
-    // Mission sync applies the host's value of a state holder: signals its native input or
-    // writes its field inside the apply scope, unless it already holds the value. p_ReadBack is what
-    // it holds afterwards, for every outcome but Gone.
+    // Mission sync applies the other game's value of a state holder (the host's here, or one the guest
+    // offered the host): signals its native input or writes its field inside the apply scope, unless it
+    // already holds the value. p_ReadBack is what it holds afterwards, for every outcome but Gone.
     virtual ApplyOutcome ApplyMissionValue(size_t /*p_Entry*/, const state::Value& /*p_Value*/, state::Value& /*p_ReadBack*/) {
         return ApplyOutcome::Gone;
     }

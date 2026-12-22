@@ -4445,7 +4445,7 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
 
     m_NextItemScan = m_Now + 0.1;
     for (auto s_It = m_PendingItems.begin(); s_It != m_PendingItems.end();) {
-        if (TryApplyPeerItem(s_It->second))
+        if (TryApplyPeerItem(s_It->second.change))
             s_It = m_PendingItems.erase(s_It);
         else
             ++s_It;
@@ -4643,7 +4643,7 @@ void SdkWorld::ApplyPeerItem(const coop::ItemChange& p_Change) {
     if (TryApplyPeerItem(p_Change))
         m_PendingItems.erase(p_Change.id);
     else if (m_PendingItems.size() < 2048 || m_PendingItems.contains(p_Change.id))
-        m_PendingItems.insert_or_assign(p_Change.id, p_Change);
+        m_PendingItems.insert_or_assign(p_Change.id, PendingItem { p_Change, m_Now });
 }
 
 void SdkWorld::RememberItemChange(const coop::ItemChange& p_Change) {
@@ -4862,7 +4862,7 @@ void SdkWorld::UpdateCopies() {
         }
 
         if (!s_Copy.hidden)
-            m_PendingItems.try_emplace(s_It->first, s_Copy.placement);
+            m_PendingItems.try_emplace(s_It->first, PendingItem { s_Copy.placement, s_Copy.askedAt });
         s_It = m_Copies.erase(s_It);
     }
 }
@@ -6237,7 +6237,10 @@ void SdkWorld::ApplyPeerBody(const coop::BodyChange& p_Change, const coop::Pose&
         m_PendingBodies.erase(p_Change.id);
     else if (m_PendingBodies.size() < 1024 || m_PendingBodies.contains(p_Change.id)) {
         const double s_Until = p_Change.Loose() ? std::numeric_limits<double>::infinity() : m_Now + (p_Change.Held() ? 0.75 : 20.0);
-        m_PendingBodies.insert_or_assign(p_Change.id, PendingBody { { p_Change, p_Pose }, s_Until, p_Snapshot, m_Now });
+        // One that is dragged is told of again and again: what waits is still the first.
+        const auto s_Before = m_PendingBodies.find(p_Change.id);
+        const double s_Since = s_Before != m_PendingBodies.end() ? s_Before->second.since : m_Now;
+        m_PendingBodies.insert_or_assign(p_Change.id, PendingBody { { p_Change, p_Pose }, s_Until, p_Snapshot, m_Now, s_Since });
     }
 }
 
@@ -11993,6 +11996,15 @@ coop::ActResult SdkWorld::PerformAct(const coop::MissionAct& p_Act) {
     case PinReplay::Ran: return coop::ActResult::Done;
     default: return coop::ActResult::Impossible;
     }
+}
+
+bool SdkWorld::CarryingOut() {
+    // The first two give up by themselves. An item or a body can wait for its place for good, and must not
+    // hold back everything after it.
+    constexpr double c_Patience = 10.0;
+    const auto s_Fresh = [&](const auto& p_Pending) { return m_Now - p_Pending.second.since < c_Patience; };
+    return !m_PendingMissionActions.empty() || !m_PendingPresence.empty() || std::ranges::any_of(m_PendingItems, s_Fresh) ||
+        std::ranges::any_of(m_PendingBodies, s_Fresh);
 }
 
 void SdkWorld::ResolveAct(const coop::MissionAct& p_Act, coop::ActVerdict p_Verdict) {

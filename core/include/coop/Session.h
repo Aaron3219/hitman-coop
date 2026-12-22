@@ -666,6 +666,7 @@ private:
         uint32_t change = 0; // host: which of the guest's messages it was (Connection::MissionChangesReceived)
     };
     uint32_t GuestChangesCarriedOut() const;
+    bool GuestChangesUntold() const;
     MsgNpcDied MakeNpcOutcome(const NpcState& p_Npc, uint32_t p_TimeMs) const;
     std::unordered_map<uint64_t, NpcOutcome> m_NpcOutcomes;
     std::unordered_map<uint64_t, bool> m_ClientNpcAlive;    // client: last seen local alive state

@@ -30,6 +30,7 @@ EQUAL = re.compile(r"\bequal again: ([0-9a-f]{16})")
 TOTALS = re.compile(r"(mission sync: \d+ keys.*|values compared: \d+ keys in .*)")
 LEFT_OUT = re.compile(r"\d+ of the mission's \d+ parts left out.*")
 REFUSED = re.compile(r"\| act \d+, [0-9a-f]{16} pin [0-9a-f]{8}: refused")
+OFFERED = re.compile(r"\| the partner's [0-9a-f]{16} is -?\d+, from -?\d+: (taken|not taken),")
 # The templates a mission brick is known by: the scene and the two Talk Tos (tools/mission-census.py).
 SCENE_TEMPLATES = (0x00BD25C96EAAC850, 0x00C0E761C7C18EA7, 0x0091B55E6C41F785)
 HOLDER_TEMPLATES = ("state", "value", "persistent")
@@ -65,7 +66,7 @@ def timed(lines):
 def read(lines):
     """One game's log as numbers."""
     r = {"mode": "", "build": "", "previous": False, "npcs": [0] * 7, "checks": 0, "partial": 0, "hands": 0, "unnamed": False, "left_out": "", "drift_max": 0.0, "drift": [], "first": [0, 0.0, 0.0],
-         "totals": [], "values": collections.OrderedDict(), "refused": 0, "warnings": 0, "span": 0.0, "together": 0.0}
+         "totals": [], "values": collections.OrderedDict(), "refused": 0, "taken": 0, "not taken": 0, "warnings": 0, "span": 0.0, "together": 0.0}
     began = at = since = None  # since: together in the mission
     totals = ""  # the last count of the sync run the line belongs to
 
@@ -116,6 +117,8 @@ def read(lines):
             v["for"] += at - v["since"]
             v.update(since=None)
         r["refused"] += bool(REFUSED.search(line))
+        if m := OFFERED.search(line):
+            r[m[1]] += 1
         r["warnings"] += bool(re.search(r"\b(WARN|ERROR)\b", line))
     end_of_run()
     r["span"] = (at - began) if at is not None else 0.0
@@ -236,6 +239,7 @@ def report(host, guest, names=None):
              lambda r: f"avg {r['first'][1] / r['first'][0]:.3f} s, max {r['first'][2]:.3f} s of {r['first'][0]}" if r["first"][0] else "-"),
             ("puppets off their place, worst", lambda r: f"{r['drift_max']:.2f} m"),
             ("partner's actions this game refused", lambda r: str(r["refused"])),
+            ("partner's values this game took / did not", lambda r: f"{r['taken']} / {r['not taken']}"),
             ("warnings and errors, per minute together", lambda r: rate(r["warnings"], r["together"] / 60))]
     out = differences(host, guest) + [f"{'':46}{'host':>34}{'guest':>34}"]
     out += [f"{name:46}{get(host):>34}{get(guest):>34}" for name, get in rows]

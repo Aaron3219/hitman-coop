@@ -1239,6 +1239,13 @@ void Session::HandleMessage(const Message& p_Msg, double p_Now) {
             break;
         }
 
+        case MsgType::MissionOffer: {
+            MsgMissionOffer s_Msg;
+            if (m_MissionSync && Decode(p_Msg.payload, s_Msg))
+                m_MissionSync->OnOffer(s_Msg, p_Now);
+            break;
+        }
+
         case MsgType::WorldStateEvent: {
             MsgMissionEvent s_Event;
 
@@ -1388,9 +1395,7 @@ void Session::SetMissionWorld(IMissionWorld* p_World, MissionSync::Config p_Conf
         if (!m_Conn)
             return MissionSync::GuestChanges {};
         return m_Role == SessionRole::Host ? MissionSync::GuestChanges { m_Conn->MissionChangesReceived(), GuestChangesCarriedOut() }
-            // A takedown under way counts with its end, which is sure to come: the game's script can note
-            // the death before the move lets go, and the partner hears of it only then.
-            : MissionSync::GuestChanges { m_Conn->MissionChangesSent() + (m_PairOut.Id() && m_PairOutStats.frames ? 1u : 0u), 0 };
+            : MissionSync::GuestChanges { m_Conn->MissionChangesSent(), 0, GuestChangesUntold() };
     }, [this](LogLevel p_Level, const std::string& p_Text) {
         Log(p_Level, "mission", "%s", p_Text.c_str());
     }, [this](const std::string& p_Text, MissionSync::Tone p_Tone) {
@@ -1853,6 +1858,16 @@ uint32_t Session::GuestChangesCarriedOut() const {
         if (m_TickNow - s_Outcome.received < c_Patience)
             s_Done = std::min(s_Done, s_Outcome.change - 1);
     return s_Done;
+}
+
+// Guest: this game holds something the partner has not been told of yet, and will be. The game's script can
+// note a death at once: a takedown tells it when the move lets go, any other once it is sure (MayTellDeath).
+bool Session::GuestChangesUntold() const {
+    if (m_PairOut.Id() && m_PairOutStats.frames)
+        return true;
+    // Settled by then, told or not; an NPC that left the list meanwhile never is.
+    const double s_Longest = std::max({ m_Config.deathConfirm, m_Config.deathConfirmDown, m_Config.killEvidenceWait }) + 0.5;
+    return std::any_of(m_DeadSince.begin(), m_DeadSince.end(), [&](const auto& p_Dead) { return m_TickNow - p_Dead.second < s_Longest; });
 }
 
 void Session::UpdateNpcOutcomes(double p_Now) {

@@ -22,7 +22,8 @@ namespace coop {
 //
 // A run begins with the guest's digest: what it has switched on, and which mission values it knows.
 // The host answers with its own, and the run does what both allow:
-//   - full, on in both: the guest takes the host's values, and with acts its actions go as requests;
+//   - full, on in both: the guest takes the host's values and offers it those its own game changed,
+//     and with acts its actions go as requests;
 //   - shadow, on in the guest: the guest compares its values with the host's and takes none;
 //   - otherwise nothing: neither game reads its mission, and nothing more is sent. Where the two
 //     games' switches differ, both players are told.
@@ -58,6 +59,7 @@ public:
     struct GuestChanges {
         uint32_t count = 0;      // sent so far (in the guest's game), or taken from it (in the host's)
         uint32_t carriedOut = 0; // host: all up to this one are done, or never will be (a kill can wait for its NPC)
+        bool untold = false;     // guest: its game has noticed one more it will only tell later (a death, a takedown under way)
     };
     using GuestChangesFn = std::function<GuestChanges()>;
 
@@ -78,6 +80,7 @@ public:
     void OnCheckpoint(const MsgMissionCheckpoint& p_Msg, double p_Now);
     void OnRequest(const MsgMissionRequest& p_Msg, double p_Now);
     void OnAnswer(const MsgMissionAnswer& p_Msg, double p_Now);
+    void OnOffer(const MsgMissionOffer& p_Msg, double p_Now);
     // Both games have the switch on: the guest applies the host's values (docs/sync-design.md, 4.6).
     bool Full() const { return m_Full; }
     bool Acts() const { return m_Acts; }
@@ -97,6 +100,7 @@ public:
         uint64_t applied = 0, refused = 0, repairs = 0;
         size_t contested = 0;
         uint64_t actsAsked = 0, actsAccepted = 0, actsAlreadySo = 0, actsRefused = 0; // guest: its own; host: the guest's
+        uint64_t offered = 0, taken = 0; // values the guest offered; host: and how many of them it took
     };
     Summary Summarize(double p_Now) const;
     // Every compared key: key, brick, kind, this game's value, the host's, and how long it differed.
@@ -108,11 +112,13 @@ private:
     void Agree();
     void Tell();
     void SendDigest(const Send& p_Send);
-    void ReadValues(double p_Now);
+    // p_OfApplied: what changed since the last read, applying the host's values did.
+    void ReadValues(double p_Now, bool p_OfApplied = false);
     void HostSend(const Send& p_Send, size_t p_PendingReliable, double p_Now);
     void ApplyPending(double p_Now);
     void TellWorld();
     void SendActs(const Send& p_Send, double p_Now);
+    void SendOffers(const Send& p_Send);
     void ResolveAct(const MissionAct& p_Act, ActVerdict p_Verdict);
     void Count(ActVerdict p_Verdict);
     void AnswerActs(const Send& p_Send, double p_Now);
@@ -203,6 +209,7 @@ private:
     bool m_Primed = false;
     uint64_t m_Applied = 0;
     uint64_t m_Refused = 0;
+    uint64_t m_Offered = 0, m_Taken = 0;
     size_t m_Contested = 0; // as of the last checkpoint
 };
 
