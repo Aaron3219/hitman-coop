@@ -1608,15 +1608,6 @@ int CountDisagreeing(const std::vector<PoseHook::Bone>& p_A, const std::vector<P
     return s_Count + static_cast<int>(p_A.size() > p_B.size() ? p_A.size() - p_B.size() : p_B.size() - p_A.size());
 }
 
-// p_Xf moved from where p_From is to where p_To is, keeping its place relative to it.
-coop::Transform Rebase(const coop::Transform& p_Xf, const coop::Transform& p_From, const coop::Transform& p_To) {
-    const auto s_Inv = coop::Conjugate(p_From.rot);
-    coop::Transform s_Out = p_Xf;
-    s_Out.pos = p_To.pos + coop::Rotate(p_To.rot, coop::Rotate(s_Inv, p_Xf.pos - p_From.pos));
-    s_Out.rot = coop::Normalize(coop::Multiply(p_To.rot, coop::Multiply(s_Inv, p_Xf.rot)));
-    return s_Out;
-}
-
 bool Pacified(ZActor* p_Actor) {
     return !g_KilledDown.contains(p_Actor) && (p_Actor->IsPacified() || g_Pacified.contains(p_Actor));
 }
@@ -4019,6 +4010,25 @@ bool ItemInPhysicsWorld(const ZHM5Item& p_Item) {
     return s_Switch && s_Switch.GetProperty<bool>("m_bValue").Get();
 }
 
+// Where an item is: where its model is, which is what is drawn. The root is only there too for
+// items placed in the level. A loadout item's root stays where the game made it, at the map's
+// origin, and only the model goes along with the hand, the fall and the floor.
+std::optional<coop::Transform> ItemPlace(const ZHM5Item& p_Item, const ZEntityRef& p_Ref) {
+    const ZSpatialEntity* s_Spatial = ItemModel(p_Item);
+    if (!s_Spatial)
+        s_Spatial = p_Ref.QueryInterface<ZSpatialEntity>();
+    return s_Spatial ? std::optional(SdkWorld::ToTransform(s_Spatial->GetObjectToWorldMatrix())) : std::nullopt;
+}
+
+// Puts an item there: its root moves, and the model with it, so that the model ends up at p_Xf.
+void PlaceItem(const ZHM5Item& p_Item, const ZEntityRef& p_Ref, const coop::Transform& p_Xf) {
+    auto* s_Root = p_Ref.QueryInterface<ZSpatialEntity>();
+    const auto s_Is = ItemPlace(p_Item, p_Ref);
+    if (s_Root && s_Is)
+        s_Root->SetObjectToWorldMatrixFromEditor(
+            SdkWorld::ToMatrix(coop::Rebase(SdkWorld::ToTransform(s_Root->GetObjectToWorldMatrix()), *s_Is, p_Xf)));
+}
+
 ZEntityRef ItemGeometryRef(const TEntityRef<ZGeomEntity>& p_Geometry) {
     // On inventory copies the reference can point to a wrapper. Set visibility
     // on the same spatial entity that ItemModelVisible reads and the game draws.
@@ -4507,12 +4517,12 @@ void SdkWorld::CollectItemChanges(std::vector<coop::ItemChange>& p_Out) {
             return;
         }
 
-        const auto* s_Spatial = p_Ref.QueryInterface<ZSpatialEntity>();
+        const auto s_Place = ItemPlace(*p_Item, p_Ref);
 
-        if (!s_Spatial)
+        if (!s_Place)
             return;
 
-        const coop::Transform s_Xf = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+        const coop::Transform s_Xf = *s_Place;
 
         // A placed item lying within reach, nobody's: watched, in case it is gone next time.
         // (Placed items name their spawner as their owner.)
@@ -4717,8 +4727,7 @@ bool SdkWorld::TryApplyPeerItem(const coop::ItemChange& p_Change) {
     if (s_WasHeld)
         SetItemShown(s_Item, s_Ref, true);
 
-    if (auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>())
-        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Change.xf));
+    PlaceItem(*s_Item, s_Ref, p_Change.xf);
 
     m_PinnedItems[p_Change.id] = { p_Change.xf, m_Now + ((p_Change.flags & coop::ItemFlag_Rest) ? 2.5 : 0.5) };
     return true;
@@ -4740,12 +4749,9 @@ void SdkWorld::HoldPinnedItems() {
             continue;
         }
 
-        if (auto* s_Spatial = s_Ref.QueryInterface<ZSpatialEntity>()) {
-            const coop::Transform s_Is = ToTransform(s_Spatial->GetObjectToWorldMatrix());
-
-            if (coop::Distance(s_Is.pos, s_It->second.xf.pos) > 0.02f || coop::AngleBetween(s_Is.rot, s_It->second.xf.rot) > 0.03f)
-                s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(s_It->second.xf));
-        }
+        if (const auto s_Is = ItemPlace(*s_Item, s_Ref); s_Is &&
+            (coop::Distance(s_Is->pos, s_It->second.xf.pos) > 0.02f || coop::AngleBetween(s_Is->rot, s_It->second.xf.rot) > 0.03f))
+            PlaceItem(*s_Item, s_Ref, s_It->second.xf);
 
         ++s_It;
     }
@@ -4809,11 +4815,11 @@ void SdkWorld::UpdateWorldCopy(ItemCopy& p_Copy, bool p_VisibilityChanged) {
         p_Copy.released = true;
     }
 
-    if (auto* s_Spatial = p_Copy.item.QueryInterface<ZSpatialEntity>())
-        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(p_Copy.placement.xf));
-
+    // Shown first: ItemModel goes by which of an item's two models is visible.
     if (p_VisibilityChanged)
         SetItemShown(s_Item, p_Copy.item, true);
+
+    PlaceItem(*s_Item, p_Copy.item, p_Copy.placement.xf);
 
     m_PinnedItems[p_Copy.placement.id] = { p_Copy.placement.xf, m_Now + ((p_Copy.placement.flags & coop::ItemFlag_Rest) ? 2.5 : 0.5) };
 }
@@ -7114,7 +7120,7 @@ coop::Equipment SdkWorld::GetLocalEquipment(const coop::Transform& p_Avatar) con
             return {};
 
         const auto s_World = ToTransform((s_HasPivot ? s_Pivot : s_Model)->GetObjectToWorldMatrix());
-        const auto s_Relative = Rebase(s_World, p_Avatar, {});
+        const auto s_Relative = coop::Rebase(s_World, p_Avatar, {});
         if (!(coop::Length(s_Relative.pos) < 4.f))
             return {};
 
@@ -7377,7 +7383,7 @@ void SdkWorld::UpdateStandInItems() {
         if (!s_Geometry)
             continue;
 
-        const auto s_Pose = Rebase(s_Want.relative, {}, m_EquipmentAvatar);
+        const auto s_Pose = coop::Rebase(s_Want.relative, {}, m_EquipmentAvatar);
         auto* s_Pivot = s_Want.attachmentPivot ? AttachmentPivot(s_Model->entity) : nullptr;
         (s_Pivot ? s_Pivot : s_Geometry)->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Pose));
         if (!s_Model->shown || !ItemModelVisible(s_Geometry)) {
@@ -9377,12 +9383,12 @@ std::string SdkWorld::ItemTest(bool p_Take) {
     std::string s_Name;
 
     ForEachItem([&](uint64_t p_Id, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
-        const auto* s_Spatial = p_Ref.QueryInterface<ZSpatialEntity>();
+        const auto s_Place = ItemPlace(*p_Item, p_Ref);
 
-        if (!s_Spatial || p_Item->m_pOwner)
+        if (!s_Place || p_Item->m_pOwner)
             return;
 
-        const coop::Transform s_Xf = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+        const coop::Transform s_Xf = *s_Place;
 
         if (const float s_D = coop::Distance(s_Xf.pos, s_Local.pos); s_D < s_Best) {
             s_Best = s_D;
@@ -11608,12 +11614,12 @@ std::string SdkWorld::PickupTest(const std::string& p_Arg) {
             return;
         }
 
-        const auto* s_Spatial = p_Ref.QueryInterface<ZSpatialEntity>();
+        const auto s_Place = ItemPlace(*p_Item, p_Ref);
 
-        if (!s_Spatial || p_Item->m_pOwner)
+        if (!s_Place || p_Item->m_pOwner)
             return;
 
-        const coop::Transform s_Xf = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+        const coop::Transform s_Xf = *s_Place;
 
         if (!s_Bring && std::fabs(s_Xf.pos.z - s_Local.pos.z) > 1.2f)
             return;
@@ -11637,14 +11643,18 @@ std::string SdkWorld::PickupTest(const std::string& p_Arg) {
     if (s_Bring) {
         ZEntityRef s_Found;
 
-        ForEachItem([&](uint64_t p_Id, ZHM5Item*, const ZEntityRef& p_Ref) {
-            if (p_Id == s_BestId)
+        ZHM5Item* s_Item = nullptr;
+
+        ForEachItem([&](uint64_t p_Id, ZHM5Item* p_Item, const ZEntityRef& p_Ref) {
+            if (p_Id == s_BestId) {
                 s_Found = p_Ref;
+                s_Item = p_Item;
+            }
         });
 
-        auto* s_Spatial = s_Found ? s_Found.QueryInterface<ZSpatialEntity>() : nullptr;
+        const auto s_Place = s_Item ? ItemPlace(*s_Item, s_Found) : std::nullopt;
 
-        if (!s_Spatial)
+        if (!s_Place)
             return "pickup: the item went away";
 
         const coop::Quat q = s_Local.rot;
@@ -11652,9 +11662,9 @@ std::string SdkWorld::PickupTest(const std::string& p_Arg) {
         const coop::Vec3 u { q.x, q.y, q.z };
         const coop::Vec3 t { 2.f * (u.y * v.z - u.z * v.y), 2.f * (u.z * v.x - u.x * v.z), 2.f * (u.x * v.y - u.y * v.x) };
         const coop::Vec3 s_Fwd { v.x + q.w * t.x + (u.y * t.z - u.z * t.y), v.y + q.w * t.y + (u.z * t.x - u.x * t.z), 0.f };
-        coop::Transform s_Xf = ToTransform(s_Spatial->GetObjectToWorldMatrix());
+        coop::Transform s_Xf = *s_Place;
         s_Xf.pos = { s_Local.pos.x + s_Fwd.x * 0.6f, s_Local.pos.y + s_Fwd.y * 0.6f, s_Local.pos.z + 0.25f };
-        s_Spatial->SetObjectToWorldMatrixFromEditor(ToMatrix(s_Xf));
+        PlaceItem(*s_Item, s_Found, s_Xf);
         char s_Text[200];
         std::snprintf(s_Text, sizeof(s_Text), "pickup: %llu %s brought to %.2f %.2f %.2f", static_cast<unsigned long long>(s_BestId), s_Name.c_str(),
             s_Xf.pos.x, s_Xf.pos.y, s_Xf.pos.z);

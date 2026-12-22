@@ -12,6 +12,22 @@
 
 using namespace coop;
 
+// How an item is put down: its root is moved so that its model, wherever the game has it, lands there.
+TEST(Math_RebaseMovesARootSoThatItsModelLands) {
+    const Transform s_Root { { 0.f, 0.f, 0.f }, {} };
+    const Transform s_Model { { 12.f, -7.f, -84.5f }, Normalize({ 0.1f, 0.2f, 0.6f, 0.7f }) };
+    const Transform s_Want { { 96.f, -128.f, 1.2f }, Normalize({ 0.5f, -0.1f, 0.3f, 0.8f }) };
+    const Transform s_NewRoot = Rebase(s_Root, s_Model, s_Want);
+
+    // The model hangs on the root: it keeps its place relative to it.
+    const Transform s_Landed = Rebase(s_Model, s_Root, s_NewRoot);
+    CHECK_MSG(Distance(s_Landed.pos, s_Want.pos) < 0.001f, "%.4f m off", Distance(s_Landed.pos, s_Want.pos));
+    CHECK(AngleBetween(s_Landed.rot, s_Want.rot) < 0.002f);
+
+    // One that sits on its root takes the root along to the same place.
+    CHECK(Distance(Rebase(s_Model, s_Model, s_Want).pos, s_Want.pos) < 0.001f);
+}
+
 TEST(Bytes_RoundTrip) {
     ByteWriter w;
     w.U8(0xAB);
