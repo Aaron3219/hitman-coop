@@ -1,4 +1,5 @@
 #include "coop/Session.h"
+#include "coop/NpcPolicy.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2408,82 +2409,58 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     s_Changes.push_back({ s_Npc.id, p_Owner, AuthorityOf(s_Npc.id) + 1, s_Seed });
                 };
 
-                // Our own 47 is on it: ours.
-                if (InContact(s_Npc.id)) {
-                    s_ChangeOwner(NpcOwner_Host);
-
-                    continue;
-                }
-
-                // After the client's 47 in the client's game (arresting them, say): the client's
-                // game runs it, wherever the players stand. Run here it was a puppet there, frozen
-                // halfway through the arrest, and the client's game crashed (seen with both
-                // players standing together, when everything else stays with the host).
-                if (const auto s_It = m_ClientChasedUntil.find(s_Npc.id); s_It != m_ClientChasedUntil.end() && s_It->second > p_Now) {
-                    s_ChangeOwner(NpcOwner_Client);
-
-                    continue;
-                }
-
-                // A mission grant is known before the initiator's first NPC claim.
-                // It also supersedes any outstanding claim from a previous scene.
-                if (const auto s_Grant = m_World.StoryTalkOwner(s_Npc.id)) {
-                    s_ChangeOwner(*s_Grant);
-                    continue;
-                }
+                // Who runs its story scene, if one: today from the mission's Talk To grant, the two
+                // games' story talks, and their scene flags and claims (step 3: the scene table's
+                // runner). A grant is known before the initiator's first claim and supersedes any
+                // claim from a previous scene; an accepted Talk To before an ambient screenplay; a
+                // scene in both games, or that has run in both, keeps its current driver.
                 const uint8_t s_Owner = OwnerOf(s_Npc.id);
-                const bool s_HostTalk = m_World.IsLocalStoryTalkActive(s_Npc.id);
-                const bool s_ClientTalk = s_ClientScene && s_ClientClaim->second.kind == NpcClaim_StoryTalk;
-                if (s_HostTalk || s_ClientTalk) {
-                    // A player's accepted Talk To request takes precedence over an ambient screenplay.
-                    s_ChangeOwner(s_HostTalk == s_ClientTalk ? s_Owner : s_HostTalk ? NpcOwner_Host : NpcOwner_Client);
-                    continue;
+                std::optional<uint8_t> s_Story;
+                bool s_SceneOnOneSide = false;
+                if (const auto s_Grant = m_World.StoryTalkOwner(s_Npc.id)) {
+                    s_Story = static_cast<uint8_t>(*s_Grant);
                 }
-                if (s_HostScene || s_ClientScene) {
-                    // A scene can start twice when its prerequisites are shared. Keep its
-                    // current driver if both copies are active, or both have run (above).
-                    const uint8_t s_Driver = (s_HostScene && s_ClientScene) || s_SceneInBoth ? s_Owner :
-                        s_HostScene ? NpcOwner_Host : NpcOwner_Client;
-                    if (s_Driver != s_Owner)
-                        Log(LogLevel::Debug, "npc", "%016llx: a scene runs only in the %s's game", static_cast<unsigned long long>(s_Npc.id),
-                            s_Driver == NpcOwner_Host ? "host" : "client");
-                    s_ChangeOwner(s_Driver);
-                    continue;
+                else {
+                    const bool s_HostTalk = m_World.IsLocalStoryTalkActive(s_Npc.id);
+                    const bool s_ClientTalk = s_ClientScene && s_ClientClaim->second.kind == NpcClaim_StoryTalk;
+                    if (s_HostTalk || s_ClientTalk) {
+                        s_Story = static_cast<uint8_t>(s_HostTalk == s_ClientTalk ? s_Owner : s_HostTalk ? NpcOwner_Host : NpcOwner_Client);
+                    }
+                    else if (s_HostScene || s_ClientScene) {
+                        s_Story = static_cast<uint8_t>((s_HostScene && s_ClientScene) || s_SceneInBoth ? s_Owner : s_HostScene ? NpcOwner_Host : NpcOwner_Client);
+                        s_SceneOnOneSide = *s_Story != s_Owner;
+                    }
                 }
-
-                if (s_Npc.tension >= m_Config.ownerBusyTension)
-                    continue;
-
-                // Changed hands a moment ago: it stays put a while (see ownerHoldTime).
-                if (const auto s_It = m_OwnerChangedAt.find(s_Npc.id);
-                    s_It != m_OwnerChangedAt.end() && p_Now - s_It->second < m_Config.ownerHoldTime)
-                    continue;
 
                 const auto s_Driver = m_Puppets.find(s_Npc.id);
                 const auto& s_At = s_Owner == NpcOwner_Client && s_Driver != m_Puppets.end() && s_Driver->second.present
                     ? s_Driver->second.latest.xf.pos : s_Npc.xf.pos;
-                const float s_ToHost = Distance(s_Local.pos, s_At);
-                const float s_ToClient = Distance(m_RemoteAvatarLast.pos, s_At);
+                const auto s_Held = m_OwnerChangedAt.find(s_Npc.id);
+                const auto s_Chased = m_ClientChasedUntil.find(s_Npc.id);
 
-                // Conversation actors need to run locally while the approaching player is
-                // still waiting for the native prompt. Apply a smaller ownership radius here.
-                if (m_World.IsStoryTalkTarget(s_Npc.id) && std::min(s_ToHost, s_ToClient) <= 8.f) {
-                    if (s_ToHost + 1.5f < s_ToClient)
-                        s_ChangeOwner(NpcOwner_Host);
-                    else if (s_ToClient + 1.5f < s_ToHost)
-                        s_ChangeOwner(NpcOwner_Client);
-                    continue;
-                }
+                npcs::OwnerInputs s_In;
+                s_In.current = s_Owner;
+                s_In.hostContact = InContact(s_Npc.id);
+                s_In.chasingClient = s_Chased != m_ClientChasedUntil.end() && s_Chased->second > p_Now;
+                s_In.story = s_Story;
+                s_In.busy = s_Npc.tension >= m_Config.ownerBusyTension;
+                s_In.held = s_Held != m_OwnerChangedAt.end() && p_Now - s_Held->second < m_Config.ownerHoldTime;
+                s_In.talkTarget = m_World.IsStoryTalkTarget(s_Npc.id);
+                s_In.toHost = Distance(s_Local.pos, s_At);
+                s_In.toClient = Distance(m_RemoteAvatarLast.pos, s_At);
 
-                // The host leads (see ownerHostKeepRange): the client only runs what is near its own
-                // 47 and away from the host's, and nearer the client by a margin.
-                const bool s_HostKeeps = s_ToHost <= m_Config.ownerHostKeepRange;
+                npcs::OwnerConfig s_Policy;
+                s_Policy.hostKeepRange = m_Config.ownerHostKeepRange;
+                s_Policy.claimRange = m_Config.ownerClaimRange;
+                s_Policy.hysteresis = m_Config.ownerHysteresis;
+                s_Policy.releaseRange = m_Config.ownerReleaseRange;
+                s_Policy.hostTakeRange = m_Config.ownerHostTakeRange;
 
-                if (s_Owner == NpcOwner_Host && !s_HostKeeps && s_ToClient <= m_Config.ownerClaimRange &&
-                    s_ToClient + m_Config.ownerHysteresis < s_ToHost)
-                    s_ChangeOwner(NpcOwner_Client);
-                else if (s_Owner == NpcOwner_Client && (s_ToClient > m_Config.ownerReleaseRange || s_ToHost <= m_Config.ownerHostTakeRange))
-                    s_ChangeOwner(NpcOwner_Host);
+                const auto s_Decision = npcs::ChooseNpcOwner(s_In, s_Policy);
+                if (s_Decision.reason == npcs::Reason::Story && s_SceneOnOneSide)
+                    Log(LogLevel::Debug, "npc", "%016llx: a scene runs only in the %s's game", static_cast<unsigned long long>(s_Npc.id),
+                        s_Decision.owner == NpcOwner_Host ? "host" : "client");
+                s_ChangeOwner(s_Decision.owner);
             }
 
             {
