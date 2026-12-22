@@ -953,12 +953,16 @@ no jump, nobody lower than before.
   origin before it stood anywhere (fixed too). In Miami NPCs come and go all the time.
 - **Since when.** On main since 2026-12-08; not in 0.15.0.
 
-**Weapons dropped from the loadout end up in the wrong place, not fixed.** The mod
-takes an item's place from its root entity. For a loadout item that is not where its
+**Weapons dropped from the loadout ended up in the wrong place, found and fixed.** The
+mod took an item's place from its root entity. For a loadout item that is not where its
 model is: the host's dropped pistol was told at (0, 0, 0) and 4 s later as at rest
 there. The other way round, the copy of a pistol the partner drops had its root where
 it was put and its model 85 m below it, in three of three drops. Of the 153 items
-lying in the level, none had the two more than 0.5 m apart.
+lying in the level, none had the two more than 0.5 m apart. An item's place is now its
+model's, and its root is moved so that the model lands there. Checked in the game: the
+partner's pistol lies where it was dropped, is seen and can be picked up; 47's own was
+told all the way down to (98.13, -127.74, 1.11), where its model lay, with its root
+still at the origin.
 
 **The rest of the run.** No warning or error, no hand-over after the first seconds,
 and everything was back after the restart. The game stopped for 0.8 s when the
