@@ -232,6 +232,7 @@ private:
     std::string m_GameVersion;
     std::string m_ActorMotionStatus; // ActorMotion::Install, for the start lines
     std::string m_OrderHoldStatus;   // ActorMotion::InstallOrderHold, for the start lines
+    std::string m_SceneHoldStatus;   // SceneHold::InstallForScenes, with the test channel only
     std::string m_LanAddress;
     std::string m_TailscaleAddress;
     bool m_FrameUpdateRegistered = false;

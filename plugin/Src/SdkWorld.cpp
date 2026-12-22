@@ -182,6 +182,8 @@ void SdkWorld::BeginSceneClear(const void* p_Scene) {
     // uses only what it holds itself and the game's globals.
     SceneClearHook::SetAfterSceneDeleted(p_Scene, [s_Clearing] {
         ActorLifecycle::Mark("the game's clear deleted the scene's entities", true);
+        // The controllers it held are gone; the rebuilt or next scene's are held from their first call.
+        SceneHold::SceneDeleted();
         ZActor* const s_Actor = s_Clearing->actor;
         s_Clearing->clear.SceneDeleted(
             [&] {
@@ -8033,7 +8035,6 @@ void SdkWorld::FindDoors() {
     m_ItemSpawners.clear();
     m_MissionFlags.clear();
     MissionPresence::ClearScene();
-    SceneHold::ClearScene();
     m_Presence.clear();
     m_Footprints = {};
     m_BodyContainers.clear();
@@ -12240,7 +12241,9 @@ std::string SdkWorld::ProbeTest(const std::string& p_Arg) {
             size_t s_Slot = 0;
             if (!(s_Args >> s_Slot) || s_Slot < 5 || s_Slot > 15)
                 return s_Where + "needs a slot from 5 to 15";
-            return s_Where + "slot " + std::to_string(s_Slot) + (SceneHold::Install(s_Object, s_Slot) ? " hooked" : " cannot be hooked");
+            return s_Where + "slot " + std::to_string(s_Slot) +
+                (SceneHold::Install(s_Object, s_Slot) ? " hooked"
+                    : " cannot be hooked (with the test channel the scene controllers' method is hooked from startup, and no other)");
         }
         std::string s_Mode;
         s_Args >> s_Mode;

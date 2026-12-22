@@ -257,6 +257,11 @@ Test channel commands made for this, none of them reachable without `test_contro
 - `npctrace <id>[,<id>...] [seconds]` writes those NPCs' movement order and position every frame to
   `coop-cmd.txt.npctrace.csv`.
 - `orderhold on|off|keep` switches the puppet order hold (`ActorMotion.h`), for comparisons.
+- `scenehold all on|off`, `scenehold release`, `scenehold status`: with the test channel configured,
+  every scene controller's notifications go through `SceneHold` from startup. `all on` holds each
+  controller from its first notification (set it before a mission loads, or before `restart`);
+  `release` lets every held one go by replay; `all off` stops holding new ones and leaves the held
+  ones held until `release`.
 
 The bot's commands (`at <x y z>`, `npcstill`, `npcrewind <m>`, `npcshift <dx> <dy>`, and the rest)
 are listed above `RunBot` in `core/nettest/NetTest.cpp`.

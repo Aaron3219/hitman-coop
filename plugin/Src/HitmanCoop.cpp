@@ -352,6 +352,10 @@ void HitmanCoop::Init() {
     // Characters the mod moves keep the game's motion component in step (ActorMotionCode.h).
     m_ActorMotionStatus = ActorMotion::Install();
     m_OrderHoldStatus = ActorMotion::InstallOrderHold();
+    // Test channel only: the scene controllers' notifications go through SceneHold from the start,
+    // so a scene can be held from the moment a mission loads (docs/sync-design.md, E16b).
+    if (m_Test.Enabled())
+        m_SceneHoldStatus = SceneHold::InstallForScenes();
     Logger::Info("[HitmanCoop] Character motion sync: {}.", m_ActorMotionStatus);
 
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &HitmanCoop::OnLoadScene);
@@ -495,6 +499,8 @@ void HitmanCoop::WriteLogHeader(int p_Patches) {
     CoopLog::Fmt(ActorMotion::OrderHoldInstalled() ? LogLevel::Info : LogLevel::Warn, "start", "puppets' movement orders held: %s%s",
         m_OrderHoldStatus.c_str(),
         ActorMotion::OrderHoldInstalled() ? "" : " (an NPC that changes hands while walking walks on in this game for a while)");
+    if (!m_SceneHoldStatus.empty())
+        CoopLog::Fmt(LogLevel::Info, "start", "scene controllers' notifications through the test channel's hold: %s", m_SceneHoldStatus.c_str());
     // The game's own settings file, as the setup tuned it (made again here after a game update).
     CoopLog::Fmt(LogLevel::Info, "start", "game files: %s", GameTweaks::CheckAndHeal(s_Game).c_str());
     CoopLog::Fmt(LogLevel::Info, "start", "crash reports: %zu of the mod's functions can be named%s, a crash dump is %s", CrashTrace::SymbolCount(),
@@ -2129,6 +2135,25 @@ void HitmanCoop::RunTestChannel(double p_Now) {
                 (ActorMotion::OrderHoldOn() ? (ActorMotion::EndAtHandBack() ? "on" : "on, held orders go on at a hand-back")
                     : ActorMotion::OrderHoldInstalled() ? "off" : "not installed"));
         }
+        else if (s_Verb == "scenehold") {
+            // Test: scenehold all on|off holds every scene controller from its first notification (set
+            // it before a mission loads); scenehold release lets every held one go by replay; status.
+            std::istringstream s_Args(s_Arg);
+            std::string s_What, s_On;
+            s_Args >> s_What >> s_On;
+            if (s_What == "all")
+                SceneHold::HoldAll(s_On == "on");
+            int s_Released = -1;
+            if (s_What == "release")
+                s_Released = SceneHold::ReplayAll();
+            const auto s_Counts = SceneHold::Counts();
+            char s_Text[200];
+            std::snprintf(s_Text, sizeof(s_Text), "scenehold: %s, holding everything %s, %zu held with %zu calls kept, %zu let go%s%s",
+                m_SceneHoldStatus.empty() ? "not installed" : m_SceneHoldStatus.c_str(), SceneHold::HoldingAll() ? "on" : "off",
+                s_Counts.held, s_Counts.withheld, s_Counts.released, s_Released >= 0 ? ", just released " : "",
+                s_Released >= 0 ? std::to_string(s_Released).c_str() : "");
+            m_Test.Trace(s_Text);
+        }
         else if (s_Verb == "partner")
             m_World.SetPartnerEnabled(s_Arg != "off");
         else if (s_Verb == "outfitunknown")
@@ -2546,6 +2571,8 @@ DEFINE_PLUGIN_DETOUR(HitmanCoop, bool, OnLoadScene, ZEntitySceneContext* th, SSc
     std::lock_guard s_Lock(m_SessionMutex);
     // The last clear's outcome first: a stand-in it kept is guarded before this scene activates anything.
     m_World.FinishSceneClear();
+    // In case the clear's own hook point was missed: holding scenes goes on before this one's are told.
+    SceneHold::SceneDeleted();
 
     coop::SceneDesc s_Scene;
     s_Scene.scene.assign(p_Parameters.m_SceneResource.c_str(), p_Parameters.m_SceneResource.size());
