@@ -16,7 +16,7 @@ One build covers every part: main, with the new sync behind switches.
 
 ## Before
 
-1. Both players extract the same kit, `HitmanCoop-paired-p52.zip`, anywhere outside the game's folder.
+1. Both players extract the same kit, `HitmanCoop-paired-p52b.zip`, anywhere outside the game's folder.
    Both need game 3.290 or newer. The kit asks for the game's folder, the one with `Retail` in it.
    Steam: right-click the game, Manage, Browse local files. Epic: the three dots at the game, Manage,
    the folder symbol at "Installation".
