@@ -11,6 +11,7 @@ import struct
 import zlib
 
 MASK = (1 << 64) - 1
+GOLDEN, PRIME = 0x9E3779B97F4A7C15, 0x100000001B3   # what the mod mixes its keys with
 XOR = bytes([0xDC, 0x45, 0xA6, 0x9C, 0xD3, 0x72, 0x4C, 0xAB])
 # The entity-reference properties a brick is read for: a prompt's condition lists (the Talk To
 # template's property aliases), what a condition reads another value through, what a setter
@@ -30,6 +31,16 @@ UNNAMED_PROPERTIES = {0x68837771: "characters", 0x7CFD2085: "states"}
 
 
 # --- the game's archives (RPKG) -----------------------------------------------------------------
+
+def member_key(parent_key, member_id):
+    """The key of a template's member, from the key of its placement (Hop in plugin/Src/SceneKeys.h)."""
+    return ((parent_key ^ member_id) * PRIME + GOLDEN) & MASK
+
+
+def entity_key(brick_id, member_id):
+    """The key both games' mod names an entity placed directly in a brick by (plugin/Src/SceneKeys.h)."""
+    return member_key((brick_id * GOLDEN) & MASK | 1, member_id)
+
 
 def lz4_block(source, size, first=None):
     """One LZ4 block, decompressed (the archives hold no frames). With first, only that many bytes."""
@@ -224,6 +235,15 @@ class Game:
                 if blueprint in users:
                     pairs.append((resource, blueprint))
         return pairs
+
+    def inner_ids(self, blueprint_id, wanted):
+        """type name -> the ids of its template's own members, for the templates a brick places that wanted(name) picks."""
+        found = {}
+        for resource in self.entry(blueprint_id)[5]:
+            if resource in self.where and self.entry(resource)[3] == "TBLU" and wanted(self.type_name(resource)):
+                template = Bin1(self.read(resource))
+                found[self.type_name(resource)] = [template.read("Q", at + 0x28)[0] for at in template.array(8, 168)]
+        return found
 
     def load_brick(self, factory_id, blueprint_id):
         """The brick of that factory and blueprint, its members' types named."""

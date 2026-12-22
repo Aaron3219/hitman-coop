@@ -1,4 +1,6 @@
 """Tests for tools/mission-census.py: the parts that need no game."""
+import os
+import re
 import runpy
 import sys
 import unittest
@@ -293,6 +295,50 @@ class Scenes(unittest.TestCase):
                          refs={0: [("m_aRoles", 1), ("m_rHeroRole", 2)]})
         self.assertEqual(tool["scenes_inside"](template), [(1, True)])
         self.assertEqual(tool["scenes_inside"](mission()), [(1, False), (2, False), (1, False)])
+
+class CatalogueRule(unittest.TestCase):
+    """The mirror of plugin/Src/CatalogueRules.h's IsValueTemplate, and what the story reads and sets."""
+
+    def test_the_same_types_as_the_mod(self):
+        for name in ("state", "state_default", "valuebool_basic", "valuebool_timeout", "valuebool_monostable", "valueint_stepcount", "valueint_basic",
+                     "valueint", "valuebool", "persistentbool", "zpersistentbool", "zvaluebool"):
+            self.assertTrue(tool["kept_by_catalogue"](name), name)
+        for name in ("valuefloat_get", "valuefloat", "valuefloat_basic", "valuebool_set", "valuebool_poll", "valuebool_operation_signal", "valuebool_preserved",
+                     "valueinterpolator_startstop", "valueint_comparator", "npcactor", "dramasituation", "dramahelper_talkto", "role",
+                     "statecontrolproxy", "valueint_evaluation", "state_get", "state_set"):
+            self.assertFalse(tool["kept_by_catalogue"](name), name)
+
+    def test_what_a_scene_reads_through_a_getter_and_sets(self):
+        b = brick([("scene", "dramasituation"), ("get", "valuebool_get"), ("stage", "state"), ("done", "valuebool_basic")],
+                  refs={0: [("m_aEnableConditions", 1)], 1: [("m_rValueEntity", 2)]},
+                  links=[(0, 3, "OnDone", "SetTrue")])
+        found = tool["story_values"](b)
+        self.assertEqual(found.get(2), {"read"})
+        self.assertEqual(found.get(3), {"set"})
+        kept, left = tool["catalogue_check"](b)
+        self.assertEqual(sum(kept.values()), 2)
+        self.assertEqual(sum(left.values()), 0)
+
+    def test_the_same_local_writers_as_the_mod(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugin", "Src", "CatalogueRules.h")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        listed = re.search(r"c_Types\[\] = \{(.*?)\};", text, re.S).group(1)
+        self.assertEqual(set(re.findall(r'"(\w+)"', listed)), tool["LOCAL_WRITERS"])
+
+    def test_a_value_only_a_sensor_of_ones_own_player_writes_is_left_out(self):
+        b = brick([("scene", "dramasituation"), ("in sight", "valuebool_basic"), ("emitter", "zaieventemitterentity"), ("done", "valuebool_basic")],
+                  refs={0: [("m_aEnableConditions", 1), ("m_aEnableConditions", 3)]},
+                  links=[(2, 1, "HitmanInVision", "SetValue"), (2, 3, "HitmanInVision", "SetValue"), (0, 3, "OnDone", "SetTrue")])
+        kept, left = tool["catalogue_check"](b)
+        self.assertEqual((sum(kept.values()), sum(left.values())), (1, 1))
+
+    def test_a_machine_keeps_every_state_in_its_list(self):
+        # A StateConditional is no value template, but the machine sends which of its states is current.
+        b = brick([("scene", "dramasituation"), ("a", "stateconditional"), ("loop", "statecontrol"), ("b", "stateconditional")],
+                  refs={0: [("m_aEnableConditions", 1), ("m_aEnableConditions", 3)], 2: [("states", 1)]})
+        kept, left = tool["catalogue_check"](b)
+        self.assertEqual((sum(kept.values()), sum(left.values())), (1, 1))
 
 
 if __name__ == "__main__":

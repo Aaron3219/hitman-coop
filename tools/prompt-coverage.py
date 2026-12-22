@@ -39,7 +39,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from missiondata import (  # noqa: E402
-    BUSY_LIST, MASK, OFFER_LISTS, ONE_SHOT, READS_THROUGH, Bin1, Brick, Game, lz4_block)
+    BUSY_LIST, GOLDEN, MASK, OFFER_LISTS, ONE_SHOT, PRIME, READS_THROUGH, Bin1, Brick, Game, entity_key, lz4_block)
 
 TALK_TEMPLATE = "dramahelper_talkto"
 # The two Talk To templates, as plugin/Src/MissionGraph.h knows them (c_TalkTo, c_TalkToLambic). A
@@ -192,7 +192,6 @@ def same_input_groups(rows):
 
 # --- keys, as the mod tells a placed entity by (plugin/Src/SceneKeys.h) -------------------------
 
-GOLDEN, PRIME = 0x9E3779B97F4A7C15, 0x100000001B3
 
 
 def mix(a, b):
@@ -201,7 +200,7 @@ def mix(a, b):
 
 def value_keys(brick_id, member_id):
     """The keys a mission value or stage placed directly in a brick is told by: as a value, as a watched entity."""
-    chain = ((((brick_id * GOLDEN) & MASK | 1) ^ member_id) * PRIME + GOLDEN) & MASK
+    chain = entity_key(brick_id, member_id)
     return mix(mix(chain, 0x5C71) | 1, 0xAC71) | 1, mix(chain, 0xAC71) | 1
 
 

@@ -21,6 +21,10 @@ places a scene:
 
     uv run tools/mission-census.py --game "<game folder>" --brick 004f945201f83ab1
     uv run tools/mission-census.py --game "<game folder>" --all --csv census.csv
+    uv run tools/mission-census.py --game "<game folder>" --all --catalogue
+
+--catalogue checks the mission catalogue's rule (plugin/Src/CatalogueRules.h, check C6): of the
+values each brick's story reads or sets, which the catalogue keeps and which it leaves out, by type.
 
 Types are named by the game's own template and class names and sorted by those names, so the
 counts depend on that naming: what could not be sorted is listed, never dropped. One brick at a
@@ -36,7 +40,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from missiondata import READS_THROUGH, WRITES, Game  # noqa: E402
+from missiondata import BUSY_LIST, OFFER_LISTS, READS_THROUGH, WRITES, Game  # noqa: E402
 
 SCENE_TEMPLATE_ID = 0x00BD25C96EAAC850   # DramaSituation (c_DramaSituation in plugin/Src/MissionGraph.h)
 SCENE = "dramasituation"
@@ -302,6 +306,75 @@ def scene_tags(brick, scene):
     return tags, cast
 
 
+# --- the mission catalogue's rule (docs/sync-design.md, check C6) --------------------------------
+
+# The run-time catalogue (plugin/Src/CatalogueRules.h) takes a brick's own state holders and those
+# inside value templates placed in it: a value template keeps a value of its own and is told by its
+# root entity's name. This is the same rule, by the names this tool uses.
+def kept_by_catalogue(name):
+    """Whether the run-time catalogue keeps a member of this type as mission state (CatalogueRules.h).
+    Floats are left out: no scene's or Talk To's condition refers to one."""
+    if name == "state":
+        return True
+    if not name.startswith(("state_", "valuebool", "valueint", "persistentbool", "zvaluebool", "zvalueint",
+                            "zpersistentbool", "zstateentity", "zhm5valueentity_")):
+        return False
+    return "interpolator" not in name and "float" not in name and not name.endswith(WORKED_OUT)
+
+
+# What only reports a game's own player, sound, camera or effects (CatalogueRules.h, IsLocalWriter).
+LOCAL_WRITERS = {
+    "zaieventemitterentity", "zaudioevententity", "zcurveevaluator", "zfloatrangecomparatorentity", "zherosensorconditionentity",
+    "zherostateconditionentity", "zhm5hmstatesoundcontroller", "zhm5instinctsoundcontroller", "zhm5trespasssoundcontroller",
+    "zmenusoundcontrollerentity", "zparticleemitterboxentity", "zparticleemitterpointentity", "zplayerinvegetationqueryentity",
+    "zrangetestentity", "zsoundambienceinsideoutsideswitch", "zsoundambiencetrigger", "ztriggerswitchentity", "zuioptioncondition",
+    "zwaveformgeneratorentity", "zweaponsoundcontroller"}
+
+
+def only_local_writers(brick, member):
+    """Something in the brick writes it, and nothing but this game's own player or sound does."""
+    writers = {brick.types[source] for source, sink, _, _ in brick.links if sink == member}
+    return bool(writers) and writers <= LOCAL_WRITERS
+
+
+def story_values(brick):
+    """The members a brick's story reads or sets: what its scenes' and Talk Tos' conditions finally read
+    (through conditions, getters and operations), and what their outputs set."""
+    found = collections.defaultdict(set)
+    for member, name in enumerate(brick.types):
+        if name not in (SCENE, TALK_TO):
+            continue
+        stack, seen = [t for prop, t in brick.refs[member] if prop in OFFER_LISTS + (BUSY_LIST,)], set()
+        while stack:
+            leaf = stack.pop()
+            if leaf in seen:
+                continue
+            seen.add(leaf)
+            further = [t for prop, t in brick.refs[leaf] if prop in READS_THROUGH]
+            if is_holder(brick.types[leaf]) or not further:
+                if brick.types[leaf].startswith(("valuebool", "valueint", "valuefloat", "state", "zvalue", "zstate", "persistentbool")):
+                    found[leaf].add("read")
+            else:
+                stack += further
+        for target in scene_writes(brick, member):
+            found[target].add("set")
+    return found
+
+
+def catalogue_check(brick):
+    """Per kind of type: how many of the members the story reads or sets the catalogue keeps or leaves out."""
+    kept, left = collections.Counter(), collections.Counter()
+    for member in story_values(brick):
+        name = brick.types[member]
+        # A state counts through its machine, which is sent as one value: which of its states is current.
+        in_machine = any(prop == "states" and brick.types[owner] == "statecontrol" for prop, owner in brick.referenced_by[member])
+        if only_local_writers(brick, member):
+            left[name + ", written by one game's own player or sound"] += 1
+            continue
+        (kept if in_machine or kept_by_catalogue(name) else left)[name] += 1
+    return kept, left
+
+
 def census(brick):
     """One brick's counts, and the types behind inputs that could not be sorted."""
     inputs = writing_inputs(brick)
@@ -434,6 +507,8 @@ def main(argv=None):
     parser.add_argument("--all", action="store_true", help="every brick in the game whose blueprint refers to the scene template or a Talk To")
     parser.add_argument("--csv", help="write one line per brick here")
     parser.add_argument("--largest", type=int, default=0, help="also list this many bricks, largest by scenes")
+    parser.add_argument("--catalogue", action="store_true",
+                        help="check the mission catalogue's rule (check C6): which values the story reads or sets it keeps")
     args = parser.parse_args(argv)
     if not args.all and not args.brick:
         parser.error("give --brick or --all")
@@ -451,6 +526,7 @@ def main(argv=None):
         raise SystemExit(str(error))
 
     total, unsorted, rows, skipped = collections.Counter(), collections.Counter(), [], 0
+    kept_all, left_all, left_where = collections.Counter(), collections.Counter(), collections.defaultdict(set)
     for number, (factory_id, blueprint_id) in enumerate(pairs, 1):
         try:
             brick = game.load_brick(factory_id, blueprint_id)
@@ -458,6 +534,12 @@ def main(argv=None):
             print(f"skipped {factory_id:016x}: {error}", file=sys.stderr)
             skipped += 1
             continue
+        if args.catalogue:
+            kept, left = catalogue_check(brick)
+            kept_all.update(kept)
+            left_all.update(left)
+            for name in left:
+                left_where[name].add(factory_id)
         row, unknown = census(brick)
         if row["scenes"] or row["values"] or row["states"]:
             hint = next((name for name in brick.names if name.startswith("Scenario_")), "")
@@ -471,6 +553,12 @@ def main(argv=None):
         print(f"{len(pairs)} bricks refer to the scene template or a Talk To; {skipped} could not be read")
     for line in report(total, unsorted, [row for _, _, _, row in rows]):
         print(line)
+    if args.catalogue:
+        print(f"the mission catalogue keeps {sum(kept_all.values())} of {sum(kept_all.values()) + sum(left_all.values())} values the story reads or sets")
+        print("  kept, by type: " + ", ".join(f"{name} {count}" for name, count in kept_all.most_common()))
+        print("  left out, by type (the bricks with each):")
+        for name, count in left_all.most_common():
+            print(f"    {count:5d} {name}  ({len(left_where[name])} bricks, e.g. {min(left_where[name]):016x})")
     if args.largest:
         print("largest bricks: id, name hint, scenes, one role / several / none, writing inputs, of one kind, not other state")
         for factory_id, hint, _, row in sorted(rows, key=lambda item: -item[3]["scenes"])[:args.largest]:
