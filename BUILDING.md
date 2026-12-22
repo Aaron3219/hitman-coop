@@ -240,11 +240,16 @@ and a heartbeat to `coop-cmd.txt.trace`, and the first access violations with a 
 
 ### Experiments in the real game
 
-For the experiments in `docs/sync-design.md`, where the next step depends on what the last one
+For the experiments in `docs/sync-evidence.md`, where the next step depends on what the last one
 showed, `tools/gametest/session.py` keeps one game open between calls: `start` installs a build
 from `_dist/HitmanCoop-<version>` (the game's files backed up) and launches the game, `mission`
-waits for a loaded mission, `bot` hosts and lets the test bot join, `do "<command>"` sends a test
-channel command and prints the log lines it caused, `stop` closes the game and puts its files back.
+waits for a loaded mission (`--new`: for a load that starts after the call, such as a reload),
+`enter <mission>` goes there from the title screen by itself, `bot` hosts and lets the test bot join, `join` lets the test bot host
+and the game join it as the guest, `bot "<command>"` sends the bot a command, `do "<command>"` sends
+a test channel command and prints the log lines it caused (`--mission`: only while in a mission),
+`stop` closes the game and puts its files back. Every command that reaches the game refuses unless
+the game is the process `start` launched and its mod wrote its status in the last 3 s, so nothing is
+sent to a restarted game or one that is still starting.
 
 Test channel commands made for this, none of them reachable without `test_control`:
 
@@ -256,6 +261,25 @@ Test channel commands made for this, none of them reachable without `test_contro
   between two placements. The full list is above `SdkWorld::ProbeTest`.
 - `npctrace <id>[,<id>...] [seconds]` writes those NPCs' movement order and position every frame to
   `coop-cmd.txt.npctrace.csv`.
+- `catalogue get <key>` says what a key of the mission catalogue holds, `catalogue apply <key> <value>`
+  puts a value on it as mission sync would, and says what became of it (`already`, `applied`,
+  `refused`, `gone`). A state machine's value is the index of its current state.
+- `catalogue mission [name]` writes mission sync's catalogue to `coop-cmd.txt.mission[-<name>]`: each
+  brick with its digest, then each key with its brick, kind and value, so two loads can be compared
+  (`CatalogueRules.h`). `catalogue types` writes the mission's value and state types, with one example
+  of each (`.valuetypes`).
+- `catalogue shared` writes the values main shares one by one and whether mission sync keeps them
+  instead (`.shared`); `script outputs` lists the outcomes of the mission's actions, and `script act
+  <key> <pin>` does one as the guest's player would.
+- Mission sync (docs/sync-design.md) has three switches, all off by default. `[sync] full = 1` in both
+  games' ini: the guest takes the host's mission values. `[sync] acts = 1` with it, in both: the
+  guest's actions go as requests the host answers. `[sync] shadow = 1` in the guest's: its values are
+  only compared with the host's. Set in one game alone, `full` and `acts` do nothing, and both players
+  are told. F2 says what is on.
+- The guest's log counts the values every ten seconds and names each one that stays different for 2 s,
+  and again once it is equal; the host's says what became of each action, with the reason. `shadow` says
+  the same counts now; `shadow dump` writes every compared key to `coop-cmd.txt.shadow`. The test bot as
+  guest asks for every value of the host and logs how many arrived.
 - `orderhold on|off|keep` switches the puppet order hold (`ActorMotion.h`), for comparisons.
 - `scenehold all on|off`, `scenehold release`, `scenehold status`: with the test channel configured,
   every scene controller's notifications go through `SceneHold` from startup. `all on` holds each
@@ -263,7 +287,7 @@ Test channel commands made for this, none of them reachable without `test_contro
   `release` lets every held one go by replay; `all off` stops holding new ones and leaves the held
   ones held until `release`.
 
-The bot's commands (`at <x y z>`, `npcstill`, `npcrewind <m>`, `npcshift <dx> <dy>`, and the rest)
+The bot's commands (`act <key> <pin>`, `at <x y z>`, `npcstill`, `npcrewind <m>`, `npcshift <dx> <dy>`, and the rest)
 are listed above `RunBot` in `core/nettest/NetTest.cpp`.
 
 The game ignores keyboard and mouse input injected through Windows (SendInput, PostMessage), so
@@ -276,6 +300,25 @@ friend: it follows the host's mission, circles the host's 47 in the host's disgu
 commands (see `RunBot` in `core/nettest/NetTest.cpp`): `kill`, `ko`, `at x y z`, `stand`,
 `orbit`, `npcwalk`, `npcstill`, `npcdrop`, `npcback`, `npcs`, `quit`... It prints the session's
 own log lines (`log: ...`). `HitmanCoop-NetTest.exe host [--seconds N]` is a fake host.
+
+`HitmanCoop-NetTest.exe hostbot [command file] [--relay host:port]` is a host for the game to join
+as the guest: it prints a join code, takes over the mission the guest says it is in, and has no NPCs
+and no mission state of its own, so every NPC stays on the guest's own AI and the guest's story
+requests go unanswered, unless `replay load <file>` gives it a recorded mission to play as its own
+(`missionrec`): `replay play` and `pause` run it, `replay accept` or `refuse` answers the guest's actions. It tests the guest's side of the session; its commands (see `RunHostBot`)
+are `stall <s>` (a frozen host: its relay registration lapses too), `drop <s>` (the network drops
+everything while the host runs on), `reload` (a new epoch), `orbit`, `stand`, `at x y z`, `chat`,
+`status` and `quit`.
+
+### Two players
+
+`docs/paired-session.md` is the checklist for a session with two real games. Its kit is one build with
+`Paired.cmd` (`tools/paired/`), which installs the build in one of three modes, saves a run's logs
+and puts the player's own files back. `tools/paired/make-kit.ps1 -Stage _dist/HitmanCoop-<version>`
+packs it. `tools/paired-report.py <host's zip> <guest's zip>` compares two runs (a zip, a folder or a
+log); `--escort <start> <end>` says which game drove the NPCs in that time, `--game "<game folder>"`
+names the values that differed. Tests: `tools/test_paired_kit.py` (the kit on made-up game folders) and
+`tools/test_paired_report.py`.
 
 ### Voice lines, alone
 

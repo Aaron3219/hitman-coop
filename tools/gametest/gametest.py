@@ -200,6 +200,22 @@ class Game:
         out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq HITMAN3.exe", "/NH"], capture_output=True, text=True).stdout
         return "HITMAN3.exe" in out
 
+    @staticmethod
+    def pids():
+        """The process ids of every running HITMAN3.exe."""
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq HITMAN3.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+        return [int(row.split('","')[1]) for row in out.splitlines() if row.startswith('"HITMAN3.exe"')]
+
+    def fresh_status(self, max_age=3.0):
+        """The mod's status, or None unless it was written in the last max_age seconds (the mod writes
+        it every half second while it runs; an older one is from a game that is starting or gone)."""
+        try:
+            if time.time() - os.path.getmtime(self.status_path) > max_age:
+                return None
+        except OSError:
+            return None
+        return self.status()
+
     def launch(self):
         for name in (self.cmd, self.status_path, self.cmd + ".trace", self.cmd + ".crash", self.cmd + ".crash.caught"):
             if os.path.exists(name):
@@ -323,6 +339,24 @@ class Partner:
         self.bot = subprocess.Popen([self.nettest, "bot", code, self.cmd, "--relay", relay], stdout=self.bot_out, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL)
 
+    def host(self, relay, timeout=20):
+        """Starts the test bot as the host (the game joins it as the guest); returns its join code."""
+        self.bot_out = open(self.out_path, "w")
+        self.bot = subprocess.Popen([self.nettest, "hostbot", self.cmd, "--relay", relay], stdout=self.bot_out, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL)
+        end = time.time() + timeout
+        while time.time() < end:
+            for line in self.output():
+                found = re.search(r"JOIN CODE:\s+(\w+)", line)
+                if found:
+                    return found.group(1)
+            if self.bot.poll() is not None:
+                break
+            time.sleep(0.2)
+        self.bot.kill()  # nobody knows it yet, so nobody would end it
+        self.bot.wait(10)
+        raise Failed("the host bot gave no join code (see bot.log)")
+
     def send(self, text):
         end = time.time() + 10
         while os.path.exists(self.cmd) and time.time() < end:
@@ -386,6 +420,32 @@ def to_freeform(g, r):
     time.sleep(40)              # the intro
     g.press("KBMButtonA", 4)    # the "Freeform Training" box
     g.shot("freeform")
+
+
+# The Destinations tab, left to right (menus as of game 3.300.1, 2026-12, with everything owned here).
+DESTINATIONS = {"dartmoor": 17}
+
+
+def to_mission(g, place):
+    """From the title screen into a destination's own mission, with what was planned last. Only the
+    first tile is ever selected: the others may lead to the store."""
+    g.press("KBMButtonA", 20)   # PRESS ENTER TO PLAY
+    g.press("KBMButtonB", 3)    # a popup, if any
+    g.press("KBMButtonR1", 3)   # Destinations
+    for _ in range(30):         # it opens at the last destination played; the row ends, it does not wrap
+        g.press("KBMButtonLeft", 0.35)
+    for _ in range(DESTINATIONS[place]):
+        g.press("KBMButtonRight", 0.5)
+    time.sleep(1)
+    g.press("KBMButtonA", 5)    # the destination
+    g.press("KBMButtonA", 4)    # its mission
+    g.press("KBMButtonDown", 0.8)
+    g.press("KBMButtonDown", 1.2)   # Objectives, Planning, Play
+    g.press("KBMButtonA", 2)
+    s = g.wait("the mission loaded", lambda s: s.get("inScene") and s.get("location"), 180)
+    time.sleep(6)
+    g.press("KBMButtonA", 3)    # past the intro
+    return s
 
 
 # --- scenarios -----------------------------------------------------------------------------------
