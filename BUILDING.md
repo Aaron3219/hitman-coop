@@ -275,7 +275,8 @@ Test channel commands made for this, none of them reachable without `test_contro
   games' ini: the guest takes the host's mission values. `[sync] acts = 1` with it, in both: the
   guest's actions go as requests the host answers. `[sync] shadow = 1` in the guest's: its values are
   only compared with the host's. Set in one game alone, `full` and `acts` do nothing, and both players
-  are told. F2 says what is on.
+  are told; so are they when `acts` is on without `full`, or when parts of the mission differ in the two
+  games and are left out. F2 says what is on. The switches are read when a session is hosted or joined.
 - The guest's log counts the values every ten seconds and names each one that stays different for 2 s,
   and again once it is equal; the host's says what became of each action, with the reason. `shadow` says
   the same counts now; `shadow dump` writes every compared key to `coop-cmd.txt.shadow`. The test bot as

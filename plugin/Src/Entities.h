@@ -48,7 +48,14 @@ bool PokeBytes(void* p_At, const uint8_t* p_In, size_t p_Size) noexcept;
 bool ProbeTypeName(const STypeID* p_Type, char* p_Out, size_t p_Size) noexcept;
 
 bool HasMissionInput(const ZEntityRef& p_Ref, uint32_t p_Pin);
-// Signals an input or an output pin. False if the entity has no such input, if a replay must not touch
-// it (WorldScript::BlocksReplay), or if the game threw it out.
+// What became of a pin signalled.
+enum class PinSignal : uint8_t {
+    Ran,
+    NoInput, // the entity has no such input: nothing happened
+    Blocked, // a replay must not touch it (WorldScript::BlocksReplay): nothing happened
+    Threw,   // the game threw it out, and part of its wiring may have run
+};
+PinSignal TrySignalMissionPin(const ZEntityRef& p_Ref, uint32_t p_Pin, const ZObjectRef& p_Data, bool p_Input) noexcept;
+// The same where only whether it ran matters.
 bool SignalMissionPin(const ZEntityRef& p_Ref, uint32_t p_Pin, const ZObjectRef& p_Data, bool p_Input) noexcept;
 }

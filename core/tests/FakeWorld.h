@@ -198,7 +198,7 @@ public:
     bool ApplyNpcOutcome(uint64_t p_Id, bool p_Dead, const std::optional<coop::Transform>& p_Placement) override {
         ++(p_Dead ? deathOutcomes : knockoutOutcomes)[p_Id];
         const auto s_Actor = npcs.find(p_Id);
-        if (s_Actor == npcs.end())
+        if (s_Actor == npcs.end() || notActive.contains(p_Id))
             return false;
         if (!s_Actor->second.Alive() || (!p_Dead && (s_Actor->second.flags & coop::NpcFlag_Pacified)))
             return true;
@@ -207,6 +207,7 @@ public:
     }
 
     std::optional<coop::Transform> outcomePlacement;
+    std::set<uint64_t> notActive; // NPCs the game has not activated yet: no outcome takes
     std::map<uint64_t, int> deathOutcomes, knockoutOutcomes; // every outcome the session applied, even to one down already
 
     void CollectItemChanges(std::vector<coop::ItemChange>& p_Out) override {

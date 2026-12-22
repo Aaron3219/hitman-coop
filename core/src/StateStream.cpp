@@ -115,16 +115,26 @@ void StateGuest::Apply(Key p_Key, Entry& e) {
     ++m_AppliedCount;
 }
 
+// What was disputed about a key is over.
+void StateGuest::Settle(Entry& e) {
+    e.repairs = 0;
+    e.settled = 0;
+    e.contested = false;
+}
+
+void StateGuest::Repair(Key p_Key, Entry& e) {
+    ++e.repairsAll;
+    ++m_RepairCount;
+    Apply(p_Key, e);
+}
+
 // A host value that reflects every guest message up to p_Applied.
 void StateGuest::TakeHostValue(Key p_Key, Entry& e, Value p_Value, uint64_t p_Applied) {
     const std::optional<Value> s_Before = e.host;
     e.host = p_Value;
     // The repairs were about the value before: whatever took that one back may not mind this one.
-    if (s_Before != e.host) {
-        e.repairs = 0;
-        e.settled = 0;
-        e.contested = false;
-    }
+    if (s_Before != e.host)
+        Settle(e);
     if (CaughtUp(p_Applied))
         e.touched = false;
     // A key that changed here waits for the host to apply whatever this game sent: that may have been
@@ -168,16 +178,23 @@ void StateGuest::OnCheckpoint(const CheckpointMsg& p_Msg) {
             e.differedAtLast = false;
             // Equal once is not settled: this game may take it back every second, and each repair
             // fires the key's wiring. Its repairs are forgotten once it has stayed equal.
-            if ((e.repairs || e.contested) && ++e.settled >= m_Config.settledCheckpoints) {
-                e.repairs = 0;
-                e.settled = 0;
-                e.contested = false;
-            }
+            if ((e.repairs || e.contested) && ++e.settled >= m_Config.settledCheckpoints)
+                Settle(e);
             continue;
         }
         e.settled = 0;
-        if (e.contested)
+        // Tried again ever more rarely: the host may never send this value again, and what kept this
+        // game from taking it (a scene of its own, a machine disabled for a while) can be over.
+        if (e.contested) {
+            if (e.retryIn > 0)
+                --e.retryIn;
+            if (e.retryIn > 0 || !CaughtUp(m_HostApplied))
+                continue;
+            e.retryWait = std::min(e.retryWait * 2, m_Config.contestedRetryMax);
+            e.retryIn = e.retryWait;
+            Repair(s_Key, e);
             continue;
+        }
         if (!e.differedAtLast) {
             e.differedAtLast = true;
             continue;
@@ -188,12 +205,11 @@ void StateGuest::OnCheckpoint(const CheckpointMsg& p_Msg) {
         e.differedAtLast = false;
         if (e.repairs >= m_Config.repairsBeforeContested) {
             e.contested = true;
+            e.retryWait = e.retryIn = m_Config.contestedRetry;
             continue;
         }
         ++e.repairs;
-        ++e.repairsAll;
-        ++m_RepairCount;
-        Apply(s_Key, e);
+        Repair(s_Key, e);
     }
 }
 
@@ -235,7 +251,8 @@ std::string StateGuest::Fingerprint() const {
         Print(s_Out, e.local);
         Print(s_Out, e.host);
         s_Out += std::to_string(e.touched) + std::to_string(e.held) + std::to_string(e.differedAtLast) + ","
-            + std::to_string(e.repairs) + "." + std::to_string(e.settled) + std::to_string(e.contested) + ";";
+            + std::to_string(e.repairs) + "." + std::to_string(e.settled) + std::to_string(e.contested)
+            + (e.contested ? std::to_string(e.retryWait) + "." + std::to_string(e.retryIn) : "") + ";";
     }
     for (const auto& [s_Key, s_Value] : m_Applies) {
         s_Out += "a" + std::to_string(s_Key);

@@ -1385,10 +1385,17 @@ void Session::SetMissionWorld(IMissionWorld* p_World, MissionSync::Config p_Conf
     if (m_MissionSync && m_MissionSync->Running())
         m_MissionSync->Stop();
     m_MissionSync = std::make_unique<MissionSync>(p_World, p_Config, [this] {
-        return !m_Conn ? 0u : m_Role == SessionRole::Host ? m_Conn->MissionChangesReceived() : m_Conn->MissionChangesSent();
+        if (!m_Conn)
+            return MissionSync::GuestChanges {};
+        return m_Role == SessionRole::Host ? MissionSync::GuestChanges { m_Conn->MissionChangesReceived(), GuestChangesCarriedOut() }
+            // A takedown under way counts with its end, which is sure to come: the game's script can note
+            // the death before the move lets go, and the partner hears of it only then.
+            : MissionSync::GuestChanges { m_Conn->MissionChangesSent() + (m_PairOut.Id() && m_PairOutStats.frames ? 1u : 0u), 0 };
     }, [this](LogLevel p_Level, const std::string& p_Text) {
         Log(p_Level, "mission", "%s", p_Text.c_str());
-    }, [this](const std::string& p_Text) { m_World.Notify(p_Text); });
+    }, [this](const std::string& p_Text, MissionSync::Tone p_Tone) {
+        p_Tone == MissionSync::Tone::Trouble ? m_World.NotifyTrouble(p_Text) : m_World.Notify(p_Text);
+    });
 }
 
 // Runs a sync run's mission sync while both games are together in the mission, from its start.
@@ -1828,13 +1835,24 @@ MsgNpcDied Session::MakeNpcOutcome(const NpcState& p_Npc, uint32_t p_TimeMs) con
 }
 
 void Session::QueueNpcOutcome(const MsgNpcDied& p_Outcome, bool p_Dead, double p_Now) {
-    const NpcOutcome s_Outcome { p_Outcome.timeMs, p_Now, p_Dead, p_Outcome.placement };
+    const NpcOutcome s_Outcome { p_Outcome.timeMs, p_Now, p_Dead, p_Outcome.placement, 0.0, m_Conn ? m_Conn->MissionChangesReceived() : 0 };
     if (const auto s_It = m_NpcOutcomes.find(p_Outcome.id); s_It != m_NpcOutcomes.end()) {
         if (p_Dead && !s_It->second.dead)
             s_It->second = s_Outcome;
     }
     else if (m_NpcOutcomes.size() < 4096)
         m_NpcOutcomes.emplace(p_Outcome.id, s_Outcome);
+}
+
+// Host: the guest's messages up to here are done in this game. A death or knock-out of theirs may wait for its
+// NPC (UpdateNpcOutcomes), but does not hold back the rest for ever: some NPCs never activate.
+uint32_t Session::GuestChangesCarriedOut() const {
+    constexpr double c_Patience = 10.0; // as an act of the guest's gets (MissionSync::Config::actPatience)
+    uint32_t s_Done = m_Conn->MissionChangesReceived();
+    for (const auto& [s_Id, s_Outcome] : m_NpcOutcomes)
+        if (m_TickNow - s_Outcome.received < c_Patience)
+            s_Done = std::min(s_Done, s_Outcome.change - 1);
+    return s_Done;
 }
 
 void Session::UpdateNpcOutcomes(double p_Now) {

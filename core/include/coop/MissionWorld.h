@@ -27,7 +27,8 @@ enum class ApplyOutcome : uint8_t {
 
 // What the host's game made of a guest's act.
 enum class ActResult : uint8_t {
-    Done,       // its output ran here, or what it does is so here already
+    Done,       // its output ran here
+    AlreadySo,  // everything it does is so here already (the host's player was first): nothing ran
     Impossible, // it cannot happen in this game (any more)
     Later,      // not yet: something before it is still being worked on
 };

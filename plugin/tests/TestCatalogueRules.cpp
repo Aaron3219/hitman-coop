@@ -59,6 +59,23 @@ TEST(CatalogueRules_ApplyingUsesTheNativeInputFirstAndTheFieldLast) {
     CHECK(ApplyPlan(Classify("ZValueBool_Get"), true).empty());
 }
 
+// A way that ran into trouble may have run half of the wiring: the next would run it again.
+TEST(CatalogueRules_TheNextWayIsTriedOnlyWhereOneIsNotThere) {
+    using CatalogueRules::StepResult;
+    const auto s_Plan = ApplyPlan(Classify("ZValueBoolBasic"), true);
+    const auto s_Tried = [&](std::vector<StepResult> p_Results, const char* p_Took) {
+        size_t n = 0;
+        const auto* s_Step = CatalogueRules::FirstThatTakes(s_Plan, [&](const auto&) { return p_Results[n++]; });
+        CHECK(p_Took ? s_Step && s_Step->pin && std::strcmp(s_Step->pin, p_Took) == 0 : !s_Step);
+        return n;
+    };
+    CHECK(s_Tried({ StepResult::Took }, "SetTrue") == 1);
+    CHECK(s_Tried({ StepResult::NotThere, StepResult::Took }, "SetValue") == 2);
+    CHECK(s_Tried({ StepResult::Stop }, nullptr) == 1);
+    CHECK(s_Tried({ StepResult::NotThere, StepResult::Stop }, nullptr) == 2);
+    CHECK(s_Tried({ StepResult::NotThere, StepResult::NotThere, StepResult::NotThere }, nullptr) == 3);
+}
+
 // 47's position and an audio level were sent to the other game and written into it (the apply
 // test); no story in any mission reads a float.
 TEST(CatalogueRules_FloatsAreNotMissionState) {

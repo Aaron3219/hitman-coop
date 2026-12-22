@@ -109,8 +109,8 @@ class PairedReport(unittest.TestCase):
 
     def test_parts_of_the_mission_that_differ_between_the_games_are_said_first(self):
         left = "3 of the mission's 18 parts left out (360 of this game's 691 values): they are not the same in both games"
-        r = paired.load(self.saved(log=line("10:00:00", left, "WARN") + line("10:00:10", "mission sync: 331 keys in 15 of 15 bricks: 331 equal")))
-        self.assertIn(left, paired.report(r, r).split("\n")[0])
+        r = paired.load(self.saved(log=line("10:00:00", left, "WARN") + line("10:00:00", f"notify: Mission sync is partly on, {left}.") + line("10:00:10", "mission sync: 331 keys in 15 of 15 bricks: 331 equal")))
+        self.assertIn(left + ". The values", paired.report(r, r).split("\n")[0])
         same = paired.load(self.saved(log=line("10:00:00", "mission sync: 900 keys in 15 of 15 bricks: 900 equal")))
         self.assertNotIn("parts", paired.report(same, same).split("\n")[0])
 

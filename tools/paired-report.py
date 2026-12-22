@@ -107,7 +107,7 @@ def read(lines):
             since = at if APART not in line else None
         r["unnamed"] |= "no more values are named" in line
         if m := LEFT_OUT.search(line):
-            r["left_out"] = m[0].strip()
+            r["left_out"] = m[0].strip().rstrip(".")
         if m := DIFFERS.search(line):
             v = r["values"].setdefault(m[1], {"times": 0, "for": 0.0, "here": "", "host": "", "since": None, "still": 0, "first": line[:24].strip()})
             v.update(times=v["times"] + 1, here=m[2], host=m[3], since=at)

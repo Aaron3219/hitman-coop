@@ -89,7 +89,7 @@ movement order held. Which game drives an NPC is decided on the host by rank:
 **contact** (a player fighting, choking or subduing it), the NPC **chasing** the
 guest's 47, an **investigation** it is on, then **proximity**; after a
 hand-over an NPC stays with its new driver for 8 s. Mission sync today: both games run the whole script; main
-sends mission values every few seconds (`Coop_StoryState`), fires a guest's
+sends mission values as they change, read every 0.1 s, and all of them every 5 s (`Coop_StoryState`), fires a guest's
 interactions on the host (`Coop_ActionRequest`), grants Talk To conversations
 (`StorySync`), and merges presence at condition answers (`MissionPresence`).
 The symptoms that remain come from both games running the same scenes
@@ -424,23 +424,26 @@ sends that the mod did not signal is swallowed.
 
 1. The guest's output-pin hook holds the act's output and sends
    `Request{id, key, pin, value}`.
-2. The host performs requests in order, if its game can: the key is known there, and
-   not everything the act sets is so already (a milestone it has reached itself counts
-   as done). Meant, and not built: the entity's own enabling condition (the
+2. The host performs requests in order, if its game can: the key is known there. An act
+   whose every effect is so there already (the host's player was first, or its game reached
+   the same milestone) is answered that way and runs in neither game. Meant, and not built: the entity's own enabling condition (the
    interaction's, or the Talk To prompt's) still holds; where to ask it is part of
    check E29. An act its game cannot perform yet (another one is still running)
    waits up to 10 s, and the ones behind it wait too. The host answers every request
-   once: done, impossible or busy. The guest has at most 8 requests without an answer
-   (I9); an act beyond that is not asked.
+   once: done, so already, impossible or busy. The guest has at most 8 requests without an
+   answer (I9); an act beyond that is not asked, and the host keeps no more than that.
 3. On accept the host signals the output on its copy inside an apply scope whose
    origin is the guest, so a scene it sets off is the guest's (4.3 rule 2). The
    guest signals its held output inside its own apply scope. Each wiring runs
    once.
 4. On any other verdict (impossible, busy, too many waiting, or the run ended first)
-   the guest drops the act; nothing ran. The player is told which, and an act that
-   waits longer than 1.5 s says so. A milestone the guest had reached counts as not
-   reached, so it can be reached and asked for again. A player who leaves the mission
-   is told nothing.
+   the guest drops the act; nothing ran. The player is told which, every time, and an act
+   that waits longer than 1.5 s says so. "So already" is no failure and is told as such. A
+   milestone is never held, so its player is told nothing: one the host refused counts as
+   not reached and can be asked for again; one it could not take yet (busy, too many, the
+   run ended) is asked for again after 5 s, also where its value has been put back to the
+   host's meanwhile: done there, it comes back with the host's values. A player who
+   leaves the mission is told nothing.
 5. The host's own act is not asked: its output is sent to the guest ahead of the
    state it causes, and the guest signals it.
 Generalises main's `RequestAction` / `Coop_ActionRequest`, which has no request
@@ -455,8 +458,8 @@ native action's output or its wrapper's) is check E29.
   per-frame poll as the backstop (E14). Bools, state machines (an index) and int
   values with a `SetValue` input (E22). Plain counters (`ZValueInt`, no pins) by
   polling, and written by their field on the guest (E22). Today `MissionSync`
-  only polls, every 0.5 s: a value that changes and returns in between is not
-  sent.
+  only polls, every 0.1 s as main's sharing does: a value that changes and returns in
+  between is not sent.
 - **Send:** values, never operations: what changed since the last message, with how
   many of the guest's messages the host had applied when it read them. A run begins with every value (the snapshot), as fast as the connection
   takes it; what changes meanwhile goes after its last part, so no older value
@@ -474,7 +477,10 @@ native action's output or its wrapper's) is check E29.
   A change undone at once is still a change. A host value that arrived meanwhile is
   applied as soon as the host has caught up, and what the host did not do is repaired
   then. Applied means carried out: while the host's game is still working on one (an
-  item the guest picked up is on its way), it does not say so. This is client-side
+  item the guest picked up is on its way, someone the guest killed has not been activated
+  there), it does not say so, for at most 10 s. A takedown counts from its first frame to
+  the message that ends it, since the guest's script can note the death before that. The guest reads its own values before it
+  takes the host's, so a change it had not seen yet counts too. This is client-side
   prediction. Waiting per key instead
   is not possible: the guest does not know which keys the host's wiring will
   change for a message.
@@ -488,9 +494,10 @@ native action's output or its wrapper's) is check E29.
   every guest message that can change state. Keys
   written by the boundary outputs of a scene the guest is running are compared
   after its run; nothing else is exempt, so a wrong key behind an open ask is
-  repaired too. A key still different after three repairs is **contested**: left
-  alone until the host's value changes, which starts afresh. The guest's log names it,
-  F2 counts it. Its
+  repaired too. A key still different after three repairs is **contested**: tried again
+  only after 10 s, then 20, 40 and every 60 s, because most story values change once on
+  the host and what kept the guest from taking one may be over. A new value of the host's
+  starts afresh. The guest's log names it, F2 counts it. Its
   repairs are also forgotten once it has stayed equal for 20 checkpoints (10 s):
   equal
   once is not settled, the guest's own logic may take it back every second, and
@@ -642,7 +649,7 @@ sync is on, and if not, why.
 
 ## 5. Protocol
 
-The protocol number (`kProtocolVersion`) is 47 in main and 52 on this branch; every
+The protocol number (`kProtocolVersion`) is 47 in main and 53 on this branch; every
 change of a message raises it, and games of different numbers do not connect, as today.
 Everything except the NPC stream travels on the one reliable ordered stream.
 Every message carries the mission's epoch. The messages are in `core/include/coop/Protocol.h`;
@@ -662,7 +669,7 @@ has left is recognised.
 | State | host to guest | (key, value) pairs, how many guest messages the host has applied; whether it is a part of the snapshot, or its last (with the scene table* and presence bits*) |
 | Checkpoint | host to guest | how many guest messages the host has applied |
 | Output* | runner to the other | scene or act key, pin, value; the revision for a scene, none for an act |
-| Request / Answer | guest to host, and back | id, key, pin, value / id, the verdict: done, impossible or busy |
+| Request / Answer | guest to host, and back | id, key, pin, value / id, the verdict: done, so already, impossible or busy |
 | SceneAsk / SceneWithdraw* | guest to host | scene key; the origin of a rise; values of the keys its conditions read; for a withdraw, whether the grant lapsed |
 | RunnerValue* | runner to the other | scene key, revision, key, value (4.4) |
 | SceneGrant / SceneEnd* | host to guest | scene key, revision, runner |
@@ -696,7 +703,7 @@ delay and cuts, with the failing seed printed.
 - I9. Every queue is bounded; exceeding a bound ends the run or the connection, or is
   told to the player, never a silent drop.
 - I10. Once play stops, every shared key that is not contested is equal within
-  three checkpoints.
+  three checkpoints, and a contested one at its next try, if the guest's game takes it.
 
 ## 7. Failure handling
 
@@ -755,7 +762,8 @@ Each is decided for the first build, with what reverses it.
   set it off (4.3 rule 4).
 - **Two players at one interaction.** The host performs a guest's act without asking
   whether the interaction is still usable there (4.5, rule 2). Both pressing at once
-  is caught, since everything it sets is so already. If the host's player finished the
+  is caught: what it sets is so already, or the host's game has just done the same, and the
+  guest is told that. If the host's player finished the
   same one-time interaction a moment earlier and the script has moved on since, the
   act sets its state again. Main has the same gap.
 - **An act the host accepted whose answer never arrived** before a new sync run

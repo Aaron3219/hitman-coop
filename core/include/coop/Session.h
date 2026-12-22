@@ -145,6 +145,8 @@ public:
     // The partner's: the full set, replacing the last (empty: none, or the link is gone).
     virtual void ApplyPeerAlerts(const std::vector<NpcAlert>& p_Alerts) { (void)p_Alerts; }
     virtual void Notify(const std::string& p_Text) = 0;
+    // The same for what the player expects and does not happen.
+    virtual void NotifyTrouble(const std::string& p_Text) { Notify(p_Text); }
 
     // Our player has paused (a pause menu is open); the partner has, so hold ours paused too.
     virtual bool IsLocallyPaused() const { return false; }
@@ -661,7 +663,9 @@ private:
         bool dead;
         std::optional<Transform> placement;
         double retryAt = 0.0;
+        uint32_t change = 0; // host: which of the guest's messages it was (Connection::MissionChangesReceived)
     };
+    uint32_t GuestChangesCarriedOut() const;
     MsgNpcDied MakeNpcOutcome(const NpcState& p_Npc, uint32_t p_TimeMs) const;
     std::unordered_map<uint64_t, NpcOutcome> m_NpcOutcomes;
     std::unordered_map<uint64_t, bool> m_ClientNpcAlive;    // client: last seen local alive state

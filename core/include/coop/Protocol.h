@@ -41,7 +41,7 @@ namespace coop {
 // 46: name-based conversations and shared NPC authority with local dragging,
 //     release poses and support for the extended drag contact format.
 // 47: host grants Talk To activations and publishes mission controller state.
-constexpr uint32_t kProtocolVersion = 52; // (50 was another branch's)
+constexpr uint32_t kProtocolVersion = 53; // (50 was another branch's)
 constexpr size_t kReconnectKeyLength = 32;
 
 constexpr uint16_t kDefaultPort = 47047;
@@ -96,7 +96,8 @@ enum class MsgType : uint8_t {
 
 // Messages that can change the mission in the game that gets them: its script, its items, who is
 // alive. The guest's own changes are kept until the host has applied those the guest had sent
-// (StateStream.h). Presentation and driving (poses, outfits, claims) are not among them.
+// (StateStream.h). Presentation and driving (poses, outfits, claims) are not among them. Only reliable
+// ones count: a takedown's first frame and its end, which tells the outcome, not the frames between.
 constexpr bool ChangesMission(MsgType p_Type) {
     switch (p_Type) {
     case MsgType::MissionEvent:
@@ -105,6 +106,7 @@ constexpr bool ChangesMission(MsgType p_Type) {
     case MsgType::Body:
     case MsgType::NpcKillRequest:
     case MsgType::NpcKnockedOut:
+    case MsgType::VictimPose:
     case MsgType::NpcDied: return true;
     default: return false;
     }
@@ -664,11 +666,11 @@ struct MsgMissionRequest {
 struct MsgMissionAnswer {
     uint32_t epoch = 0;
     uint32_t id = 0;     // the request it answers
-    uint8_t verdict = 0; // ActVerdict: Done, Impossible or Busy
+    uint8_t verdict = 0; // ActVerdict: Done, Impossible, Busy or AlreadySo
 
     void Write(ByteWriter& w) const { w.U32(epoch); w.U32(id); w.U8(verdict); }
     bool Read(ByteReader& r) {
-        return r.U32(epoch) && r.U32(id) && r.U8(verdict) && (verdict <= static_cast<uint8_t>(ActVerdict::Busy) || r.Fail());
+        return r.U32(epoch) && r.U32(id) && r.U8(verdict) && (verdict <= static_cast<uint8_t>(ActVerdict::AlreadySo) || r.Fail());
     }
 };
 

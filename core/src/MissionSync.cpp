@@ -57,12 +57,14 @@ void MissionSync::Forget(bool p_Tell) {
     m_WorldTold = false;
     m_Acts = false;
     m_WaitingActs.clear();
-    m_ActsAsked = m_ActsAccepted = m_ActsRefused = 0;
+    m_ActsAsked = m_ActsAccepted = m_ActsAlreadySo = m_ActsRefused = 0;
     m_Running = false;
     m_Active = false;
     m_Full = false;
+    m_SwitchesDiffer = false;
     m_Status.clear();
     m_LeftOut.clear();
+    m_Share = Share::All;
     m_Guest.reset();
     m_Prev.clear();
     m_Primed = false;
@@ -80,6 +82,7 @@ void MissionSync::Forget(bool p_Tell) {
     m_HaveTheirs = false;
     m_TheirFlags = 0;
     m_TheirBricks.clear();
+    m_TheirNextPart = 0;
     m_HaveRead = false;
     m_Stream.reset();
     m_HostValues.clear();
@@ -141,16 +144,25 @@ void MissionSync::ComputeSynced() {
     if (!s_Left.empty())
         Log(LogLevel::Warn, "bricks left out of the sync: " + s_Left);
     m_LeftOut.clear();
+    m_Share = Share::All;
     const size_t s_Parts = s_Found.synced.size() + s_Found.differing.size() + s_Found.onlyMine.size() + s_Found.onlyTheirs.size() + s_Found.twice.size();
     if (!s_Every && s_Parts != s_Found.synced.size()) {
         // One of them can hold most of the mission's story, so how many values it is says more.
         size_t s_Values = 0;
         for (size_t i = 0; i < m_Entries.size(); ++i)
             s_Values += !Synced(i);
+        // A part only the partner has is missing here too, unless there is nothing in it.
+        const bool s_TheirsMissing = std::any_of(m_TheirBricks.begin(), m_TheirBricks.end(), [&](const catalogue::BrickDigest& b) {
+            return b.digest != catalogue::Digest({}) && std::binary_search(s_Found.onlyTheirs.begin(), s_Found.onlyTheirs.end(), b.brick);
+        });
+        m_Share = s_Found.synced.empty() || (s_Values && s_Values == m_Entries.size()) ? Share::None : s_Values || s_TheirsMissing ? Share::Some : Share::All;
         m_LeftOut = std::to_string(s_Parts - s_Found.synced.size()) + " of the mission's " + std::to_string(s_Parts) + " parts left out (" + std::to_string(s_Values) +
             " of this game's " + std::to_string(m_Entries.size()) + " values): they are not the same in both games";
         Log(LogLevel::Warn, m_LeftOut);
     }
+    // Said here rather than in Agree, so that both are one line.
+    if (m_Full && (m_SwitchesDiffer || m_Share != Share::All))
+        Tell();
     TellWorld();
 }
 
@@ -174,7 +186,7 @@ void MissionSync::SendDigest(const Send& p_Send) {
         return;
 
     const uint8_t s_Flags = (m_Config.shadow ? CatalogueFlag_Shadow : 0) | (m_Config.listener ? CatalogueFlag_Listener : 0) |
-        (m_Config.full ? CatalogueFlag_Full : 0) | (m_Config.full && m_Config.acts ? CatalogueFlag_Acts : 0);
+        (m_Config.full ? CatalogueFlag_Full : 0) | (m_Config.acts ? CatalogueFlag_Acts : 0);
     const std::vector<catalogue::BrickDigest> s_None;
     const auto& s_Bricks = s_WithBricks ? m_Bricks : s_None;
     const size_t s_Parts = std::max<size_t>(1, (s_Bricks.size() + kMaxDigestsPerMsg - 1) / kMaxDigestsPerMsg);
@@ -199,6 +211,9 @@ void MissionSync::OnDigest(const MsgCatalogueDigest& p_Msg, double p_Now) {
     // Guest: an answer to a run it has left. The answer to this one is still to come.
     if (!m_Host && p_Msg.run != m_Run)
         return;
+    // The parts of a digest come in order, and the first starts it over.
+    if (p_Msg.part != 0 && p_Msg.part != m_TheirNextPart)
+        return;
     // Host: the guest left and came back before this game noticed. Its numbers start over and what
     // it had asked is gone, so the host's side starts over with it.
     if (m_Host && m_HaveTheirs)
@@ -207,9 +222,11 @@ void MissionSync::OnDigest(const MsgCatalogueDigest& p_Msg, double p_Now) {
         m_TheirFlags = p_Msg.flags;
         m_TheirBricks.clear();
     }
+    m_TheirNextPart = static_cast<uint8_t>(p_Msg.part + 1);
     m_TheirBricks.insert(m_TheirBricks.end(), p_Msg.bricks.begin(), p_Msg.bricks.end());
     if (p_Msg.part + 1 < p_Msg.parts)
         return;
+    m_TheirNextPart = 0; // complete
     if (m_Host)
         m_Run = p_Msg.run;
     m_HaveTheirs = true;
@@ -219,35 +236,37 @@ void MissionSync::OnDigest(const MsgCatalogueDigest& p_Msg, double p_Now) {
 // Both games' switches are known: what this run does, and what the players should know about it.
 void MissionSync::Agree() {
     const auto Theirs = [this](CatalogueFlags p_Flag) { return (m_TheirFlags & p_Flag) != 0; };
-    const auto Only = [](bool p_Mine) { return std::string("only your ") + (p_Mine ? "game" : "partner's game") + " has it switched on"; };
+    const auto Only = [](bool p_Mine, const char* p_Switch) {
+        return std::string("only your ") + (p_Mine ? "game" : "partner's game") + " has it switched on ([sync] " + p_Switch + " in HitmanCoop.ini)";
+    };
     m_Full = m_Config.full && Theirs(CatalogueFlag_Full);
     m_Acts = m_Full && m_Config.acts && Theirs(CatalogueFlag_Acts);
     const bool s_Compare = m_Host ? Theirs(CatalogueFlag_Shadow) : m_Config.shadow;
     m_Active = m_Full || s_Compare;
 
-    bool s_Differ = false; // the two games' switches: a player expects what does not happen
     if (m_Full) {
-        s_Differ = m_Config.acts != Theirs(CatalogueFlag_Acts);
-        m_Status = s_Differ ? "on, but not for actions: " + Only(m_Config.acts) : "on";
+        m_SwitchesDiffer = m_Config.acts != Theirs(CatalogueFlag_Acts);
+        m_Status = m_SwitchesDiffer ? "on, but not for actions: " + Only(m_Config.acts, "acts") : "on";
     }
     else if (m_Config.full != Theirs(CatalogueFlag_Full)) {
-        s_Differ = true;
-        m_Status = "off: " + Only(m_Config.full);
+        m_SwitchesDiffer = true;
+        m_Status = "off: " + Only(m_Config.full, "full");
+    }
+    else if (m_Config.acts || Theirs(CatalogueFlag_Acts)) {
+        m_SwitchesDiffer = true;
+        m_Status = std::string("off") + (s_Compare ? ", values are compared" : "") + ": actions need the mission's values too ([sync] full in both games' HitmanCoop.ini)";
     }
     else if (s_Compare) {
         m_Status = "off, values are compared";
     }
     else if (m_Config.shadow) {
-        s_Differ = true;
+        m_SwitchesDiffer = true;
         m_Status = "off, values are not compared: your partner's game has that switched off";
     }
     if (!m_Status.empty())
         Log(LogLevel::Info, "mission sync is " + m_Status);
-    if (const std::string s_Line = "Mission sync is " + m_Status + "."; s_Differ && !Theirs(CatalogueFlag_Listener) && s_Line != m_Told) {
-        m_Told = s_Line;
-        if (m_Notify)
-            m_Notify(s_Line);
-    }
+    if (m_SwitchesDiffer && !m_Full) // on, it is said with what the comparison of the missions finds
+        Tell();
 
     if (m_Host && m_Active)
         m_Stream = std::make_unique<state::StateHost>();
@@ -257,9 +276,26 @@ void MissionSync::Agree() {
         ComputeSynced();
 }
 
+// Shows the player what this run does. Once: the same line is not repeated at every mission. The test bot has
+// every switch on and no mission of its own, which is no news to anyone.
+void MissionSync::Tell() {
+    const std::string s_Line = "Mission sync is " + Status() + ".";
+    if (s_Line == m_Told || (m_TheirFlags & CatalogueFlag_Listener))
+        return;
+    m_Told = s_Line;
+    if (m_Notify)
+        m_Notify(s_Line, Tone::Trouble);
+}
+
 std::string MissionSync::Status() const {
-    return m_Status + (m_LeftOut.empty() ? "" : ", " + m_LeftOut) +
-        (m_Contested ? ", " + std::to_string(m_Contested) + " values left as they are (the games disagree)" : "");
+    // What the switches allow is not what happens where the two games' missions differ.
+    std::string s_Status = m_Status;
+    if (m_Full && m_Share == Share::None)
+        s_Status = m_Acts ? "on for actions only" : "off";
+    else if (m_Full && m_Share == Share::Some)
+        s_Status = "partly " + m_Status;
+    return s_Status + (m_LeftOut.empty() ? "" : ", " + m_LeftOut) +
+        (m_Contested ? ", " + std::to_string(m_Contested) + " values still differ (the games disagree)" : "");
 }
 
 void MissionSync::Compare(size_t i, double p_Now) {
@@ -267,8 +303,7 @@ void MissionSync::Compare(size_t i, double p_Now) {
         m_DifferentSince[i] = -1.0;
     else if (m_DifferentSince[i] < 0.0)
         m_DifferentSince[i] = p_Now;
-    const bool s_Lasting = m_DifferentSince[i] >= 0.0 && p_Now - m_DifferentSince[i] >= m_Config.settle;
-    if (s_Lasting ? !m_Named[i] : m_Named[i] && m_DifferentSince[i] < 0.0)
+    if (Lasting(i, p_Now) ? !m_Named[i] : m_Named[i] && m_DifferentSince[i] < 0.0)
         Name(i, p_Now);
 }
 
@@ -296,7 +331,7 @@ void MissionSync::Name(size_t i, double p_Now) {
 // Guest: what changes here from now on may come from anything this game has sent.
 void MissionSync::NoteSent() {
     if (m_Guest)
-        m_Guest->Sent(m_GuestChanges());
+        m_Guest->Sent(m_GuestChanges().count);
 }
 
 void MissionSync::ReadValues(double p_Now) {
@@ -378,9 +413,7 @@ void MissionSync::ApplyPending(double p_Now) {
 void MissionSync::OnCheckpoint(const MsgMissionCheckpoint& p_Msg, double p_Now) {
     if (!m_Running || m_Host || !m_Guest || p_Msg.epoch != m_Epoch)
         return;
-    if (!m_Primed)
-        ReadValues(p_Now);
-    NoteSent();
+    ReadValues(p_Now); // what changed here since the last read is this game's own change
     m_Guest->OnCheckpoint({ p_Msg.guestApplied });
     m_Contested = m_Guest->ContestedCount();
     ApplyPending(p_Now);
@@ -391,14 +424,32 @@ void MissionSync::OnCheckpoint(const MsgMissionCheckpoint& p_Msg, double p_Now) 
 void MissionSync::AcknowledgeGuest() {
     if (m_World && m_World->CarryingOut())
         return;
-    const uint32_t s_All = m_GuestChanges();
-    m_GuestApplied = std::max(m_GuestApplied, m_WaitingActs.empty() ? s_All : std::min(s_All, m_WaitingActs.front().change - 1));
+    const uint32_t s_Done = m_GuestChanges().carriedOut;
+    m_GuestApplied = std::max(m_GuestApplied, m_WaitingActs.empty() ? s_Done : std::min(s_Done, m_WaitingActs.front().change - 1));
 }
 
 void MissionSync::OnRequest(const MsgMissionRequest& p_Msg, double p_Now) {
     if (!m_Running || !m_Host || !m_Acts || p_Msg.epoch != m_Epoch)
         return;
-    m_WaitingActs.push_back({ p_Msg.id, { p_Msg.key, p_Msg.pin, p_Msg.kind, p_Msg.bits }, p_Now, m_GuestChanges() });
+    // A guest has no more than that without an answer. One that asks for more gets none.
+    if (m_WaitingActs.size() >= m_Config.maxHeldActs)
+        return;
+    m_WaitingActs.push_back({ p_Msg.id, { p_Msg.key, p_Msg.pin, p_Msg.kind, p_Msg.bits }, p_Now, m_GuestChanges().count });
+}
+
+namespace {
+std::pair<ActVerdict, const char*> Answer(ActResult p_Result) {
+    switch (p_Result) {
+    case ActResult::Done: return { ActVerdict::Done, "done" };
+    case ActResult::AlreadySo: return { ActVerdict::AlreadySo, "nothing to do, it is so already" };
+    case ActResult::Later: return { ActVerdict::Busy, "refused, this game could not get to it" };
+    default: return { ActVerdict::Impossible, "refused, not possible here (any more)" };
+    }
+}
+}
+
+void MissionSync::Count(ActVerdict p_Verdict) {
+    ++(p_Verdict == ActVerdict::Done ? m_ActsAccepted : p_Verdict == ActVerdict::AlreadySo ? m_ActsAlreadySo : m_ActsRefused);
 }
 
 // Host: the guest's acts in the order they were done. One that cannot run yet holds back those after it.
@@ -410,25 +461,24 @@ void MissionSync::AnswerActs(const Send& p_Send, double p_Now) {
         if (s_Result == ActResult::Later && p_Now - s_Waiting.since < m_Config.actPatience)
             break;
         m_WaitingActs.pop_front();
-        const bool s_Done = s_Result == ActResult::Done;
         ++m_ActsAsked;
-        ++(s_Done ? m_ActsAccepted : m_ActsRefused);
-        s_Ran |= s_Done;
+        s_Ran |= s_Result == ActResult::Done;
+        const auto [s_Verdict, s_What] = Answer(s_Result);
+        Count(s_Verdict);
         char s_Line[160];
         std::snprintf(s_Line, sizeof(s_Line), "act %u, %016llx pin %08x: %s after %.1f s", s_Waiting.id, static_cast<unsigned long long>(s_Waiting.act.key), s_Waiting.act.pin,
-            s_Done ? "done" : s_Result == ActResult::Later ? "refused, this game could not get to it" : "refused, not possible here (any more)", p_Now - s_Waiting.since);
+            s_What, p_Now - s_Waiting.since);
         Log(LogLevel::Info, s_Line);
-        const auto s_Verdict = s_Done ? ActVerdict::Done : s_Result == ActResult::Later ? ActVerdict::Busy : ActVerdict::Impossible;
         p_Send(MsgType::MissionAnswer, Encode(MsgMissionAnswer { m_Epoch, s_Waiting.id, static_cast<uint8_t>(s_Verdict) }));
     }
     AcknowledgeGuest();
-    // What the acts changed goes out with the acknowledgement of them, not half a second after it.
+    // What the acts changed goes out with the acknowledgement of them, not at some read after it.
     if (s_Ran)
         ReadValues(p_Now);
 }
 
 void MissionSync::ResolveAct(const MissionAct& p_Act, ActVerdict p_Verdict) {
-    ++(p_Verdict == ActVerdict::Done ? m_ActsAccepted : m_ActsRefused);
+    Count(p_Verdict);
     if (m_World)
         m_World->ResolveAct(p_Act, p_Verdict);
 }
@@ -452,7 +502,7 @@ void MissionSync::SendActs(const Send& p_Send, double p_Now) {
     if (!m_SaidWaiting && !m_HeldActs.empty() && p_Now - m_HeldActs.begin()->second.since >= m_Config.sayWaitingAfter) {
         m_SaidWaiting = true;
         if (m_Notify)
-            m_Notify("Waiting for your partner's game...");
+            m_Notify("Waiting for your partner's game...", Tone::Info);
     }
 }
 
@@ -497,8 +547,8 @@ void MissionSync::OnState(const MsgMissionState& p_Msg, double p_Now) {
         return;
     m_ValuesReceived += p_Msg.values.size();
     // What this game holds first: a host value equal to it is then left alone, not applied again
-    // (applying fires the key's wiring).
-    if (m_Guest && !m_Primed)
+    // (applying fires the key's wiring), and a change since the last read is known as this game's own.
+    if (m_Guest)
         ReadValues(p_Now);
     state::StateMsg s_Known { {}, p_Msg.guestApplied, static_cast<state::StateMsg::Snapshot>(p_Msg.snapshot) };
     for (const auto& [s_Key, s_Value] : p_Msg.values) {
@@ -513,7 +563,6 @@ void MissionSync::OnState(const MsgMissionState& p_Msg, double p_Now) {
             Compare(s_It->second, p_Now);
     }
     if (m_Guest) {
-        NoteSent();
         m_Guest->OnState(s_Known);
         ApplyPending(p_Now);
     }
@@ -533,6 +582,7 @@ MissionSync::Summary MissionSync::Summarize(double p_Now) const {
     s.full = m_Full;
     s.actsAsked = m_ActsAsked;
     s.actsAccepted = m_ActsAccepted;
+    s.actsAlreadySo = m_ActsAlreadySo;
     s.actsRefused = m_ActsRefused;
     if (m_Guest) {
         s.applied = m_Applied;
@@ -545,7 +595,7 @@ MissionSync::Summary MissionSync::Summarize(double p_Now) const {
             ++s.keys;
             switch (m_Guest->Report(m_Entries[i].key)) {
             case state::StateGuest::Compare::Equal: ++s.equal; ++s.keysReceived; break;
-            case state::StateGuest::Compare::Different: ++s.different; ++s.keysReceived; break;
+            case state::StateGuest::Compare::Different: ++(Lasting(i, p_Now) ? s.different : s.settling); ++s.keysReceived; break;
             default: ++s.notReceived; break;
             }
         }
@@ -564,10 +614,8 @@ MissionSync::Summary MissionSync::Summarize(double p_Now) const {
         ++s.keysReceived;
         if (m_DifferentSince[i] < 0.0)
             ++s.equal;
-        else if (p_Now - m_DifferentSince[i] >= m_Config.settle)
-            ++s.different;
         else
-            ++s.settling;
+            ++(Lasting(i, p_Now) ? s.different : s.settling);
     }
     return s;
 }
@@ -593,10 +641,10 @@ void MissionSync::Report(double p_Now) {
     char s_Line[600];
     if (s.full) {
         std::snprintf(s_Line, sizeof(s_Line),
-            "mission sync: %zu keys in %zu of %zu bricks: %zu equal, %zu different, %zu not received; %llu applied, %llu refused, %llu repaired, %zu contested; acts %llu asked, %llu accepted, %llu refused%s",
-            s.keys, s.bricksSynced, s.bricksMine, s.equal, s.different, s.notReceived, static_cast<unsigned long long>(s.applied),
+            "mission sync: %zu keys in %zu of %zu bricks: %zu equal, %zu different, %zu changing, %zu not received; %llu applied, %llu refused, %llu repaired, %zu contested; acts %llu asked, %llu accepted, %llu so already, %llu refused%s",
+            s.keys, s.bricksSynced, s.bricksMine, s.equal, s.different, s.settling, s.notReceived, static_cast<unsigned long long>(s.applied),
             static_cast<unsigned long long>(s.refused), static_cast<unsigned long long>(s.repairs), s.contested, static_cast<unsigned long long>(s.actsAsked),
-            static_cast<unsigned long long>(s.actsAccepted), static_cast<unsigned long long>(s.actsRefused), MostRepaired().c_str());
+            static_cast<unsigned long long>(s.actsAccepted), static_cast<unsigned long long>(s.actsAlreadySo), static_cast<unsigned long long>(s.actsRefused), MostRepaired().c_str());
         Log(LogLevel::Info, s_Line);
         return;
     }

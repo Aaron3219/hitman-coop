@@ -931,7 +931,22 @@ two real games have not been seen with.
 **Known limit of acts, from main.** The host skips an action when everything it sets
 is already true there. With acts the guest is told so ("That didn't take"), and what
 else the action does (a sound, a door) does not happen in either game. Main skips it
-without a word.
+without a word. (Since protocol 53 it is its own answer, told as "That was already done".)
+
+**After a review of the branch (protocol 53, 2026-12-22, core and plugin tests only, not run in
+the game).** Each was shown by a failing test first, except the last two, which are the
+plugin's:
+- a value the guest's game kept from being set for a few seconds stayed wrong for the rest
+  of the run; contested keys are now tried again, ever more rarely;
+- a kill the host's game had not carried out yet was said to be applied, and the guest's own
+  value was taken back and set again (a takedown's too, whose outcome comes with its end);
+- the host's value replaced a change of the guest's that it had not read yet;
+- the values taken over from main were read every 0.5 s, main reads them every 0.1 s;
+- F2 said "on" with every part of the mission left out, and `acts` without `full` said nothing;
+- the host kept any number of requests and digest parts;
+- an input the game threw out was followed by the next way to set the value, over wiring that
+  may have run in part;
+- a milestone the host was too busy for was never asked for again.
 
 ### The session's route, played once alone (2026-12-22, with the test bot as the guest)
 
@@ -1012,7 +1027,8 @@ about 17,000 acts ends with exactly one verdict, one that says "done" ran on the
 once and before it runs at the guest, and a refused one ran nowhere (I2, I3, I9). Through
 real sessions over a simulated network it also runs 12 seeds with 20 % loss, reordering
 and a two-second cut while both games change values: every key ends equal, none
-contested, and nothing is applied that no change called for.
+contested, and nothing is applied that no change called for. A kill the host cannot carry
+out yet goes through real sessions too.
 
 ## What changed from the by-cause design
 

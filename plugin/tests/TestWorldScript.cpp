@@ -277,7 +277,7 @@ TEST(Script_ConversationStartsWithoutWaitingForNearbyPromptState) {
     CHECK(PrepareReplay(s_Sent.front(), s_Name, s_Target) == Replay::Input && s_Target == PinId("Start"));
     CHECK(PrepareReplay(s_Sent.front(), s_Name, s_Target) == Replay::Input);
     CommitReplay(s_Sent.front());
-    CHECK(PrepareReplay(s_Sent.front(), s_Name, s_Target) == Replay::Skip);
+    CHECK(PrepareReplay(s_Sent.front(), s_Name, s_Target) == Replay::Repeat);
     Clear();
 }
 
@@ -737,7 +737,7 @@ TEST(Script_GuestDefersOnlyMissionOutputsAndCanApplyTheApprovalOnce) {
         CHECK(!RequestAction(&a, PinId("Completed"), Value_None, 0));
         CommitReplay(s_Pending[0]);
     }
-    CHECK(PrepareReplay(s_Pending[0], s_Name, s_Pin) == Replay::Skip);
+    CHECK(PrepareReplay(s_Pending[0], s_Name, s_Pin) == Replay::Repeat);
     // An act the host has answered runs, however soon after the one before.
     CHECK(PrepareReplay(s_Pending[0], s_Name, s_Pin, true) == Replay::Output);
     EnableTalks(true, false);
@@ -781,7 +781,7 @@ TEST(Script_UnmanagedTalkToKeepsTheRequestLocalAndSharesTheFinishedConversation)
         CHECK(!BlocksReplay(&s_Conversation, s_Done.pin));
     }
     CommitReplay(s_Done);
-    CHECK(PrepareReplay(s_Done, s_Name, s_Target) == Replay::Skip);
+    CHECK(PrepareReplay(s_Done, s_Name, s_Target) == Replay::Repeat);
     Clear();
 }
 
@@ -807,7 +807,7 @@ TEST(Script_RejectedInputCanBeRetriedBeforeItIsCommitted) {
     }
     CHECK(PrepareReplay(s_Completed, s_Name, s_Target) == Replay::Input);
     CommitReplay(s_Completed);
-    CHECK(PrepareReplay(s_Completed, s_Name, s_Target) == Replay::Skip);
+    CHECK(PrepareReplay(s_Completed, s_Name, s_Target) == Replay::Repeat);
     Clear();
 }
 
@@ -859,7 +859,7 @@ TEST(Script_StoryDoesNotReturnToTheStaffAfterTheEscort) {
     CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Input && s_Target == PinId("SetTrue"));
     CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Input);
     CommitReplay(s_Flag);
-    CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Skip);
+    CHECK(PrepareReplay(s_Flag, s_Name, s_Target) == Replay::Repeat);
     Clear();
 }
 
@@ -885,9 +885,9 @@ TEST(Script_AMilestoneTheHostDidNotTakeIsToldWhenReachedAgain) {
 TEST(ActNotice_EveryReasonHasItsWords) {
     using coop::ActVerdict;
     std::set<std::string> s_Texts;
-    for (const auto v : { ActVerdict::Impossible, ActVerdict::Busy, ActVerdict::TooMany, ActVerdict::Ended })
+    for (const auto v : { ActVerdict::Impossible, ActVerdict::Busy, ActVerdict::AlreadySo, ActVerdict::TooMany, ActVerdict::Ended })
         s_Texts.insert(ActNotice(v));
-    CHECK(s_Texts.size() == 4 && !s_Texts.contains(""));
+    CHECK(s_Texts.size() == 5 && !s_Texts.contains(""));
 }
 
 // A partner's line ends in this game's scene too. Mission state hangs off line ends: in Dartmoor,
@@ -922,7 +922,7 @@ TEST(Script_ProgressHungOffAPartnersLineRunsInTheReceiversGame) {
     std::vector<Fired> s_Echo;
     CHECK_MSG(!Take(s_Echo), "what a partner's line set off in the receiver's game was told back to the partner");
     // The partner's own message for the flag it set is then the same flag.
-    CHECK(PrepareReplay({ 2, PinId("OnTrue") }, s_Name, s_Target) == Replay::Skip);
+    CHECK(PrepareReplay({ 2, PinId("OnTrue") }, s_Name, s_Target) == Replay::Repeat);
 
     // The line ended: the same line started by the receiver's own scene is the receiver's.
     CHECK(PeerVoiceOutput(&s_Line, PinId("OnStart")) == LineOutput::Ours);

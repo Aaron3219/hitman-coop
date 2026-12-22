@@ -130,6 +130,7 @@ public:
     void ApplyPeerAlerts(const std::vector<coop::NpcAlert>& p_Alerts) override;
     size_t m_PeerAlertCount = 0; // NPCs kept alert for the partner (test channel)
     void Notify(const std::string& p_Text) override;
+    void NotifyTrouble(const std::string& p_Text) override;
     void KnockOutNpc(uint64_t p_Id) override;
     void OnPeerChat(const std::string& p_Text, bool p_Quick) override;
     void OnPeerMark(uint64_t p_Id, const coop::Vec3& p_Pos, uint8_t p_Kind) override;
@@ -359,7 +360,13 @@ public:
     std::unordered_set<const void*> m_StreamedObjects;
     bool m_ActsNumbered = false;
     std::vector<coop::MissionAct> m_HeldActs;
-    double m_NextRefusalNotice = 0.0;
+    // Milestones reached here that the host could not take yet, and when to ask again. Kept as they were told:
+    // by then mission sync may have put the value back to the host's.
+    struct MilestoneToAsk {
+        WorldScript::Fired pin;
+        double at = 0.0;
+    };
+    std::unordered_map<uint64_t, MilestoneToAsk> m_MilestonesToAsk; // by key
     void ProposeAction(const WorldScript::Fired& p_Fired);
     double m_DoorsSearchAt = 0.0;
     void FindDoors();
@@ -745,7 +752,7 @@ public:
     enum class PinReplay {
         NotYet,   // not possible yet: to be tried again
         NotForUs, // nothing to do here: not shared, a repeat, or this game does it itself
-        AlreadySo, // an act's milestone this game has reached too
+        AlreadySo, // asked for, and all it does is so here already
         Refused,  // signalled, and the game threw it out
         Ran,
     };

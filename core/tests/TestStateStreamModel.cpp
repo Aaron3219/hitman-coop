@@ -26,7 +26,8 @@ using namespace coop::state;
 //   - an own change the host took is not rolled back;
 //   - the guest's belief of a key is what its game holds, also where the game ignores an apply;
 //   - a key is repaired at most three times for one host value before it has settled again, whatever
-//     takes it back, and is contested only after that many.
+//     takes it back, and is contested only after that many; then only after ever longer waits;
+//   - a key whose game takes applies again ends equal, contested or not.
 
 namespace {
 
@@ -56,9 +57,12 @@ struct Scenario {
 struct Model {
     const Scenario* scenario = nullptr;
     static constexpr int c_Settled = 2;
+    static constexpr int c_Retry = 3, c_RetryMax = 6;
     static Config GuestConfig() {
         Config c;
         c.settledCheckpoints = c_Settled;
+        c.contestedRetry = c_Retry;
+        c.contestedRetryMax = c_RetryMax;
         return c;
     }
     static Config HostConfig() {
@@ -88,6 +92,7 @@ struct Model {
     std::array<bool, c_Keys> wasDeaf{};
     std::array<int, c_Keys> spell{};             // repairs since it last settled
     std::array<int, c_Keys> equalRun{};          // checkpoints in a row it was equal at
+    std::array<int, c_Keys> sinceRepair{};       // checkpoints since its last repair
 
     std::string failure;
 
@@ -193,9 +198,14 @@ struct Model {
                 equalRun[k] = guestVal[k] == lastHost[k] ? std::min(equalRun[k] + 1, c_Settled) : 0;
                 if (equalRun[k] >= c_Settled)
                     spell[k] = 0;
-                spell[k] += guest.Repairs(k) - s_Repairs[k];
-                if (spell[k] > 3)
-                    Fail("key " + std::to_string(k) + " repaired " + std::to_string(spell[k]) + " times without settling");
+                sinceRepair[k] = std::min(sinceRepair[k] + 1, c_RetryMax);
+                if (guest.Repairs(k) == s_Repairs[k])
+                    continue;
+                spell[k] = std::min(spell[k] + 1, 6);
+                const int s_Least = spell[k] <= 3 ? 0 : spell[k] == 4 ? c_Retry : c_RetryMax;
+                if (sinceRepair[k] < s_Least)
+                    Fail("key " + std::to_string(k) + " repaired again after " + std::to_string(sinceRepair[k]) + " checkpoints, without settling");
+                sinceRepair[k] = 0;
             }
         }
         ApplyGuest();
@@ -300,6 +310,14 @@ struct Model {
             if (!guest.Contested(k) && !deaf[k] && guestVal[k] != hostVal[k])
                 Fail("I10: key " + std::to_string(k) + " still differs (" + std::to_string(guestVal[k]) + " here, "
                     + std::to_string(hostVal[k]) + " on the host) three checkpoints after play stopped");
+        for (int i = 0; i < 2 * c_RetryMax && failure.empty() && guest.ContestedCount(); ++i) {
+            HostTick();
+            while (!toGuest.empty())
+                DeliverToGuest();
+        }
+        for (int k = 0; k < c_Keys; ++k)
+            if (!deaf[k] && guestVal[k] != hostVal[k])
+                Fail("key " + std::to_string(k) + " is left different for good");
     }
 
     std::string Identity() const {
@@ -307,7 +325,7 @@ struct Model {
         for (int i = 0; i < c_Keys; ++i)
             k += std::to_string(hostVal[i]) + std::to_string(guestVal[i]) + "," + std::to_string(ownSeq[i]) + ","
                 + std::to_string(tookOwn[i]) + std::to_string(hostChangedSince[i]) + "," + std::to_string(std::min(timers[i], 4)) + ","
-                + std::to_string(lastHost[i]) + std::to_string(deaf[i]) + std::to_string(wasDeaf[i]) + std::to_string(spell[i]) + std::to_string(equalRun[i]) + ";";
+                + std::to_string(lastHost[i]) + std::to_string(deaf[i]) + std::to_string(wasDeaf[i]) + std::to_string(spell[i]) + std::to_string(equalRun[i]) + std::to_string(sinceRepair[i]) + ";";
         for (const auto& m : toGuest) {
             if (const auto* s = std::get_if<StateMsg>(&m.msg))
                 k += "s" + std::to_string(s->values[0].first) + ":" + std::to_string(s->values[0].second.i) + ":" + std::to_string(s->guestApplied);

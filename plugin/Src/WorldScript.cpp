@@ -902,7 +902,7 @@ WorldScript::Replay WorldScript::PrepareReplay(const Fired& p_Fired, std::string
             const auto& s_Recent = s_Seen->second;
             if (s_Recent.applied && s_Recent.kind == p_Fired.kind && s_Recent.bits == p_Fired.bits &&
                 (PlaysOnce(s_Entry.source) || s_Now - s_Recent.applied < DuplicateWindow(s_Entry.source)))
-                return Replay::Skip;
+                return Replay::Repeat;
         }
     }
 

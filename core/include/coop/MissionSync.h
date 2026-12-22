@@ -38,10 +38,10 @@ public:
         bool acts = false;            // and the guest's acts go as requests the host answers (needs full)
         bool shadow = false;          // guest: ask the host for its values
         double actPatience = 10.0;    // an act the host's game cannot run yet is refused after this long
-        size_t maxHeldActs = 8;       // guest: acts without an answer at once
+        size_t maxHeldActs = 8;       // acts without an answer at once: the guest asks no more, the host keeps no more
         double sayWaitingAfter = 1.5; // the player hears that an act waits for the partner's game
         bool listener = false;        // the test bot: as the guest without a catalogue, takes every brick
-        double readInterval = 0.5;    // how often each game reads its values
+        double readInterval = 0.1;    // how often each game reads its values (as often as main's sharing does)
         double reportInterval = 10.0; // how often the guest logs its comparison
         double settle = 2.0;          // a difference counts once it has lasted this long
         size_t maxPendingReliable = 256; // the snapshot waits while the connection has this many queued
@@ -51,12 +51,16 @@ public:
     using Send = std::function<void(MsgType, std::vector<uint8_t>)>;
     using LogFn = std::function<void(LogLevel, const std::string&)>;
 
-    using NotifyFn = std::function<void(const std::string&)>;
-    // How many messages that can change the mission (ChangesMission) the guest has sent so far (in the
-    // guest's game), or have been taken from it (in the host's). Acts are among them.
-    using GuestChangesFn = std::function<uint32_t()>;
+    // Shows the player a line. Trouble: something they expect does not happen.
+    enum class Tone : uint8_t { Info, Trouble };
+    using NotifyFn = std::function<void(const std::string&, Tone)>;
+    // The guest's messages that can change the mission (ChangesMission), acts among them.
+    struct GuestChanges {
+        uint32_t count = 0;      // sent so far (in the guest's game), or taken from it (in the host's)
+        uint32_t carriedOut = 0; // host: all up to this one are done, or never will be (a kill can wait for its NPC)
+    };
+    using GuestChangesFn = std::function<GuestChanges()>;
 
-    // p_Notify shows the player a line.
     MissionSync(IMissionWorld* p_World, Config p_Config, GuestChangesFn p_GuestChanges, LogFn p_Log, NotifyFn p_Notify = {}) :
         m_World(p_World), m_Config(p_Config), m_GuestChanges(std::move(p_GuestChanges)), m_Log(std::move(p_Log)), m_Notify(std::move(p_Notify)) {}
 
@@ -92,7 +96,7 @@ public:
         bool full = false;            // applying, not only comparing
         uint64_t applied = 0, refused = 0, repairs = 0;
         size_t contested = 0;
-        uint64_t actsAsked = 0, actsAccepted = 0, actsRefused = 0; // guest: its own; host: the guest's
+        uint64_t actsAsked = 0, actsAccepted = 0, actsAlreadySo = 0, actsRefused = 0; // guest: its own; host: the guest's
     };
     Summary Summarize(double p_Now) const;
     // Every compared key: key, brick, kind, this game's value, the host's, and how long it differed.
@@ -102,6 +106,7 @@ private:
     bool LoadCatalogue();
     void Forget(bool p_Tell);
     void Agree();
+    void Tell();
     void SendDigest(const Send& p_Send);
     void ReadValues(double p_Now);
     void HostSend(const Send& p_Send, size_t p_PendingReliable, double p_Now);
@@ -109,6 +114,7 @@ private:
     void TellWorld();
     void SendActs(const Send& p_Send, double p_Now);
     void ResolveAct(const MissionAct& p_Act, ActVerdict p_Verdict);
+    void Count(ActVerdict p_Verdict);
     void AnswerActs(const Send& p_Send, double p_Now);
     void AcknowledgeGuest();
     void NoteSent();
@@ -117,6 +123,8 @@ private:
     bool Synced(size_t p_Entry) const { return m_BrickSynced[m_Entries[p_Entry].brick]; }
     void ComputeSynced();
     void Compare(size_t p_Entry, double p_Now);
+    // Different for long enough to be more than a change on its way.
+    bool Lasting(size_t p_Entry, double p_Now) const { return m_DifferentSince[p_Entry] >= 0.0 && p_Now - m_DifferentSince[p_Entry] >= m_Config.settle; }
     void Name(size_t p_Entry, double p_Now);
     void Log(LogLevel p_Level, const std::string& p_Text) const { if (m_Log) m_Log(p_Level, p_Text); }
 
@@ -134,8 +142,10 @@ private:
     bool m_Active = false;  // both digests are known, and values are to be read and sent or compared
     bool m_Full = false;
     bool m_Acts = false;
+    bool m_SwitchesDiffer = false; // a player expects what does not happen
     std::string m_Status;
     std::string m_LeftOut; // the bricks the two games do not share, in words; empty if there are none
+    enum class Share : uint8_t { All, Some, None } m_Share = Share::All; // of this game's values, how many are synced
     bool m_WorldTold = false;
 
     // This game's catalogue and values, in its order.
@@ -150,6 +160,7 @@ private:
     bool m_HaveTheirs = false;
     uint8_t m_TheirFlags = 0;
     std::vector<catalogue::BrickDigest> m_TheirBricks;
+    uint8_t m_TheirNextPart = 0; // of their digest
     // Host: digests that arrived before this game's sync run started (the guest counted itself in
     // sync a moment earlier); handled when the run of their epoch starts.
     std::vector<MsgCatalogueDigest> m_Early;
@@ -187,7 +198,7 @@ private:
     std::map<uint32_t, HeldAct> m_HeldActs; // by id
     uint32_t m_LastAct = 0;
     bool m_SaidWaiting = false;
-    uint64_t m_ActsAsked = 0, m_ActsAccepted = 0, m_ActsRefused = 0;
+    uint64_t m_ActsAsked = 0, m_ActsAccepted = 0, m_ActsAlreadySo = 0, m_ActsRefused = 0;
     std::vector<state::Value> m_Prev;
     bool m_Primed = false;
     uint64_t m_Applied = 0;

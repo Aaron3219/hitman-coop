@@ -14,11 +14,12 @@ struct MissionAct {
     uint32_t bits = 0;
 };
 
-// How an act of the guest's ended. The host answers with one of the first three.
+// How an act of the guest's ended. The host answers with one of the first four.
 enum class ActVerdict : uint8_t {
     Done,       // it ran in the host's game: its output runs here too
     Impossible, // it could not happen in the host's game (any more)
     Busy,       // the host's game could not get to it in time
+    AlreadySo,  // everything it does is so in the host's game already: it runs in neither
     TooMany,    // the host was not asked: too many still wait for an answer
     Ended,      // the two games were no longer together before an answer came
 };

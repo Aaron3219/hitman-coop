@@ -3600,6 +3600,99 @@ TEST(Session_MissionSyncConvergesOverALossyNetwork) {
     CHECK(totalApplied > 100 && totalRepairs > 0 && dropped > 0);
 }
 
+// The guest's 47 kills someone, and its script notes it at once. The host's copy can take a while to be put
+// down (not activated yet): until then what the guest's game noted stands. It does not wait for ever.
+TEST(Session_AKillNotCarriedOutYetIsNotSaidToBeApplied) {
+    for (const bool s_EverActive : { true, false }) {
+        Duo d(4242);
+        SameMission hostMission, clientMission;
+        MissionSync::Config full;
+        full.full = true;
+        d.host.SetMissionWorld(&hostMission, full);
+        d.client.SetMissionWorld(&clientMission, full);
+        d.HostLoads(c_Miami, 4);
+        d.Start();
+        d.ClientLoads(c_Miami, 4, 0.3f);
+        REQUIRE(d.StepUntilSynced(5.0));
+        d.Step(3.0);
+        constexpr uint64_t c_Npc = 0x1002;
+        const auto s_Dead = state::Value::Bool(true); // key 0, false until then
+        REQUIRE(clientMission.values[0] == state::Value::Bool(false));
+        d.hostWorld.notActive.insert(c_Npc);
+        d.clientWorld.npcs[c_Npc].flags &= ~NpcFlag_Alive;
+        clientMission.values[0] = s_Dead;
+        for (int i = 0; i < 12; ++i) {
+            d.Step(0.5);
+            CHECK_MSG(clientMission.values[0] == s_Dead, "taken back %.1f s after the kill", 0.5 * (i + 1));
+        }
+        REQUIRE(d.hostWorld.deathOutcomes[c_Npc] > 0); // it was asked for, and is still open
+        if (s_EverActive) {
+            d.hostWorld.notActive.clear();
+            d.onStep = [&](double) {
+                if (!d.hostWorld.npcs[c_Npc].Alive())
+                    hostMission.values[0] = s_Dead;
+            };
+            d.Step(4.0);
+            CHECK(clientMission.values[0] == s_Dead && d.client.Mission()->Summarize(d.t).applied == 0);
+        }
+        else {
+            d.Step(10.0);
+            CHECK(clientMission.values[0] == state::Value::Bool(false));
+        }
+    }
+}
+
+// A takedown tells its outcome with the end of the pair, not with a message of its own, and the guest's script
+// can note the death while the move still holds the body. The host's game may be slow to follow here too.
+TEST(Session_ATakedownsDeathIsKeptUntilTheHostHasCarriedItOut) {
+    for (const bool s_HostActive : { true, false })
+        for (const bool s_NotedAtDeath : { true, false })
+            for (int s_Phase = 0; s_Phase < 10; ++s_Phase) { // against the checkpoints' half second
+                Duo d(4242);
+                SameMission hostMission, clientMission;
+                MissionSync::Config full;
+                full.full = true;
+                d.host.SetMissionWorld(&hostMission, full);
+                d.client.SetMissionWorld(&clientMission, full);
+                d.HostLoads(c_Miami, 1);
+                d.Start();
+                d.ClientLoads(c_Miami, 1, 0.f);
+                REQUIRE(d.StepUntilSynced(5.0));
+                d.Step(3.0 + 0.05 * s_Phase, false);
+                constexpr uint64_t c_Npc = 0x1000;
+                const auto s_Dead = state::Value::Bool(true); // key 0, false until then
+                if (!s_HostActive)
+                    d.hostWorld.notActive.insert(c_Npc);
+                bool s_Noted = false, s_TakenBack = false;
+                d.onStep = [&](double) {
+                    if (!d.hostWorld.npcs[c_Npc].Alive())
+                        hostMission.values[0] = s_Dead;
+                    s_TakenBack |= s_Noted && clientMission.values[0] != s_Dead;
+                };
+                const auto Note = [&] { clientMission.values[0] = s_Dead; s_Noted = true; };
+
+                d.clientWorld.pose.rotations.resize(2);
+                d.clientWorld.victim = { c_Npc, d.clientWorld.npcs[c_Npc].xf, { std::vector<Quat>(24), {}, {} }, NpcFlag_Alive };
+                d.clientWorld.victimTakedown = true;
+                d.Step(1.0, false);
+                d.clientWorld.npcs[c_Npc].flags = 0;
+                d.clientWorld.victim.flags = 0;
+                if (s_NotedAtDeath)
+                    Note();
+                d.Step(1.0, false);
+                d.clientWorld.victim = {};
+                if (!s_NotedAtDeath)
+                    Note();
+                d.Step(6.0, false);
+                if (!s_HostActive) {
+                    d.hostWorld.notActive.clear();
+                    d.Step(3.0, false);
+                }
+                CHECK(!d.hostWorld.npcs[c_Npc].Alive() && clientMission.values[0] == s_Dead);
+                CHECK_MSG(!s_TakenBack, "host's NPC active %d, noted at the %s, phase %d: taken back", s_HostActive, s_NotedAtDeath ? "death" : "end", s_Phase);
+            }
+}
+
 // The apply test's replay (docs/sync-design.md): the test bot, as the host, plays a recording of a
 // mission into a guest that loaded the same mission fresh. Over a lossy network the guest ends with
 // the recording's last values, applying about one value per recorded change.

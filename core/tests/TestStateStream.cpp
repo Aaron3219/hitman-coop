@@ -223,6 +223,77 @@ TEST(StateGuest_AKeyStillDifferentAfterThreeRepairsIsContested) {
     CHECK(!g.Contested(1));
 }
 
+// A story value usually changes once on the host. Whatever kept this game from taking it (a scene of its
+// own, a machine disabled for a moment) may be over later, so a contested key is tried again, ever more rarely.
+TEST(StateGuest_AContestedKeyIsTriedAgainLater) {
+    state::StateGuest g;
+    g.OnState(One(1, Value::Int(1), 0));
+    g.TakeApplies();
+    g.Local(1, Value::Int(0)); // this game does not take it
+    std::vector<int> s_At;     // the checkpoints it was tried at
+    for (int c = 1; c <= 600; ++c) {
+        g.OnCheckpoint({ 0 });
+        if (AppliedTo(g.TakeApplies(), 1)) {
+            s_At.push_back(c);
+            g.Local(1, Value::Int(0));
+        }
+    }
+    REQUIRE(s_At.size() >= 7);
+    CHECK(s_At[2] <= 6 && g.Contested(1));
+    for (size_t i = 3; i < s_At.size(); ++i) {
+        CHECK_MSG(s_At[i] - s_At[i - 1] >= 20 && s_At[i] - s_At[i - 1] <= 123, "tried at %d, then at %d", s_At[i - 1], s_At[i]);
+        CHECK(i < 5 || s_At[i] - s_At[i - 1] >= s_At[i - 1] - s_At[i - 2]);
+    }
+
+    // The cause is gone: the next try holds, and once it has stayed so the dispute is over.
+    for (int c = 0; c < 125 && g.Report(1) != state::StateGuest::Compare::Equal; ++c) {
+        g.OnCheckpoint({ 0 });
+        for (const auto& [k, v] : g.TakeApplies())
+            g.Local(k, v);
+    }
+    CHECK(g.Report(1) == state::StateGuest::Compare::Equal);
+    for (int c = 0; c < 20; ++c)
+        g.OnCheckpoint({ 0 });
+    CHECK(!g.Contested(1) && g.TakeApplies().empty());
+}
+
+// The late tries keep to the rule of the others: not over what the host has not caught up with.
+TEST(StateGuest_AContestedKeyIsNotTriedOverAChangeOnItsWay) {
+    state::StateGuest g;
+    g.OnState(One(1, Value::Int(1), 0));
+    g.TakeApplies();
+    g.Local(1, Value::Int(0));
+    while (!g.Contested(1)) {
+        g.OnCheckpoint({ 0 });
+        if (!g.TakeApplies().empty())
+            g.Local(1, Value::Int(0));
+    }
+    g.Sent(1);
+    g.Local(1, Value::Int(2));
+    for (int c = 0; c < 100; ++c)
+        g.OnCheckpoint({ 0 });
+    CHECK(g.TakeApplies().empty());
+    g.OnCheckpoint({ 1 });
+    CHECK(AppliedTo(g.TakeApplies(), 1)->i == 1);
+}
+
+// A key left different by an earlier change of this game's waits like one just changed: what is on its
+// way to the host may be about it.
+TEST(StateGuest_AKeyStillDifferentFromAnEarlierChangeWaitsToo) {
+    state::StateGuest g;
+    g.Local(1, Value::Int(0));
+    g.OnState(One(1, Value::Int(0), 0));
+    g.Sent(1);
+    g.Local(1, Value::Int(1));
+    g.OnCheckpoint({ 1 }); // applied there, without this change: different, and repaired at the next
+    CHECK(g.TakeApplies().empty());
+    g.Sent(2);
+    g.OnState(One(1, Value::Int(2), 1));
+    CHECK(g.TakeApplies().empty());
+    g.OnCheckpoint({ 2 });
+    CHECK(AppliedTo(g.TakeApplies(), 1)->i == 2);
+}
+
 TEST(StateGuest_ASnapshotIsAppliedUnderTheSameRule) {
     state::StateGuest g;
     g.Local(1, Value::Int(0));

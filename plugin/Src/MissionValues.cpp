@@ -151,8 +151,8 @@ MissionValues::Machines MissionValues::ResolveMachines(std::vector<Holder>& p_Ho
             const uint8_t* s_At = s_Interface ? s_Interface + s_Layout->current : nullptr;
             uint8_t s_Now = 0;
             if (!s_Interface || NativeTypeName(s_State) != "ZStateEntity" || PropertyAddress(s_State, "m_bIsCurrent") != s_At || !ProbeBytes(s_At, &s_Now, 1)) {
-                CoopLog::Warn("catalog", "state machine " + std::to_string(h.key) + ": state " + std::to_string(i) + " of " +
-                    std::to_string(s_List->size()) + (s_Interface ? " is a " + NativeTypeName(s_State) : " is not set"));
+                CoopLog::Fmt(coop::LogLevel::Warn, "catalog", "state machine %016llx: state %zu of %zu %s", static_cast<unsigned long long>(h.key), i,
+                    static_cast<size_t>(s_List->size()), s_Interface ? ("is a " + NativeTypeName(s_State)).c_str() : "is not set");
                 s_Whole = false;
                 continue;
             }
@@ -234,8 +234,8 @@ coop::ApplyOutcome MissionValues::Apply(size_t p_Entry, const coop::state::Value
     if (!s_Before)
         return ApplyOutcome::Gone;
     p_ReadBack = *s_Before;
-    // Signalling a value it holds would run its wiring again. The guest's own view is up to half a
-    // second old, and a value applied just before may have set this one.
+    // Signalling a value it holds would run its wiring again, and one applied just before may have set
+    // this one.
     if (*s_Before == p_Value)
         return ApplyOutcome::Already;
 
@@ -248,31 +248,29 @@ coop::ApplyOutcome MissionValues::Apply(size_t p_Entry, const coop::state::Value
     using How = CatalogueRules::ApplyStep::How;
     const BlackBox::Guarded s_Guarded("applying the host's mission value");
     const WorldScript::ReplayScope s_Scope;
-    const char* s_Way = nullptr;
-    for (const auto& s_Step : CatalogueRules::ApplyPlan(s_Slot.rule, s_Machine || p_Value.i != 0)) {
-        bool s_Took = false;
-        if (s_Step.how == How::Pin) {
-            s_Took = SignalMissionPin(s_Target, WorldScript::PinId(s_Step.pin), {}, true);
+    const auto s_Plan = CatalogueRules::ApplyPlan(s_Slot.rule, s_Machine || p_Value.i != 0);
+    const auto* s_Took = CatalogueRules::FirstThatTakes(s_Plan, [&](const CatalogueRules::ApplyStep& p_Step) {
+        using CatalogueRules::StepResult;
+        if (p_Step.how == How::Field) {
+            uint8_t s_Raw[4] {};
+            const int32_t v = static_cast<int32_t>(p_Value.i);
+            std::memcpy(s_Raw, &v, 4); // little endian: a bool is its first byte
+            return PokeBytes(const_cast<uint8_t*>(s_Slot.at), s_Raw, s_Slot.kind == coop::state::Value::Kind::Bool ? 1 : 4) ? StepResult::Took : StepResult::Stop;
         }
-        else if (s_Step.how == How::PinWithValue) {
-            ZObjectRef s_Data;
+        ZObjectRef s_Data;
+        if (p_Step.how == How::PinWithValue) {
             if (s_Slot.kind == coop::state::Value::Kind::Int)
                 s_Data.Replace(static_cast<int32>(p_Value.i));
             else
                 s_Data.Replace(p_Value.i != 0);
-            s_Took = SignalMissionPin(s_Target, WorldScript::PinId(s_Step.pin), s_Data, true);
         }
-        else {
-            uint8_t s_Raw[4] {};
-            const int32_t v = static_cast<int32_t>(p_Value.i);
-            std::memcpy(s_Raw, &v, 4); // little endian: a bool is its first byte
-            s_Took = PokeBytes(const_cast<uint8_t*>(s_Slot.at), s_Raw, s_Slot.kind == coop::state::Value::Kind::Bool ? 1 : 4);
+        switch (TrySignalMissionPin(s_Target, WorldScript::PinId(p_Step.pin), s_Data, true)) {
+        case PinSignal::Ran: return StepResult::Took;
+        case PinSignal::NoInput: return StepResult::NotThere;
+        default: return StepResult::Stop;
         }
-        if (s_Took) {
-            s_Way = s_Step.how == How::Field ? "field" : s_Step.pin;
-            break;
-        }
-    }
+    });
+    const char* s_Way = !s_Took ? nullptr : s_Took->how == How::Field ? "field" : s_Took->pin;
     ++m_ApplyCounts[s_Slot.type][s_Way ? s_Way : "refused"];
     if (const auto s_After = ReadSlot(s_Slot))
         p_ReadBack = *s_After;

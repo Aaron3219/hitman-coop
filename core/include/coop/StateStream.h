@@ -15,7 +15,8 @@ namespace coop::state {
 // guest applies it at once to a key its own game has left alone; one that changed here (a timer, the
 // wiring of an action) takes the host's value only once the host has applied every message the guest
 // has sent, since any of them may be the cause or change the key again on the host (client-side
-// prediction). Keys that drift apart without a change on the host are repaired. Nothing here knows
+// prediction). Keys that drift apart without a change on the host are repaired: soon at first, and
+// ever more rarely where this game keeps taking them back. Nothing here knows
 // the game or the network: MissionSync feeds it and sends what it returns.
 //
 // Tested on its own, and exhaustively against two simulated games (core/tests/TestStateStream*.cpp).
@@ -33,7 +34,9 @@ struct Value {
 
 struct Config {
     double checkpointInterval = 0.5; // how often the host sends a checkpoint
-    int repairsBeforeContested = 3;  // a key still different after this many repairs is left alone
+    int repairsBeforeContested = 3;  // a key still different after this many repairs is contested
+    int contestedRetry = 20;         // a contested key is tried again after this many checkpoints,
+    int contestedRetryMax = 120;     // then after twice as many each time, up to this many
     int settledCheckpoints = 20;     // equal at this many checkpoints in a row: its repairs are forgotten
     size_t valuesPerMsg = 80;        // a message holds at most this many values
 };
@@ -136,6 +139,8 @@ private:
         int repairs = 0;       // since it last settled
         int settled = 0;       // checkpoints in a row it has been equal at, while it has repairs
         bool contested = false;
+        int retryWait = 0;     // contested: checkpoints between two tries,
+        int retryIn = 0;       // and how many are left until the next
         int repairsAll = 0;    // in this sync run
     };
 
@@ -143,6 +148,8 @@ private:
     // The host has applied everything this game has sent.
     bool CaughtUp(uint64_t p_Applied) const { return p_Applied >= m_Sent; }
     void Apply(Key p_Key, Entry& e);
+    void Repair(Key p_Key, Entry& e);
+    static void Settle(Entry& e);
     void TakeHostValue(Key p_Key, Entry& e, Value p_Value, uint64_t p_Applied);
     void Acknowledged(uint64_t p_GuestApplied);
 

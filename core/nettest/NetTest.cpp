@@ -377,7 +377,7 @@ struct BotActs final : IMissionWorld {
         held.clear();
     }
     void ResolveAct(const MissionAct& p_Act, ActVerdict p_Verdict) override {
-        constexpr const char* c_What[] = { "the host accepted it", "the host refused it (not possible there)", "the host refused it (busy)", "not sent, too many wait for an answer",
+        constexpr const char* c_What[] = { "the host accepted it", "the host refused it (not possible there)", "the host refused it (busy)", "it is so there already", "not sent, too many wait for an answer",
             "the run ended before an answer" };
         std::printf("Act %016llx pin %u: %s.\n", static_cast<unsigned long long>(p_Act.key), p_Act.pin, c_What[static_cast<size_t>(p_Verdict)]);
         std::fflush(stdout);

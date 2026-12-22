@@ -376,6 +376,7 @@ void SdkWorld::LetGoOfScene() {
     m_StreamedObjects.clear();
     m_ActsNumbered = false;
     m_HeldActs.clear();
+    m_MilestonesToAsk.clear();
     m_DoorsSearchAt = 0.0;
     m_PuppetFailed = false;
     m_PuppetRequestStart = -1.0;
@@ -9649,6 +9650,10 @@ void SdkWorld::Notify(const std::string& p_Text) {
     NotifyAs(s_Trouble ? ToastKind::Warning : ToastKind::Info, p_Text);
 }
 
+void SdkWorld::NotifyTrouble(const std::string& p_Text) {
+    NotifyAs(ToastKind::Warning, p_Text);
+}
+
 void SdkWorld::NotifyAs(ToastKind p_Kind, const std::string& p_Text) {
     Logger::Info("[HitmanCoop] {}", p_Text);
 
@@ -10879,6 +10884,14 @@ void SdkWorld::UpdateScriptSync() {
     if (s_Have && WorldScript::Shared() && m_Now >= m_NextMissionFlagScan) {
         m_NextMissionFlagScan = m_Now + 0.1;
 
+        if (m_PresenceSynced && !m_WorldHost)
+            std::erase_if(m_MilestonesToAsk, [&](const auto& p_Milestone) {
+                if (m_Now < p_Milestone.second.at)
+                    return false;
+                ProposeAction(p_Milestone.second.pin);
+                return true;
+            });
+
         for (auto& s_Flag : m_MissionFlags) {
             if (s_Flag.key && m_PresenceSynced && s_Flag.kind != WorldScript::Source::ProgressFlag)
                 continue;
@@ -11173,15 +11186,16 @@ SdkWorld::PinReplay SdkWorld::ApplyPeerScriptPin(const WorldScript::Fired& p_Pin
     if (s_Asked && s_Output && std::ranges::all_of(s_Output->effects, [](const auto& e) {
             return ReadScriptBool(e.first, e.second ? "m_bIsCurrent" : "m_bValue").value_or(false);
         }))
-        return PinReplay::NotForUs;
+        return PinReplay::AlreadySo;
 
     std::string s_Name;
     uint32_t s_TargetPin = 0;
     auto s_Replay = WorldScript::PrepareReplay(p_Pin, s_Name, s_TargetPin, p_From == PinFrom::Answer);
-    if (s_Replay == WorldScript::Replay::Skip) {
+    if (s_Replay == WorldScript::Replay::Skip || s_Replay == WorldScript::Replay::Repeat) {
         s_VoiceLog("skipped: not shared here, or this game already played it in the last 1.5 s");
         RememberScriptPin(p_Pin);
-        return PinReplay::NotForUs;
+        // Both players did the same at the same moment, and not all it does may show yet.
+        return p_From == PinFrom::Act && s_Replay == WorldScript::Replay::Repeat ? PinReplay::AlreadySo : PinReplay::NotForUs;
     }
 
     if (s_Replay == WorldScript::Replay::Missing) {
@@ -11975,7 +11989,7 @@ coop::ActResult SdkWorld::PerformAct(const coop::MissionAct& p_Act) {
         return coop::ActResult::Later;
     switch (ApplyPeerScriptPin(s_Pin, PinFrom::Act)) {
     case PinReplay::NotYet: return coop::ActResult::Later;
-    case PinReplay::AlreadySo:
+    case PinReplay::AlreadySo: return coop::ActResult::AlreadySo;
     case PinReplay::Ran: return coop::ActResult::Done;
     default: return coop::ActResult::Impossible;
     }
@@ -11985,19 +11999,27 @@ void SdkWorld::ResolveAct(const coop::MissionAct& p_Act, coop::ActVerdict p_Verd
     if (!m_InScene)
         return;
     const WorldScript::Fired s_Pin { p_Act.key, p_Act.pin, static_cast<WorldScript::ValueKind>(p_Act.kind), p_Act.bits };
+    // A milestone is not held: it happened here already, whatever the host says.
+    const bool s_Milestone = m_SharedFlags.contains(s_Pin.key);
     if (p_Verdict != coop::ActVerdict::Done) {
-        CoopLog::Fmt(coop::LogLevel::Info, "script", "our %s of %016llx did not happen: %s", WorldScript::PinName(s_Pin.pin).c_str(),
-            static_cast<unsigned long long>(s_Pin.key), ActNotice(p_Verdict));
-        // A milestone counts as reached here already: reached again, it is asked for again.
+        CoopLog::Fmt(coop::LogLevel::Info, "script", "our %s of %016llx %s: %s", WorldScript::PinName(s_Pin.pin).c_str(),
+            static_cast<unsigned long long>(s_Pin.key), s_Milestone ? "was not taken by the host" : "did not run", ActNotice(p_Verdict));
+        // Done or reached again, it is no repeat and is asked for again.
         WorldScript::Undone(s_Pin);
-        if (m_Now >= m_NextRefusalNotice) {
-            m_NextRefusalNotice = m_Now + 5.0;
-            Notify(std::string("That didn't take: ") + ActNotice(p_Verdict) + ".");
+        if (s_Milestone) {
+            // The host could not take it yet, rather than would not. It happened, and may not happen again.
+            if (p_Verdict == coop::ActVerdict::Busy || p_Verdict == coop::ActVerdict::TooMany || p_Verdict == coop::ActVerdict::Ended)
+                m_MilestonesToAsk[s_Pin.key] = { s_Pin, m_Now + 5.0 };
+        }
+        else if (p_Verdict == coop::ActVerdict::AlreadySo) {
+            Notify("That was already done.");
+        }
+        else {
+            NotifyTrouble(std::string("That didn't take: ") + ActNotice(p_Verdict) + ".");
         }
         return;
     }
-    // A milestone happened here already.
-    if (m_SharedFlags.contains(s_Pin.key))
+    if (s_Milestone)
         return;
     if (!Settled(ApplyPeerScriptPin(s_Pin, PinFrom::Answer), PinFrom::Answer)) {
         PendingMissionAction s_Action;

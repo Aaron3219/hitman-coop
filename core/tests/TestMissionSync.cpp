@@ -79,7 +79,7 @@ struct FakeMission final : IMissionWorld {
     std::vector<std::pair<MissionAct, ActVerdict>> answers;
     std::vector<uint64_t> performed;
     int readAtAct = 0; // how often the values had been read when the last act ran
-    std::set<uint64_t> impossible;
+    std::set<uint64_t> impossible, alreadySo;
     bool busy = false;                       // host: something before the act is not done
     std::map<uint64_t, uint64_t> actWrites;  // act key -> the value its output writes
     std::vector<bool> taken;
@@ -98,6 +98,8 @@ struct FakeMission final : IMissionWorld {
             return ActResult::Later;
         if (impossible.contains(p_Act.key))
             return ActResult::Impossible;
+        if (alreadySo.contains(p_Act.key))
+            return ActResult::AlreadySo;
         performed.push_back(p_Act.key);
         readAtAct = read;
         if (const auto s_It = actWrites.find(p_Act.key); s_It != actWrites.end())
@@ -126,12 +128,15 @@ struct Pair {
     double t = 0.0;
     std::vector<std::string> guestLog, hostLog;
     std::vector<std::string> guestTold, hostTold; // what each player was shown
+    int guestTrouble = 0;                         // and how much of the guest's was trouble
     size_t pending = 0; // the host connection's queued reliable messages, as the test says
     uint32_t sent = 0, taken = 0; // the guest's messages that can change the mission (Connection counts them)
 
     explicit Pair(MissionSync::Config p_Guest = Shadow(), MissionSync::Config p_Host = {}) :
-        host(&hostWorld, p_Host, [this] { return taken; }, [this](LogLevel, const std::string& l) { hostLog.push_back(l); }, [this](const std::string& l) { hostTold.push_back(l); }),
-        guest(&guestWorld, p_Guest, [this] { return sent; }, [this](LogLevel, const std::string& l) { guestLog.push_back(l); }, [this](const std::string& l) { guestTold.push_back(l); }) {}
+        host(&hostWorld, p_Host, [this] { return MissionSync::GuestChanges { taken, taken }; }, [this](LogLevel, const std::string& l) { hostLog.push_back(l); },
+            [this](const std::string& l, MissionSync::Tone) { hostTold.push_back(l); }),
+        guest(&guestWorld, p_Guest, [this] { return MissionSync::GuestChanges { sent, 0 }; }, [this](LogLevel, const std::string& l) { guestLog.push_back(l); },
+            [this](const std::string& l, MissionSync::Tone t) { guestTold.push_back(l); guestTrouble += t == MissionSync::Tone::Trouble; }) {}
 
     static MissionSync::Config Shadow() {
         MissionSync::Config c;
@@ -335,8 +340,8 @@ TEST(MissionSync_ASwitchOnlyOneGameHasIsSaidInBoth) {
         for (const bool h : { true, false }) {
             const auto& s_Told = h ? p.hostTold : p.guestTold;
             REQUIRE(s_Told.size() == 1);
-            CHECK_MSG(s_Told[0] == (h == s_Host ? "Mission sync is off: only your game has it switched on." :
-                "Mission sync is off: only your partner's game has it switched on."), "%s", s_Told[0].c_str());
+            CHECK_MSG(s_Told[0] == (h == s_Host ? "Mission sync is off: only your game has it switched on ([sync] full in HitmanCoop.ini)." :
+                "Mission sync is off: only your partner's game has it switched on ([sync] full in HitmanCoop.ini)."), "%s", s_Told[0].c_str());
             CHECK((h ? p.host : p.guest).Status().starts_with("off: only your"));
             CHECK(Has(h ? p.hostLog : p.guestLog, "off: only your"));
         }
@@ -344,7 +349,7 @@ TEST(MissionSync_ASwitchOnlyOneGameHasIsSaidInBoth) {
         p.host.Start(true, 2, p.t);
         p.guest.Start(false, 2, p.t);
         p.Step(2.0);
-        CHECK(p.hostTold.size() == 1 && p.guestTold.size() == 1);
+        CHECK(p.hostTold.size() == 1 && p.guestTold.size() == 1 && p.guestTrouble == 1);
     }
 }
 
@@ -593,12 +598,12 @@ TEST(MissionSync_ARefusedValueIsReportedDifferentAndLeftAlone) {
         p.hostWorld.Set(1003, true);
         p.Step(1.0);
         auto s = p.guest.Summarize(p.t);
-        CHECK_MSG(s.different == 1 && s.equal == 4, "way %d: %zu different, %zu equal", how, s.different, s.equal);
+        CHECK_MSG(s.settling == 1 && s.equal == 4, "way %d: %zu changing, %zu equal", how, s.settling, s.equal);
         CHECK(p.guestWorld.Get(1003));
         p.Step(20.0);
         s = p.guest.Summarize(p.t);
         CHECK_MSG(s.different == 1 && s.contested == 1, "way %d: %zu different, %zu contested", how, s.different, s.contested);
-        CHECK_MSG(p.guestWorld.asked <= 6, "way %d: asked %d times", how, p.guestWorld.asked); // two values, three repairs
+        CHECK_MSG(p.guestWorld.asked <= 7, "way %d: asked %d times", how, p.guestWorld.asked); // two values, three repairs, one more try after 10 s
     }
 }
 
@@ -615,7 +620,7 @@ TEST(MissionSync_RepairsOfAKeyThatKeepsGoingBackEnd) {
         p.Step(1.75);
     }
     const auto s = p.guest.Summarize(p.t);
-    CHECK_MSG(s.repairs <= 3, "%llu repairs in 70 s", static_cast<unsigned long long>(s.repairs));
+    CHECK_MSG(s.repairs <= 6, "%llu repairs in 70 s", static_cast<unsigned long long>(s.repairs));
     CHECK(s.contested == 1);
 
     p.hostWorld.Set(1004, true); // the host's own change still arrives
@@ -643,7 +648,7 @@ TEST(MissionSync_AValueTheWiringAlreadySetIsNotSignalledAgain) {
     CHECK_MSG(p.guestWorld.applies == 1 && p.guest.Summarize(p.t).applied == 1, "%d applied", p.guestWorld.applies);
 }
 
-// What an applied value's wiring changed here is known at once, not at the next read half a second on.
+// What an applied value's wiring changed here is known at once, not at the next read.
 TEST(MissionSync_WhatTheWiringOfAnAppliedValueChangedIsSeenAtOnce) {
     Pair p(Full(), Full());
     p.hostWorld.AddBrick(100, 1000, 5);
@@ -655,7 +660,7 @@ TEST(MissionSync_WhatTheWiringOfAnAppliedValueChangedIsSeenAtOnce) {
     while (!p.guestWorld.Get(1001) && p.t < 5.0)
         p.Step(0.05);
     CHECK(p.guestWorld.Get(1001) && p.guestWorld.Get(1002));
-    CHECK(p.guest.Summarize(p.t).different == 1);
+    CHECK(p.guest.Summarize(p.t).settling == 1);
     p.Step(2.0);
     CHECK(!p.guestWorld.Get(1002)); // and repaired
 }
@@ -678,6 +683,179 @@ TEST(MissionSync_ADisputeEndsWithTheHostsNextValue) {
     p.guestWorld.Set(1002, true);
     p.Step(3.0);
     CHECK(!p.guestWorld.Get(1002));
+}
+
+// Something in this game holds a value back for a while; the host says it once and never again.
+TEST(MissionSync_AValueHeldBackForAWhileIsTakenInTheEnd) {
+    Pair p(Full(), Full());
+    p.hostWorld.AddBrick(100, 1000, 5);
+    p.guestWorld.AddBrick(100, 1000, 5);
+    p.guestWorld.ignores.insert(1002);
+    p.Start();
+    p.Step(3.0);
+    p.hostWorld.Set(1002, true);
+    p.Step(8.0);
+    CHECK(p.guest.Summarize(p.t).contested == 1 && !p.guestWorld.Get(1002));
+    p.guestWorld.ignores.clear();
+    p.Step(15.0);
+    CHECK(p.guestWorld.Get(1002));
+    p.Step(15.0);
+    CHECK(p.guest.Summarize(p.t).contested == 0);
+}
+
+// The host's value may arrive between a change here and this game's next read of its own.
+TEST(MissionSync_AChangeNotReadYetIsKeptToo) {
+    for (const bool s_Checkpoint : { false, true }) {
+        Pair p(Full(), Full());
+        for (auto* w : { &p.hostWorld, &p.guestWorld }) {
+            w->AddBrick(100, 1000, 1);
+            w->entries[0].kind = Value::Kind::Int;
+            w->values[0] = Value::Int(2);
+        }
+        p.Start();
+        p.Step(3.0);
+        p.Post(MsgType::MissionEvent); // its cause, on the way
+        p.guestWorld.values[0] = Value::Int(3);
+        if (s_Checkpoint) {
+            // Seen only here: counted from this checkpoint on, so it is repaired at the next, not later.
+            p.guest.OnCheckpoint({ 1, 1 }, p.t);
+            CHECK(p.guestWorld.applies == 0);
+            p.guest.OnCheckpoint({ 1, 1 }, p.t);
+            CHECK_MSG(p.guestWorld.applies == 1 && p.guestWorld.values[0].i == 2, "%d applied", p.guestWorld.applies);
+            continue;
+        }
+        p.guest.OnState({ 1, 0, 0, { { 1000, Value::Int(4) } } }, p.t); // the host's own, before it
+        CHECK_MSG(p.guestWorld.applies == 0 && p.guestWorld.values[0].i == 3, "applied over a change of this game's");
+    }
+}
+
+// Main's sharing reads the same values every 0.1 s: what this one takes over must not get slower.
+TEST(MissionSync_AShortOrFreshHostValueArrives) {
+    Pair p(Full(), Full());
+    p.hostWorld.AddBrick(100, 1000, 5);
+    p.guestWorld.AddBrick(100, 1000, 5);
+    p.Start();
+    p.Step(3.0);
+    for (int i = 0; i < 8; ++i) {
+        p.hostWorld.Set(1002, true);
+        p.Step(0.25);
+        CHECK(p.guestWorld.Get(1002));
+        p.hostWorld.Set(1002, false);
+        p.Step(0.3);
+        CHECK(!p.guestWorld.Get(1002));
+    }
+}
+
+// Both ways of counting mean the same: a value on its way is no difference yet.
+TEST(MissionSync_InFullModeADifferenceCountsOnceItHasLastedToo) {
+    Pair p(Full(), Full());
+    p.hostWorld.AddBrick(100, 1000, 10);
+    p.guestWorld.AddBrick(100, 1000, 10);
+    p.Start();
+    p.Step(3.0);
+    p.guestWorld.ignores.insert(1004);
+    p.guestWorld.Set(1004, true);
+    p.Step(0.5);
+    auto s = p.guest.Summarize(p.t);
+    CHECK_MSG(s.settling == 1 && s.different == 0, "%zu settling, %zu different", s.settling, s.different);
+    p.Step(3.0);
+    s = p.guest.Summarize(p.t);
+    CHECK_MSG(s.settling == 0 && s.different == 1, "%zu settling, %zu different", s.settling, s.different);
+}
+
+// The switches are on in both games, and the two copies of the game differ: "on" would be wrong.
+TEST(MissionSync_WhatIsLeftOutIsSaidToThePlayers) {
+    for (const bool s_Acts : { false, true }) {
+        MissionSync::Config c = Full();
+        c.acts = s_Acts;
+        Pair p(c, c);
+        p.hostWorld.AddBrick(100, 1000, 10);
+        p.guestWorld.AddBrick(100, 1000, 9);
+        p.Start();
+        p.Step(3.0);
+        const std::string s_None = s_Acts ? "on for actions only, " : "off, ";
+        for (const auto* m : { &p.host, &p.guest })
+            CHECK_MSG(m->Status().starts_with(s_None + "1 of the mission's 1 parts left out"), "%s", m->Status().c_str());
+        CHECK(p.hostTold.size() == 1 && p.guestTold.size() == 1 && Has(p.guestTold, ("Mission sync is " + s_None).c_str()));
+    }
+    Pair p(Full(), Full());
+    for (auto* w : { &p.hostWorld, &p.guestWorld })
+        w->AddBrick(100, 1000, 10);
+    p.hostWorld.AddBrick(200, 2000, 5);
+    p.guestWorld.AddBrick(200, 2000, 6);
+    p.Start();
+    p.Step(3.0);
+    CHECK_MSG(p.guest.Status().starts_with("partly on, 1 of the mission's 2 parts left out"), "%s", p.guest.Status().c_str());
+    CHECK(p.hostTold.size() == 1 && p.guestTold.size() == 1);
+}
+
+// Also to the one whose game has all of its own parts in the sync.
+TEST(MissionSync_APartOnlyThePartnerHasIsSaidToBoth) {
+    for (const int s_Values : { 5, 0 }) { // a part without values is nothing to miss
+        Pair p(Full(), Full());
+        for (auto* w : { &p.hostWorld, &p.guestWorld })
+            w->AddBrick(100, 1000, 10);
+        p.hostWorld.AddBrick(200, 2000, s_Values);
+        p.Start();
+        p.Step(3.0);
+        for (const auto* m : { &p.host, &p.guest })
+            CHECK_MSG(m->Status().starts_with(s_Values ? "partly on" : "on"), "%s", m->Status().c_str());
+        CHECK(p.hostTold.size() == (s_Values ? 1u : 0u) && p.guestTold.size() == p.hostTold.size());
+    }
+}
+
+// Two things to say at once are one line, or each would push the other out and both come again every time.
+TEST(MissionSync_WhatIsSaidIsSaidOnce) {
+    Pair p(Full(), [] { auto c = Full(); c.acts = true; return c; }());
+    for (auto* w : { &p.hostWorld, &p.guestWorld })
+        w->AddBrick(100, 1000, 10);
+    p.hostWorld.AddBrick(200, 2000, 5);
+    p.guestWorld.AddBrick(200, 2000, 6);
+    p.Start();
+    for (uint32_t s_Epoch = 2; s_Epoch < 5; ++s_Epoch) {
+        p.Step(3.0);
+        p.host.Start(true, s_Epoch, p.t);
+        p.guest.Start(false, s_Epoch, p.t);
+    }
+    p.Step(3.0);
+    CHECK_MSG(p.hostTold.size() == 1 && p.guestTold.size() == 1, "%zu, %zu lines", p.hostTold.size(), p.guestTold.size());
+    CHECK(Has(p.guestTold, "not for actions") && Has(p.guestTold, "parts left out"));
+}
+
+TEST(MissionSync_ActsWithoutValuesIsSaid) {
+    for (const int s_Who : { 1, 2, 3 }) // the guest, the host, both
+        for (const bool s_Shadow : { false, true }) {
+            MissionSync::Config g, h;
+            g.acts = s_Who & 1;
+            h.acts = s_Who & 2;
+            g.shadow = s_Shadow;
+            Pair p(g, h);
+            for (auto* w : { &p.hostWorld, &p.guestWorld })
+                w->AddBrick(100, 1000, 10);
+            p.Start();
+            p.Step(2.0);
+            for (const auto* m : { &p.host, &p.guest })
+                CHECK_MSG(m->Status().starts_with("off") && m->Status().find("[sync] full") != std::string::npos, "%s", m->Status().c_str());
+            CHECK(p.hostTold.size() == 1 && p.guestTold.size() == 1 && !p.guest.Acts() && !p.host.Acts());
+            CHECK(p.guest.Summarize(p.t).equal == (s_Shadow ? 10u : 0u)); // still compared
+        }
+}
+
+// Digest parts come in order. Anything else is no digest, and is not collected.
+TEST(MissionSync_DigestPartsOutOfOrderAreNotCollected) {
+    Pair p(Full(), Full());
+    p.hostWorld.AddBrick(100, 1000, 5);
+    p.host.Start(true, 1, p.t);
+    const auto Part = [&](uint8_t n) { p.host.OnDigest({ 1, 1, CatalogueFlag_Full, n, 3, { { 100u + n, 1 } } }, p.t); };
+    Part(2);
+    CHECK(p.host.Summarize(p.t).bricksTheirs == 0);
+    Part(0);
+    for (int i = 0; i < 50; ++i)
+        Part(1);
+    Part(2);
+    CHECK_MSG(p.host.Summarize(p.t).bricksTheirs == 3 && p.host.Full(), "%zu bricks", p.host.Summarize(p.t).bricksTheirs);
+    Part(1); // and a stray one does not end the run
+    CHECK(p.host.Full());
 }
 
 // --- Acts: requests the host answers (docs/sync-design.md, 4.5) --------------------------------------
@@ -726,6 +904,20 @@ TEST(MissionSync_AnActTheHostCannotDoIsRefused) {
     CHECK(!p.guestWorld.Get(1001) && !p.hostWorld.Get(1001));
 }
 
+// Both players press the same thing, the host's first: nothing is left to do, and nothing was refused.
+TEST(MissionSync_AnActThatIsSoAlreadyIsNoRefusal) {
+    ActPair p;
+    p.hostWorld.alreadySo.insert(7);
+    p.guestWorld.held.push_back({ 7, 42 });
+    p.Step(2.0);
+    CHECK(p.hostWorld.performed.empty() && p.guestWorld.answers.size() == 1 && p.guestWorld.answers[0].second == ActVerdict::AlreadySo);
+    for (const auto* m : { &p.host, &p.guest }) {
+        const auto s = m->Summarize(p.t);
+        CHECK(s.actsAsked == 1 && s.actsAlreadySo == 1 && s.actsRefused == 0 && s.actsAccepted == 0);
+    }
+    CHECK(Has(p.hostLog, "so already") && !Has(p.hostLog, "refused"));
+}
+
 // While an act waits on the host, nothing here that it may be the cause of is taken back.
 TEST(MissionSync_AWaitingActHoldsRepairAndKeepsItsOrder) {
     ActPair p;
@@ -759,6 +951,18 @@ TEST(MissionSync_TooManyActsAtOnceAreRefusedHere) {
         p.guestWorld.held.push_back({ 20 + i, 42 });
     p.Step(0.5);
     CHECK(p.guestWorld.answers.size() == 2 && p.guestWorld.answers[0].second == ActVerdict::TooMany && p.guestWorld.answers[1].first.key == 29);
+}
+
+// The limit is the guest's to keep; a game that does not keep it cannot fill the host's queue.
+TEST(MissionSync_TheHostKeepsNoMoreActsThanAGuestMayHaveOpen) {
+    ActPair p;
+    p.hostWorld.busy = true;
+    for (uint32_t i = 1; i <= 100; ++i)
+        p.Post(MsgType::MissionRequest, Encode(MsgMissionRequest { 1, i, 7, 42, 0, 0 }));
+    p.Step(1.0);
+    p.hostWorld.busy = false;
+    p.Step(1.0);
+    CHECK_MSG(p.hostWorld.performed.size() == 8, "%zu performed", p.hostWorld.performed.size());
 }
 
 // What the player did shows nothing while the partner's game has not answered: after a moment they are
@@ -832,7 +1036,7 @@ TEST(MissionSync_LeavingSaysNothingAboutOpenActs) {
 // host once, before it runs here; one refused by the host did not run there. Once play stops nothing
 // waits any more.
 TEST(MissionSync_EveryActEndsOnceWhateverTheOrder) {
-    uint64_t s_Asked = 0, s_Verdicts[5] = {};
+    uint64_t s_Asked = 0, s_Verdicts[6] = {};
     for (uint32_t s_Seed = 1; s_Seed <= 1500; ++s_Seed) {
         std::mt19937 s_Rng(s_Seed);
         const auto Pick = [&](int n) { return std::uniform_int_distribution<int>(0, n - 1)(s_Rng); };
@@ -864,10 +1068,10 @@ TEST(MissionSync_EveryActEndsOnceWhateverTheOrder) {
             switch (Pick(12)) {
             case 0: case 1: p.guestWorld.held.push_back({ s_Next++, 42 }); break;
             case 2: p.hostWorld.busy = !p.hostWorld.busy; break;
-            case 3: p.hostWorld.impossible.insert(s_Next + Pick(3)); break;
+            case 3: (Pick(2) ? p.hostWorld.impossible : p.hostWorld.alreadySo).insert(s_Next + Pick(3)); break;
             case 4: if (Pick(6) == 0) { p.guest.Stop(); p.guest.Start(false, s_Epoch, p.t); } break; // back before the host noticed
             case 5: if (Pick(6) == 0) { ++s_Epoch; p.toHost.clear(); p.toGuest.clear(); p.sent = p.taken = 0; p.host.Start(true, s_Epoch, p.t); p.guest.Start(false, s_Epoch, p.t); } break;
-            case 6: if (Pick(2) == 0) p.t += 6.0; break; // time passes for an act that waits
+            case 6: if (Pick(2) == 0) p.t += Pick(2) ? 6.0 : 12.0; break; // time passes for an act that waits
             case 7: case 8: HostTick(); Note(); break;
             case 9: GuestTick(); break;
             case 10: DeliverOne(p.host, p.toHost); break;
@@ -899,8 +1103,8 @@ TEST(MissionSync_EveryActEndsOnceWhateverTheOrder) {
         CHECK_MSG(s_Count.size() == s_Next - 1, "seed %u: verdicts for %zu acts of %llu", s_Seed, s_Count.size(), static_cast<unsigned long long>(s_Next - 1));
         s_Asked += s_Next - 1;
     }
-    std::printf("    %llu acts: %llu done, %llu impossible, %llu busy, %llu too many, %llu ended\n", static_cast<unsigned long long>(s_Asked), static_cast<unsigned long long>(s_Verdicts[0]),
-        static_cast<unsigned long long>(s_Verdicts[1]), static_cast<unsigned long long>(s_Verdicts[2]), static_cast<unsigned long long>(s_Verdicts[3]), static_cast<unsigned long long>(s_Verdicts[4]));
+    std::printf("    %llu acts: %llu done, %llu impossible, %llu busy, %llu so already, %llu too many, %llu ended\n", static_cast<unsigned long long>(s_Asked), static_cast<unsigned long long>(s_Verdicts[0]),
+        static_cast<unsigned long long>(s_Verdicts[1]), static_cast<unsigned long long>(s_Verdicts[2]), static_cast<unsigned long long>(s_Verdicts[3]), static_cast<unsigned long long>(s_Verdicts[4]), static_cast<unsigned long long>(s_Verdicts[5]));
     for (const uint64_t n : s_Verdicts)
         CHECK(n > 20); // every way to end was seen
 }

@@ -138,6 +138,22 @@ inline std::vector<ApplyStep> ApplyPlan(const Rule& p_Rule, bool p_True) {
     }
 }
 
+// How a way to apply went. The next one is tried only where this one is not there: one that ran into
+// trouble may have run some of the wiring, which must not run twice, and one that is not allowed is not
+// to be got round.
+enum class StepResult : uint8_t { Took, NotThere, Stop };
+
+// The step that took; null if none did. p_Try does one and says how it went.
+template <typename Try>
+const ApplyStep* FirstThatTakes(const std::vector<ApplyStep>& p_Plan, Try&& p_Try) {
+    for (const auto& s_Step : p_Plan) {
+        const StepResult s_Result = p_Try(s_Step);
+        if (s_Result != StepResult::NotThere)
+            return s_Result == StepResult::Took ? &s_Step : nullptr;
+    }
+    return nullptr;
+}
+
 inline const char* KindName(Kind p_Kind) {
     switch (p_Kind) {
     case Kind::Bool: return "bool";

@@ -240,7 +240,8 @@ void TellHeld();
 bool IsVoice(const Fired& p_Fired);
 bool Restorable(const Fired& p_Fired);
 
-enum class Replay { Missing, Skip, Input, Output };
+// Skip: not shared here, or not now. Repeat: this game has just done the same itself.
+enum class Replay { Missing, Skip, Repeat, Input, Output };
 // p_Answered: the host has said this one happens; it is no repeat of the one just before.
 Replay PrepareReplay(const Fired& p_Fired, std::string& p_Name, uint32_t& p_TargetPin, bool p_Answered = false);
 void CommitReplay(const Fired& p_Fired);

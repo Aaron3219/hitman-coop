@@ -116,21 +116,27 @@ bool HasMissionInput(const ZEntityRef& p_Ref, uint32_t p_Pin) {
     return false;
 }
 
-bool SignalMissionPin(const ZEntityRef& p_Ref, uint32_t p_Pin, const ZObjectRef& p_Data, bool p_Input) noexcept {
+PinSignal TrySignalMissionPin(const ZEntityRef& p_Ref, uint32_t p_Pin, const ZObjectRef& p_Data, bool p_Input) noexcept {
     __try {
         if (p_Input) {
             // The engine invokes void handlers. Its dispatch return register is not a success result.
-            if (!HasMissionInput(p_Ref, p_Pin) || WorldScript::BlocksReplay(p_Ref.m_pObj, p_Pin))
-                return false;
+            if (!HasMissionInput(p_Ref, p_Pin))
+                return PinSignal::NoInput;
+            if (WorldScript::BlocksReplay(p_Ref.m_pObj, p_Pin))
+                return PinSignal::Blocked;
             p_Ref.SignalInputPin(p_Pin, p_Data);
         }
         else {
             p_Ref.SignalOutputPin(p_Pin, p_Data);
         }
-        return true;
+        return PinSignal::Ran;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return PinSignal::Threw;
     }
+}
+
+bool SignalMissionPin(const ZEntityRef& p_Ref, uint32_t p_Pin, const ZObjectRef& p_Data, bool p_Input) noexcept {
+    return TrySignalMissionPin(p_Ref, p_Pin, p_Data, p_Input) == PinSignal::Ran;
 }
 }
