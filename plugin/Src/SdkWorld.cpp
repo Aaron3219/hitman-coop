@@ -11048,6 +11048,7 @@ void SdkWorld::UpdateMissionPresence() {
     }
 
     const WorldScript::ReplayScope s_Replay;
+    std::vector<ZEntityRef> s_Readers;
     for (const auto& [s_Key, s_Active] : m_PendingPresence) {
         const auto s_It = m_Presence.find(s_Key);
         if (s_It == m_Presence.end())
@@ -11075,11 +11076,16 @@ void SdkWorld::UpdateMissionPresence() {
             for (const auto& s_Input : s_Binding.inputs)
                 if (s_Input.entered == s_Active)
                     SignalMissionPin(s_Input.target, s_Input.pin, {}, true);
-        // The merged answer changed without the game noticing: the story steps that read it look again.
         if (s_Edge)
             for (const auto& s_Reader : s_Binding.readers)
-                SignalMissionPin(s_Reader, WorldScript::PinId("ForceUpdateValue"), {}, true);
+                if (std::ranges::none_of(s_Readers, [&](const auto& r) { return r.m_pObj == s_Reader.m_pObj; }))
+                    s_Readers.push_back(s_Reader);
     }
+    // The merged answers changed without the game noticing: the story steps that read them look again,
+    // once, with all that came together in place. From one disguise to another, both bits change, and a
+    // step that takes either must not see neither.
+    for (const auto& s_Reader : s_Readers)
+        SignalMissionPin(s_Reader, WorldScript::PinId("ForceUpdateValue"), {}, true);
     m_PendingPresence.clear();
 }
 
