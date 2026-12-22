@@ -3,6 +3,9 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace MissionPresence {
 
@@ -49,6 +52,22 @@ struct State {
         return true;
     }
 };
+
+// Puts what ends up false behind everything else, each key's changes in their own order, and returns
+// where that part begins. From one disguise to another one answer falls and one rises: whoever takes
+// either must never be asked while neither holds.
+inline size_t FallsLast(std::vector<std::pair<uint64_t, bool>>& p_Changes) {
+    std::unordered_map<uint64_t, size_t> s_Last;
+    for (size_t i = 0; i < p_Changes.size(); ++i)
+        s_Last[p_Changes[i].first] = i;
+    std::vector<std::pair<uint64_t, bool>> s_First, s_Falls;
+    for (size_t i = 0; i < p_Changes.size(); ++i)
+        (s_Last[p_Changes[i].first] == i && !p_Changes[i].second ? s_Falls : s_First).push_back(p_Changes[i]);
+    const size_t s_At = s_First.size();
+    s_First.insert(s_First.end(), s_Falls.begin(), s_Falls.end());
+    p_Changes = std::move(s_First);
+    return s_At;
+}
 
 // Probe is the test channel's: one condition class at a time, to try what forcing its result does.
 enum class Kind { Volume, HeroKeyword, DelayedVolume, StoryGate, Probe, Count };

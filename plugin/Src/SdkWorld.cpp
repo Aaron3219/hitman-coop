@@ -4091,6 +4091,7 @@ bool RequestQuestItem(ZCharacterSubcontrollerInventory* p_Inventory, const ZRepo
 }
 
 bool SignalMissionPin(const ZEntityRef& p_Ref, uint32_t p_Pin, const ZObjectRef& p_Data, bool p_Input) noexcept;
+bool HasMissionInput(const ZEntityRef& p_Ref, uint32_t p_Pin);
 
 const ZRepositoryID* SpawnerRepository(const ZEntityRef& p_Ref) {
     const auto* s_Spawner = p_Ref.QueryInterface<ZItemSpawner>();
@@ -7981,8 +7982,10 @@ void SdkWorld::FindDoors() {
     struct StoryDependency {
         ZEntityRef consumer, condition;
         bool sharePresence;
+        ZEntityRef reader; // a story step's own condition
     };
     std::vector<StoryDependency> s_StoryConditions;
+    MissionGraph::StepReaders s_StepReaders;
     std::unordered_map<const void*, std::pair<uint64_t, ZEntityRef>> s_Sequences;
     std::vector<std::pair<uint64_t, ZEntityRef>> s_Directors;
     std::unordered_map<void*, uint64_t> s_Volumes;
@@ -8317,13 +8320,16 @@ void SdkWorld::FindDoors() {
             (ReadScriptEntity(p_Ref, "m_rHeroRole") || (s_Dartmoor && p_Placement.member == MissionGraph::c_DartmoorReactToInvestigator));
         const bool s_TalkTo = MissionGraph::TalkTo(s_Blueprint);
         if (s_Blueprint == MissionGraph::c_OpportunityStep || s_TalkTo || s_StoryDrama) {
+            const auto s_StepCondition = TemplateMember(p_Ref, p_Placement.blueprint, MissionGraph::c_OpportunityStep, MissionGraph::c_OpportunityStepConditions);
+            if (s_StepCondition)
+                s_StepReaders.Step(s_StepCondition.m_pObj);
             const auto s_Dependency = [&](const ZEntityRef& p_Condition) {
                 if (p_Condition)
-                    s_StoryConditions.push_back({ p_Ref, p_Condition, true });
+                    s_StoryConditions.push_back({ p_Ref, p_Condition, true, s_StepCondition });
             };
             const auto s_LocalDependency = [&](const ZEntityRef& p_Condition) {
                 if (p_Condition)
-                    s_StoryConditions.push_back({ p_Ref, p_Condition, false });
+                    s_StoryConditions.push_back({ p_Ref, p_Condition, false, {} });
             };
             if (s_Blueprint == MissionGraph::c_OpportunityStep)
                 ForEachEntityInProperty(p_Ref, "Completed", s_Dependency);
@@ -8803,10 +8809,17 @@ void SdkWorld::FindDoors() {
     std::unordered_map<const void*, bool> s_CheckedConditions;
     std::unordered_set<void*> s_DelayedInputs;
     std::unordered_set<void*> s_DirectVolumes;
-    std::vector<std::pair<ZEntityRef, bool>> s_PendingConditions;
-    for (const auto& [s_Consumer, s_ConditionRef, s_SharePresence] : s_StoryConditions)
+    struct PendingCondition {
+        ZEntityRef ref;
+        bool sharePresence;
+        ZEntityRef reader;
+    };
+    std::vector<PendingCondition> s_PendingConditions;
+    std::unordered_map<const void*, ZEntityRef> s_ReadConditions; // by entity
+    std::unordered_map<const void*, const void*> s_EntityOf;      // a condition's interface -> its entity
+    for (const auto& [s_Consumer, s_ConditionRef, s_SharePresence, s_Reader] : s_StoryConditions)
         if (!s_PrivateObjects.contains(s_Consumer.m_pObj))
-            s_PendingConditions.emplace_back(s_ConditionRef, s_SharePresence);
+            s_PendingConditions.push_back({ s_ConditionRef, s_SharePresence, s_Reader });
     const auto s_VolumeInput = [&](const ZEntityRef& p_Test) -> void* {
         if (s_HasType(p_Test, s_DelayedValue)) {
             const auto s_Input = ReadScriptEntity(p_Test, "m_rValueEntity");
@@ -8816,10 +8829,17 @@ void SdkWorld::FindDoors() {
         return s_HasType(p_Test, s_Volume) ? p_Test.QueryInterface(s_Condition) : nullptr;
     };
     while (!s_PendingConditions.empty()) {
-        const auto [s_Ref, s_SharePresence] = s_PendingConditions.back();
+        const auto [s_Ref, s_SharePresence, s_Reader] = s_PendingConditions.back();
         s_PendingConditions.pop_back();
         if (!s_Ref || s_PrivateObjects.contains(s_Ref.m_pObj))
             continue;
+        // Every reader counts, also of a condition that was followed before.
+        if (s_Reader) {
+            s_StepReaders.Reads(s_Reader.m_pObj, s_Ref.m_pObj);
+            s_ReadConditions.try_emplace(s_Reader.m_pObj, s_Reader);
+            if (void* s_Answer = s_Condition ? s_Ref.QueryInterface(s_Condition) : nullptr)
+                s_EntityOf.try_emplace(s_Answer, s_Ref.m_pObj);
+        }
         auto [s_Checked, s_First] = s_CheckedConditions.try_emplace(s_Ref.m_pObj, s_SharePresence);
         if (!s_First && (s_Checked->second || !s_SharePresence))
             continue;
@@ -8862,12 +8882,15 @@ void SdkWorld::FindDoors() {
         }
         if (s_Volumes.contains(s_Test))
             s_DirectVolumes.insert(s_Test);
-        const auto s_Visit = [&](const ZEntityRef& p_Condition) { s_PendingConditions.emplace_back(p_Condition, s_SharePresence); };
+        const ZEntityRef& s_This = s_Ref;
+        const auto s_Visit = [&](const ZEntityRef& p_Condition) { s_PendingConditions.push_back({ p_Condition, s_SharePresence, s_This }); };
         ForEachEntityInProperty(s_Ref, "m_aValues", s_Visit);
         if (const auto s_ValueRef = ReadScriptEntity(s_Ref, "m_rValueEntity"))
             s_Visit(s_ValueRef);
+        // Behind an inverted condition the partner's answer does not count, so a change of it is
+        // nothing for the steps that read the opposite.
         if (const auto s_Inner = ReadScriptEntity(s_Ref, "m_rCondition"))
-            s_PendingConditions.emplace_back(s_Inner, false);
+            s_PendingConditions.push_back({ s_Inner, false, {} });
         if (s_HasType(s_Ref, s_StateProxy)) {
             if (const auto s_StateRef = ReadScriptEntity(s_Ref, "m_rState")) {
                 s_Visit(s_StateRef);
@@ -8892,6 +8915,30 @@ void SdkWorld::FindDoors() {
     }
 
     std::erase_if(m_Presence, [&](const auto& p_Binding) { return s_PrivatePredicates.contains(p_Binding.second.condition); });
+
+    // Which conditions to have looked at again when the partner's answer changes one of ours: the
+    // operation itself, or the one inside a wrapper placed for it.
+    const uint32_t s_LookAgain = PinId("ForceUpdateValue");
+    std::unordered_map<const void*, ZEntityRef> s_Looks;
+    for (const auto& [s_Object, s_Ref] : s_ReadConditions) {
+        if (HasMissionInput(s_Ref, s_LookAgain)) {
+            s_Looks.emplace(s_Object, s_Ref);
+            continue;
+        }
+        if (auto* s_Factory = s_Ref.GetBlueprintFactory())
+            for (int i = 0; i < s_Factory->GetSubEntitiesCount(); ++i)
+                if (const ZEntityRef s_Member(s_Factory->GetSubEntity(s_Ref.m_pObj, i)); HasMissionInput(s_Member, s_LookAgain))
+                    s_Looks.emplace(s_Object, s_Member);
+    }
+    size_t s_ToldSteps = 0;
+    for (auto& [s_Key, s_Binding] : m_Presence) {
+        const auto s_Entity = s_EntityOf.find(s_Binding.condition);
+        if (s_Entity == s_EntityOf.end())
+            continue;
+        for (const void* s_Reader : s_StepReaders.Nearest(s_Entity->second, [&](const void* p) { return s_Looks.contains(p); }))
+            s_Binding.readers.push_back(s_Looks.at(s_Reader));
+        s_ToldSteps += !s_Binding.readers.empty();
+    }
 
     if (s_BulldogScene || m_Footprints.shoeFlag) {
         // Validate the native getter without publishing the volume to the peer.
@@ -8925,7 +8972,8 @@ void SdkWorld::FindDoors() {
             m_Trace("script: " + std::to_string(s_Watch.size()) + " interactions and mission entities found in the scene, " +
                 std::to_string(s_SharedWatches) + " of a kind that is shared with the partner");
         if (m_Trace)
-            m_Trace("script: " + std::to_string(m_Presence.size()) + " shared presence predicates, " +
+            m_Trace("script: " + std::to_string(m_Presence.size()) + " shared presence predicates (" + std::to_string(s_ToldSteps) +
+                " read by mission story steps), " +
                 std::to_string(s_SharedValues) + " mission values (" + std::to_string(s_OutcomeValues) + " outcome targets, " +
                 std::to_string(s_StoryConditions.size()) + " story or prompt gates), " +
                 std::to_string(s_LocalActions.size()) + " local presentation actions, " +
@@ -10976,6 +11024,7 @@ void SdkWorld::UpdateFootprints(float p_FeetZ) {
 
 void SdkWorld::UpdateMissionPresence() {
     const bool s_Share = WorldScript::Shared();
+    std::vector<std::pair<uint64_t, bool>> s_Changed;
 
     for (auto& [s_Key, s_Binding] : m_Presence) {
         auto& s_State = s_Binding.state;
@@ -10997,11 +11046,17 @@ void SdkWorld::UpdateMissionPresence() {
             (s_Binding.occupancy && s_Binding.refreshAt && m_Now >= s_Binding.refreshAt))) {
             if (s_Binding.occupancy)
                 s_Binding.refreshAt = m_Now + 5.0;
-            Tell("Coop_Presence", WorldScript::Encode({ s_Key, WorldScript::PinId("OnValue"), WorldScript::Value_Bool, s_Local ? 1u : 0u }));
+            s_Changed.emplace_back(s_Key, s_Local);
         }
     }
+    MissionPresence::FallsLast(s_Changed);
+    for (const auto& [s_Key, s_Active] : s_Changed)
+        Tell("Coop_Presence", WorldScript::Encode({ s_Key, WorldScript::PinId("OnValue"), WorldScript::Value_Bool, s_Active ? 1u : 0u }));
 
-    if (!m_PresenceSynced || !s_Share) {
+    // Without the partner their answers no longer count, but no step is told: a lost connection must
+    // not take back what they did. A step looks again when something it reads changes here.
+    const bool s_Lost = !m_PresenceSynced || !s_Share;
+    if (s_Lost) {
         m_PendingPresence.clear();
         for (const auto& [s_Key, s_Binding] : m_Presence)
             if (s_Binding.state.peer)
@@ -11009,7 +11064,19 @@ void SdkWorld::UpdateMissionPresence() {
     }
 
     const WorldScript::ReplayScope s_Replay;
-    for (const auto& [s_Key, s_Active] : m_PendingPresence) {
+    // The merged answers changed without the game noticing: the story steps that read them look again,
+    // once with all that came true in place, and once more with all that ended.
+    std::vector<ZEntityRef> s_Readers;
+    const auto s_LookAgain = [&s_Readers] {
+        for (const auto& s_Reader : s_Readers)
+            SignalMissionPin(s_Reader, WorldScript::PinId("ForceUpdateValue"), {}, true);
+        s_Readers.clear();
+    };
+    const size_t s_Falls = MissionPresence::FallsLast(m_PendingPresence);
+    for (size_t i = 0; i < m_PendingPresence.size(); ++i) {
+        if (i == s_Falls)
+            s_LookAgain();
+        const auto [s_Key, s_Active] = m_PendingPresence[i];
         const auto s_It = m_Presence.find(s_Key);
         if (s_It == m_Presence.end())
             continue;
@@ -11036,7 +11103,12 @@ void SdkWorld::UpdateMissionPresence() {
             for (const auto& s_Input : s_Binding.inputs)
                 if (s_Input.entered == s_Active)
                     SignalMissionPin(s_Input.target, s_Input.pin, {}, true);
+        if (s_Edge && !s_Lost)
+            for (const auto& s_Reader : s_Binding.readers)
+                if (std::ranges::none_of(s_Readers, [&](const auto& r) { return r.m_pObj == s_Reader.m_pObj; }))
+                    s_Readers.push_back(s_Reader);
     }
+    s_LookAgain();
     m_PendingPresence.clear();
 }
 

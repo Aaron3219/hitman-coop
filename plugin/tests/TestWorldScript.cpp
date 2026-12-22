@@ -1232,3 +1232,52 @@ TEST(Script_EndedHeldLinesMakeRoomForNewOnes) {
     SetLineHandleReader(nullptr);
     Clear();
 }
+
+// A partner's disguise changed the answer of "47 is Investigator", and the step reading it kept its
+// old one: the objective stayed until the step was told to look again.
+TEST(StepReaders_TheNearestReaderOnTheWayToAStepIsTold) {
+    int disguise, area, silent, wrapper, step, otherStep, scene, sceneOp;
+    MissionGraph::StepReaders g;
+    g.Step(&step);
+    g.Step(&otherStep);
+    g.Reads(&step, &disguise);
+    g.Reads(&step, &disguise); // named twice
+    g.Reads(&wrapper, &area);  // an operation in between, which tells its own readers
+    g.Reads(&step, &wrapper);
+    g.Reads(&sceneOp, &disguise); // a scene's own condition reads the disguise too
+    g.Reads(&scene, &sceneOp);
+    g.Reads(&silent, &area); // cannot be told: the reader above it is
+    g.Reads(&otherStep, &silent);
+    const auto Can = [&](const void* p) { return p != &silent; };
+    CHECK(g.Nearest(&disguise, Can) == std::vector<const void*> { &step });
+    CHECK((g.Nearest(&area, Can) == std::vector<const void*> { &wrapper, &otherStep }));
+    CHECK(g.Nearest(&step, Can).empty());
+    CHECK(g.Nearest(&scene, Can).empty());
+}
+
+// The partner goes from one disguise to another: one answer falls, one rises. Whoever takes either must
+// not be asked while neither holds, so what ends up false comes last. A key's own changes keep their
+// order: a partner who ran through an area in one go entered it before leaving it.
+TEST(Presence_WhatEndsUpFalseComesLast) {
+    using Changes = std::vector<std::pair<uint64_t, bool>>;
+    Changes a { { 1, false }, { 2, true } };
+    CHECK(MissionPresence::FallsLast(a) == 1 && (a == Changes { { 2, true }, { 1, false } }));
+    Changes b { { 3, true }, { 3, false }, { 1, false }, { 1, true }, { 2, true } };
+    CHECK(MissionPresence::FallsLast(b) == 4 && (b == Changes { { 3, true }, { 1, false }, { 1, true }, { 2, true }, { 3, false } }));
+    Changes c { { 1, false }, { 1, false } };
+    CHECK(MissionPresence::FallsLast(c) == 1 && c.size() == 2);
+    Changes d;
+    CHECK(MissionPresence::FallsLast(d) == 0);
+}
+
+TEST(StepReaders_AReaderThatReadsItselfEnds) {
+    int a, b, step;
+    MissionGraph::StepReaders g;
+    g.Reads(&b, &a);
+    g.Reads(&a, &b);
+    CHECK(g.Nearest(&a, [](const void*) { return true; }).empty()); // leads to no step
+    g.Step(&step);
+    g.Reads(&step, &b);
+    CHECK(g.Nearest(&a, [](const void*) { return false; }).empty());
+    CHECK(g.Nearest(&a, [](const void*) { return true; }) == std::vector<const void*> { &b });
+}

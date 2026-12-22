@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -185,6 +186,65 @@ struct PinHash {
     }
 };
 
+// Who reads which condition, from the mission story steps down. The game's operations keep their
+// last answer and look again only when a condition they read tells them it changed. An answer the
+// mod changes (a partner's disguise, merged into the condition) tells nobody, so the mod tells the
+// readers itself: only those on the way to a story step, which is about both players. A scene that
+// reads the same condition is not told by this.
+class StepReaders {
+public:
+    // p_Reader asks p_Condition.
+    void Reads(const void* p_Reader, const void* p_Condition) {
+        auto& s_Readers = m_ReadBy[p_Condition];
+        if (std::find(s_Readers.begin(), s_Readers.end(), p_Reader) == s_Readers.end())
+            s_Readers.push_back(p_Reader);
+    }
+    // A step's own condition: where the way up ends.
+    void Step(const void* p_Condition) { m_Steps.insert(p_Condition); }
+
+    // The nearest readers of this condition that can be told to look again (p_CanLook) and lead to a
+    // step. Each tells its own readers when its answer changes, so those further up are not listed.
+    std::vector<const void*> Nearest(const void* p_Condition, const auto& p_CanLook) const {
+        std::vector<const void*> s_Out;
+        std::unordered_set<const void*> s_Seen { p_Condition };
+        const auto s_Up = [&](const auto& p_Up, const void* p_Of) -> void {
+            const auto s_It = m_ReadBy.find(p_Of);
+            if (s_It == m_ReadBy.end())
+                return;
+            for (const void* s_Reader : s_It->second) {
+                if (!s_Seen.insert(s_Reader).second || !LeadsToStep(s_Reader))
+                    continue;
+                if (p_CanLook(s_Reader))
+                    s_Out.push_back(s_Reader);
+                else
+                    p_Up(p_Up, s_Reader);
+            }
+        };
+        s_Up(s_Up, p_Condition);
+        return s_Out;
+    }
+
+private:
+    bool LeadsToStep(const void* p_Reader) const {
+        std::vector<const void*> s_Open { p_Reader };
+        std::unordered_set<const void*> s_Seen { p_Reader };
+        while (!s_Open.empty()) {
+            const void* s_At = s_Open.back();
+            s_Open.pop_back();
+            if (m_Steps.contains(s_At))
+                return true;
+            if (const auto s_It = m_ReadBy.find(s_At); s_It != m_ReadBy.end())
+                for (const void* s_Next : s_It->second)
+                    if (s_Seen.insert(s_Next).second)
+                        s_Open.push_back(s_Next);
+        }
+        return false;
+    }
+
+    std::unordered_map<const void*, std::vector<const void*>> m_ReadBy;
+    std::unordered_set<const void*> m_Steps;
+};
+
 // Template forwards connect ports on the same live entity across blueprint boundaries.
 // Keeping the port and its direction distinguishes completion from playback and reset.
 class OutcomeGraph {
@@ -252,6 +312,7 @@ inline constexpr uint64_t c_OpportunityHintTracked = 0xDD12BBBB71E6B79F;
 inline constexpr uint64_t c_OpportunityUnlocked = 0x25848D6C2CD1A7CD;
 inline constexpr uint64_t c_OpportunityStep = 0x00A101BA0A3A4296;
 inline constexpr uint64_t c_OpportunityStepCompleted = 0x6C0BF832238BA9BD;
+inline constexpr uint64_t c_OpportunityStepConditions = 0x7CA02802F4029756; // "Completion conditions met"
 inline constexpr uint64_t c_IntelSpeech = 0x00604782EE75F282;
 inline constexpr uint64_t c_IntelSpeechEntity = 0x14FD3A954B47ED78;
 inline constexpr uint64_t c_IngramPhotoReady = 0x3265B3D6B7AB1DE3;
