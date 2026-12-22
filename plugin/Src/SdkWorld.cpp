@@ -8524,6 +8524,8 @@ void SdkWorld::FindDoors() {
                 static_cast<size_t>(s_Pin.fromID) >= s_Template->subEntities.size() || s_Pin.toPinName != p_Pin)
                 continue;
             const int s_Slot = s_Binding->slots[s_Pin.fromID];
+            if (s_Slot < 0)
+                continue;
             if (const void* s_Action = p_Find(p_Find, ZEntityRef(p_Factory->GetSubEntity(p_Ref.m_pObj, s_Slot)),
                 p_Factory->GetSubEntityBlueprint(s_Slot), s_Pin.fromPinName, p_Depth + 1))
                 return s_Action;
@@ -8544,9 +8546,10 @@ void SdkWorld::FindDoors() {
         const auto& s_Template = *s_Instance.wiring->data;
         const auto& s_Slots = s_Instance.wiring->slots;
         const size_t s_Count = s_Template.subEntities.size();
-        const auto s_Valid = [s_Count](const MissionGraph::Wiring::Link& p_Link) {
+        const auto s_Valid = [&](const MissionGraph::Wiring::Link& p_Link) {
             return p_Link.fromID >= 0 && p_Link.toID >= 0 &&
-                static_cast<size_t>(p_Link.fromID) < s_Count && static_cast<size_t>(p_Link.toID) < s_Count;
+                static_cast<size_t>(p_Link.fromID) < s_Count && static_cast<size_t>(p_Link.toID) < s_Count &&
+                s_Slots[p_Link.fromID] >= 0 && s_Slots[p_Link.toID] >= 0;
         };
         const auto s_Keys = KeysFor(m_Conversations, s_Instance.factory);
         const auto s_Key = [&](size_t p_Index) {
@@ -8566,6 +8569,8 @@ void SdkWorld::FindDoors() {
 
         for (size_t i = 0; i < s_Count; ++i) {
             auto& s_Node = s_Nodes[i];
+            if (s_Slots[i] < 0)
+                continue;
             s_Node.ref = ZEntityRef(s_Instance.factory->GetSubEntity(s_Instance.ref.m_pObj, s_Slots[i]));
             if (!s_Node.ref)
                 continue;
@@ -8990,6 +8995,8 @@ void SdkWorld::FindDoors() {
             if (s_Link.toID != s_Wiring->data->rootEntityIndex || PinId(s_Link.toPinName.c_str()) != p_Pin)
                 continue;
             const int s_Slot = s_Wiring->slots[s_Link.fromID];
+            if (s_Slot < 0)
+                continue;
             const ZEntityRef s_From(p_Factory->GetSubEntity(p_Ref.m_pObj, s_Slot));
             const auto s_Output = PinId(s_Link.fromPinName.c_str());
             if (s_From && s_From.m_pObj != p_Ref.m_pObj)

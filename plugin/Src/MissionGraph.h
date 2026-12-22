@@ -46,31 +46,38 @@ struct Wiring {
     std::vector<Member> subEntities;
     std::vector<Link> pinConnections, inputPinForwardings, outputPinForwardings;
 
+    // What the game answers for a slot it left empty: a member of another platform or of the editor.
+    static constexpr uint64_t c_NoEntity = ~0ull;
+
     // Pin endpoints are indices into the original TBLU. Match live slots by member id
-    // before dereferencing any of them, including in nested action forwarding.
+    // before dereferencing any of them, including in nested action forwarding. A member the
+    // game left out has slot -1; any other difference is another template, and gives nothing.
     std::vector<int> FactoryIndices(int64_t p_Count, auto p_IdAt) const {
         if (p_Count != static_cast<int64_t>(subEntities.size()))
             return {};
-        std::vector<int> s_Result(subEntities.size());
-        for (int i = 0; i < p_Count; ++i) {
-            if (p_IdAt(i) == subEntities[i].entityId) {
+        std::vector<int> s_Result(subEntities.size(), -1);
+        bool s_InPlace = true;
+        for (int i = 0; i < p_Count && s_InPlace; ++i) {
+            const uint64_t s_Id = p_IdAt(i);
+            if (s_Id == subEntities[i].entityId)
                 s_Result[i] = i;
-                continue;
-            }
-            std::unordered_map<uint64_t, int> s_Slots;
-            for (int j = 0; j < p_Count; ++j)
-                if (!s_Slots.emplace(p_IdAt(j), j).second)
-                    return {};
-            for (int j = 0; j < p_Count; ++j) {
-                const auto s_It = s_Slots.find(subEntities[j].entityId);
-                if (s_It == s_Slots.end())
-                    return {};
-                s_Result[j] = s_It->second;
-                s_Slots.erase(s_It);
-            }
-            break;
+            else
+                s_InPlace = s_Id == c_NoEntity;
         }
-        return s_Result;
+        if (s_InPlace)
+            return s_Result;
+
+        std::unordered_map<uint64_t, int> s_Slots;
+        for (int j = 0; j < p_Count; ++j)
+            if (const uint64_t s_Id = p_IdAt(j); s_Id != c_NoEntity && !s_Slots.emplace(s_Id, j).second)
+                return {};
+        for (int j = 0; j < p_Count; ++j) {
+            const auto s_It = s_Slots.find(subEntities[j].entityId);
+            s_Result[j] = s_It == s_Slots.end() ? -1 : s_It->second;
+            if (s_It != s_Slots.end())
+                s_Slots.erase(s_It);
+        }
+        return s_Slots.empty() ? s_Result : std::vector<int> {};
     }
 
     static std::shared_ptr<const Wiring> Copy(const auto& p_Data) {
