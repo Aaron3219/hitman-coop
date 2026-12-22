@@ -822,6 +822,44 @@ TEST(Session_NpcNobodySendsKeepsItsOwnAi) {
     CHECK(!d.clientWorld.puppets.count(0x1005));
 }
 
+// An NPC that leaves the mission of the game that runs it goes on from where it stands in the other
+// game. It was put at the map's origin until the next look at who runs what, and its own AI went on
+// from there: NPCs of Dartmoor stood under the floor of the manor.
+static float FurthestStepWhileItLeaves(Duo& d, FakeWorld& p_Owner, FakeWorld& p_Other, uint64_t p_Id) {
+    p_Owner.npcs.erase(p_Id);
+
+    float s_Furthest = 0.f;
+    Vec3 s_Last = p_Other.npcs.at(p_Id).xf.pos;
+    for (int i = 0; i < 100; ++i) {
+        d.Step(0.02);
+        const Vec3 s_Now = p_Other.npcs.at(p_Id).xf.pos;
+        s_Furthest = std::max(s_Furthest, Distance(s_Last, s_Now));
+        s_Last = s_Now;
+    }
+    return s_Furthest;
+}
+
+TEST(Session_NpcThatLeavesTheOtherMissionGoesOnFromWhereItStands) {
+    Duo d(44);
+    d.HostLoads(c_Miami, 10);
+    d.ClientLoads(c_Miami, 10, 0.f);
+    d.hostWorld.player.pos = FakeWorld::Center(0x1001);
+    d.clientWorld.player.pos = FakeWorld::Center(0x1009);
+    d.Start();
+    REQUIRE(d.StepUntilSynced(2.0));
+    d.Step(3.0);
+
+    REQUIRE(d.clientWorld.puppets.count(0x1001));
+    const float s_FromHost = FurthestStepWhileItLeaves(d, d.hostWorld, d.clientWorld, 0x1001);
+    CHECK_MSG(s_FromHost < 1.f, "moved %.1f m in one step on the client", s_FromHost);
+    CHECK(!d.clientWorld.puppets.count(0x1001));
+
+    REQUIRE(d.hostWorld.puppets.count(0x1009));
+    const float s_FromClient = FurthestStepWhileItLeaves(d, d.clientWorld, d.hostWorld, 0x1009);
+    CHECK_MSG(s_FromClient < 1.f, "moved %.1f m in one step on the host", s_FromClient);
+    CHECK(!d.hostWorld.puppets.count(0x1009));
+}
+
 static bool HasLogLine(const FakeWorld& w, const std::string& needle);
 
 TEST(Session_DriftDoesNotEnableADuplicateNpcDriver) {

@@ -84,16 +84,16 @@ void Session::ResetVictimStream() {
 void Session::Puppet::PushMotion(double p_Now, uint32_t p_TimeMs, NpcMotion p_Motion) {
     if (p_Motion.root)
         rootMissingSinceMs.reset();
-    else if (latest.root && Distance(p_Motion.xf.pos, latest.xf.pos) < 6.f) {
+    else if (latest && latest->root && Distance(p_Motion.xf.pos, latest->xf.pos) < 6.f) {
         if (!rootMissingSinceMs)
             rootMissingSinceMs = p_TimeMs;
         if (p_TimeMs - *rootMissingSinceMs <= 500)
-            p_Motion.root = latest.root;
+            p_Motion.root = latest->root;
     }
     latest = p_Motion;
-    motion.Push(p_Now, p_TimeMs, latest);
+    motion.Push(p_Now, p_TimeMs, p_Motion);
     motionTimeMs = p_TimeMs;
-    hasMotionTime = present = true;
+    hasMotionTime = true;
 }
 
 Session::~Session() = default;
@@ -2336,9 +2336,7 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
             m_NpcSent.emplace(s_Id, SentNpc { s_Change.xf, -100.0, 0, {}, m_NpcTick });
         }
         else {
-            auto& s_Puppet = m_Puppets[s_Id];
-            s_Puppet.latest.xf = s_Change.xf;
-            s_Puppet.present = true;
+            m_Puppets[s_Id].latest = NpcMotion { .xf = s_Change.xf };
         }
     }
 
@@ -2349,7 +2347,7 @@ void Session::SetOwners(const std::vector<NpcOwnership>& p_Changes) {
 
 bool Session::HasRemoteNpc(uint64_t p_Id) const {
     const auto s_It = m_Puppets.find(p_Id);
-    return s_It != m_Puppets.end() && s_It->second.present;
+    return s_It != m_Puppets.end() && s_It->second.latest;
 }
 
 // Replicas keep their driver during gaps in UDP. Only an explicit removal, a new
@@ -2488,8 +2486,8 @@ void Session::UpdateSharedNpcs(double p_Now) {
                     if (OwnerOf(s_Npc.id) == p_Owner)
                         return;
                     const auto s_Driver = m_Puppets.find(s_Npc.id);
-                    const auto& s_Seed = OwnerOf(s_Npc.id) != MyOwner() && s_Driver != m_Puppets.end() && s_Driver->second.present
-                        ? s_Driver->second.latest.xf : s_Npc.xf;
+                    const auto& s_Seed = OwnerOf(s_Npc.id) != MyOwner() && s_Driver != m_Puppets.end() && s_Driver->second.latest
+                        ? s_Driver->second.latest->xf : s_Npc.xf;
                     s_Changes.push_back({ s_Npc.id, p_Owner, AuthorityOf(s_Npc.id) + 1, s_Seed });
                 };
 
@@ -2517,8 +2515,8 @@ void Session::UpdateSharedNpcs(double p_Now) {
                 }
 
                 const auto s_Driver = m_Puppets.find(s_Npc.id);
-                const auto& s_At = s_Owner == NpcOwner_Client && s_Driver != m_Puppets.end() && s_Driver->second.present
-                    ? s_Driver->second.latest.xf.pos : s_Npc.xf.pos;
+                const auto& s_At = s_Owner == NpcOwner_Client && s_Driver != m_Puppets.end() && s_Driver->second.latest
+                    ? s_Driver->second.latest->xf.pos : s_Npc.xf.pos;
                 const auto s_Held = m_OwnerChangedAt.find(s_Npc.id);
                 const auto s_Chased = m_ClientChasedUntil.find(s_Npc.id);
 
@@ -2787,7 +2785,11 @@ void Session::UpdatePuppets(double p_Now) {
         if ((s_Id == m_VictimId && m_VictimShown) || !m_Puppeted.count(s_Id))
             continue;
 
-        NpcMotion s_Motion = s_Puppet.latest;
+        // Gone from the partner's game since: a puppet here only until the next look at who runs what.
+        if (!s_Puppet.latest)
+            continue;
+
+        NpcMotion s_Motion = *s_Puppet.latest;
         s_Puppet.motion.SampleAt(s_SenderTime, s_Motion);
 
         // Every frame within sight: a puppet's legs keep its last orders, so left alone for a frame
