@@ -48,6 +48,14 @@ TEST(Script_WiringSurvivesBlueprintReleaseAndFactoryReordering) {
     const auto s_Order = s_Data->FactoryIndices(2, [](int i) { return i == 0 ? 9ull : 7ull; });
     REQUIRE(s_Order.size() == 2);
     CHECK(s_Order[0] == 1 && s_Order[1] == 0);
+    // An entity the game leaves out (another platform's, the editor's) keeps its slot under no id. The
+    // rest of the template still holds: Dartmoor's own main brick has 1,715 of these among 44,348.
+    constexpr uint64_t c_None = MissionGraph::Wiring::c_NoEntity;
+    const auto s_FirstGone = s_Data->FactoryIndices(2, [](int i) { return i == 0 ? c_None : 9ull; });
+    CHECK(s_FirstGone == std::vector<int>({ -1, 1 }));
+    const auto s_MovedAndGone = s_Data->FactoryIndices(2, [](int i) { return i == 0 ? 9ull : c_None; });
+    CHECK(s_MovedAndGone == std::vector<int>({ -1, 0 }));
+    CHECK(s_Data->FactoryIndices(2, [](int i) { return i == 0 ? c_None : 8ull; }).empty()); // another template
     CHECK(s_Data->FactoryIndices(1, [](int) { return 7ull; }).empty());
     CHECK(s_Data->FactoryIndices(2, [](int) { return 7ull; }).empty());
     CHECK(s_Data->FactoryIndices(2, [](int i) { return i == 0 ? 7ull : 8ull; }).empty());
