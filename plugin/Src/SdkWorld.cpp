@@ -8882,8 +8882,10 @@ void SdkWorld::FindDoors() {
         ForEachEntityInProperty(s_Ref, "m_aValues", s_Visit);
         if (const auto s_ValueRef = ReadScriptEntity(s_Ref, "m_rValueEntity"))
             s_Visit(s_ValueRef);
+        // Behind an inverted condition the partner's answer does not count, so a change of it is
+        // nothing for the steps that read the opposite.
         if (const auto s_Inner = ReadScriptEntity(s_Ref, "m_rCondition"))
-            s_PendingConditions.push_back({ s_Inner, false, s_Ref });
+            s_PendingConditions.push_back({ s_Inner, false, {} });
         if (s_HasType(s_Ref, s_StateProxy)) {
             if (const auto s_StateRef = ReadScriptEntity(s_Ref, "m_rState")) {
                 s_Visit(s_StateRef);
@@ -11015,6 +11017,7 @@ void SdkWorld::UpdateFootprints(float p_FeetZ) {
 
 void SdkWorld::UpdateMissionPresence() {
     const bool s_Share = WorldScript::Shared();
+    std::vector<std::pair<uint64_t, bool>> s_Changed;
 
     for (auto& [s_Key, s_Binding] : m_Presence) {
         auto& s_State = s_Binding.state;
@@ -11036,11 +11039,17 @@ void SdkWorld::UpdateMissionPresence() {
             (s_Binding.occupancy && s_Binding.refreshAt && m_Now >= s_Binding.refreshAt))) {
             if (s_Binding.occupancy)
                 s_Binding.refreshAt = m_Now + 5.0;
-            Tell("Coop_Presence", WorldScript::Encode({ s_Key, WorldScript::PinId("OnValue"), WorldScript::Value_Bool, s_Local ? 1u : 0u }));
+            s_Changed.emplace_back(s_Key, s_Local);
         }
     }
+    MissionPresence::FallsLast(s_Changed);
+    for (const auto& [s_Key, s_Active] : s_Changed)
+        Tell("Coop_Presence", WorldScript::Encode({ s_Key, WorldScript::PinId("OnValue"), WorldScript::Value_Bool, s_Active ? 1u : 0u }));
 
-    if (!m_PresenceSynced || !s_Share) {
+    // Without the partner their answers no longer count, but no step is told: a lost connection must
+    // not take back what they did. A step looks again when something it reads changes here.
+    const bool s_Lost = !m_PresenceSynced || !s_Share;
+    if (s_Lost) {
         m_PendingPresence.clear();
         for (const auto& [s_Key, s_Binding] : m_Presence)
             if (s_Binding.state.peer)
@@ -11048,8 +11057,19 @@ void SdkWorld::UpdateMissionPresence() {
     }
 
     const WorldScript::ReplayScope s_Replay;
+    // The merged answers changed without the game noticing: the story steps that read them look again,
+    // once with all that came true in place, and once more with all that ended.
     std::vector<ZEntityRef> s_Readers;
-    for (const auto& [s_Key, s_Active] : m_PendingPresence) {
+    const auto s_LookAgain = [&s_Readers] {
+        for (const auto& s_Reader : s_Readers)
+            SignalMissionPin(s_Reader, WorldScript::PinId("ForceUpdateValue"), {}, true);
+        s_Readers.clear();
+    };
+    const size_t s_Falls = MissionPresence::FallsLast(m_PendingPresence);
+    for (size_t i = 0; i < m_PendingPresence.size(); ++i) {
+        if (i == s_Falls)
+            s_LookAgain();
+        const auto [s_Key, s_Active] = m_PendingPresence[i];
         const auto s_It = m_Presence.find(s_Key);
         if (s_It == m_Presence.end())
             continue;
@@ -11076,16 +11096,12 @@ void SdkWorld::UpdateMissionPresence() {
             for (const auto& s_Input : s_Binding.inputs)
                 if (s_Input.entered == s_Active)
                     SignalMissionPin(s_Input.target, s_Input.pin, {}, true);
-        if (s_Edge)
+        if (s_Edge && !s_Lost)
             for (const auto& s_Reader : s_Binding.readers)
                 if (std::ranges::none_of(s_Readers, [&](const auto& r) { return r.m_pObj == s_Reader.m_pObj; }))
                     s_Readers.push_back(s_Reader);
     }
-    // The merged answers changed without the game noticing: the story steps that read them look again,
-    // once, with all that came together in place. From one disguise to another, both bits change, and a
-    // step that takes either must not see neither.
-    for (const auto& s_Reader : s_Readers)
-        SignalMissionPin(s_Reader, WorldScript::PinId("ForceUpdateValue"), {}, true);
+    s_LookAgain();
     m_PendingPresence.clear();
 }
 
