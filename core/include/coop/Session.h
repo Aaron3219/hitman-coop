@@ -709,8 +709,9 @@ private:
         uint32_t poseTimeMs = 0;
         bool hasPoseTime = false;
         double lastPose = -100.0;
-        // Where the owner last had it. None while the owner's game doesn't have the NPC: there is
-        // nowhere to put it then, and it runs its own AI from where it stands.
+        // Where the owner last had it. None until its first position is here, and again once the
+        // owner's game no longer has the NPC: it is placed nowhere then, and gets its own AI back at
+        // the next ReconcilePuppets.
         std::optional<NpcMotion> latest;
         std::optional<uint32_t> rootMissingSinceMs;
         void PushMotion(double p_Now, uint32_t p_TimeMs, NpcMotion p_Motion);
