@@ -1226,7 +1226,7 @@ TEST(Script_EndedHeldLinesMakeRoomForNewOnes) {
 }
 
 // A partner's disguise changed the answer of "47 is Investigator", and the step reading it kept its
-// old one: the objective stayed until the step was told to look again (docs/sync-evidence.md, C7).
+// old one: the objective stayed until the step was told to look again.
 TEST(StepReaders_TheNearestReaderOnTheWayToAStepIsTold) {
     int disguise, area, silent, wrapper, step, otherStep, scene, sceneOp;
     MissionGraph::StepReaders g;
