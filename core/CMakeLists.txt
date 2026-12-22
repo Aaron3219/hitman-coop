@@ -14,6 +14,7 @@ add_library(coop_core STATIC
         src/Interpolation.cpp
         src/Protocol.cpp
         src/RelaySocket.cpp
+        src/SceneTable.cpp
         src/Session.cpp
         src/Socket.cpp
 )
@@ -81,6 +82,8 @@ if (COOP_BUILD_TESTS)
             tests/Main.cpp
             tests/TestCore.cpp
             tests/TestGameEvents.cpp
+            tests/TestSceneTable.cpp
+            tests/TestSceneTableModel.cpp
             tests/TestSession.cpp
             tests/TestVictimPair.cpp
     )
