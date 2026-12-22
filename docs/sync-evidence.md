@@ -986,7 +986,7 @@ recorded and given to it, so that it is a guest or host with values of its own):
 | The mod's time per frame | 0.33 to 0.36 ms with the sync running, 0.35 to 0.36 ms in the same mission without a partner |
 
 651 of 651 were equal at the end of every part, none contested, no error in the log. Beside a host that stands
-still, the game offered about a dozen changes of its own in the first two minutes: timers, music, someone on the phone, three
+still, the game offered 33 changes of its own in two minutes, of 8 keys: a timer, music, someone on the phone, three
 unnamed machines. A live host moves most of those by itself. Not run: two real games, a kill or an item told
 late, a scene the guest's copy ends first. What two real games make of offers is open: how many there are, and
 whether one leads the host's story astray. The host's log names each.
