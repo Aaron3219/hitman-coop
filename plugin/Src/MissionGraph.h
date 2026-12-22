@@ -179,8 +179,6 @@ struct PinHash {
     }
 };
 
-// Template forwards connect ports on the same live entity across blueprint boundaries.
-// Keeping the port and its direction distinguishes completion from playback and reset.
 // Who reads which condition, from the mission story steps down. The game's operations keep their
 // last answer and look again only when a condition they read tells them it changed. An answer the
 // mod changes (a partner's disguise, merged into the condition) tells nobody, so the mod tells the
@@ -240,6 +238,8 @@ private:
     std::unordered_set<const void*> m_Steps;
 };
 
+// Template forwards connect ports on the same live entity across blueprint boundaries.
+// Keeping the port and its direction distinguishes completion from playback and reset.
 class OutcomeGraph {
 public:
     void Connect(Pin p_From, Pin p_To) { m_Outgoing[p_From].push_back(p_To); }
