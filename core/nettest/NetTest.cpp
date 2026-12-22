@@ -384,6 +384,47 @@ struct BotActs final : IMissionWorld {
     }
 };
 
+template <typename Log>
+bool LoadRecording(recording::ReplayWorld& p_World, const std::string& p_File, const Log& p_Log) {
+    std::ifstream s_In(p_File);
+    recording::Recording s_Rec;
+    std::string s_Error;
+    if (!s_In)
+        p_Log("Can't open the recording '%s'.", p_File.c_str());
+    else if (!recording::Parse(s_In, s_Rec, s_Error))
+        p_Log("Not a recording: %s.", s_Error.c_str());
+    else {
+        const size_t s_Bricks = s_Rec.bricks.size(), s_Keys = s_Rec.entries.size();
+        p_World.Load(std::move(s_Rec));
+        p_Log("Recording loaded: %zu keys in %zu bricks, %zu values over %.1f s.", s_Keys, s_Bricks, p_World.Total(), p_World.Length());
+        return true;
+    }
+    return false;
+}
+
+// "<key hex> <value>": a value of the bot's mission changes, as its own game would do it.
+template <typename Log>
+void SetValue(recording::ReplayWorld& p_World, const std::string& p_Arg, const Log& p_Log) {
+    unsigned long long s_Key = 0;
+    long long s_Value = 0;
+    if (sscanf_s(p_Arg.c_str(), "%llx %lld", &s_Key, &s_Value) != 2)
+        p_Log("It takes a key and a value.");
+    else
+        p_Log(p_World.Set(s_Key, s_Value) ? "%016llx is %lld here now." : "No key %016llx here (for %lld).", s_Key, s_Value);
+}
+
+// What a guest or host with a recorded mission has made of the partner's values so far.
+template <typename Log>
+void DescribeMission(const Session& p_Session, const Log& p_Log) {
+    const auto* s_Mission = p_Session.Mission();
+    if (!s_Mission || !s_Mission->Running())
+        return p_Log("Mission sync is not running.");
+    const auto s = s_Mission->Summarize(Now());
+    p_Log("Mission sync %s: %zu keys, %zu equal, %zu different, %zu changing, %zu not received, %llu applied, %llu repaired, %zu contested, %llu offered, %llu taken.",
+        s.full ? "on" : "not on", s.keys, s.equal, s.different, s.settling, s.notReceived, static_cast<unsigned long long>(s.applied), static_cast<unsigned long long>(s.repairs), s.contested,
+        static_cast<unsigned long long>(s.offered), static_cast<unsigned long long>(s.taken));
+}
+
 // Bot: a stand-in friend for testing the mod in the real game without a second PC. It joins
 // the host, follows the host's mission, walks circles around the host's 47 wearing the host's
 // disguise, mirrors the host's NPCs, and logs everything the host sends.
@@ -414,6 +455,9 @@ struct BotActs final : IMissionWorld {
 //                  in sync, as the mod sends them; the host's are printed as "Host world event"
 //   act <key> <pin> [kind bits]  an act of the bot's player, for the host to answer (key in hex, pin as
 //                  a number; both games' [sync] full and acts have to be on)
+//   mission load <file>   a mission recorded in the game ("missionrec start") becomes the bot's own: from
+//                  then on it is a guest like any other, with values of its own ([sync] full in the game)
+//   mission set <key> <value>   its game changes a value by itself (key in hex)      mission status
 //   quit   leave the session
 int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     std::string s_Error;
@@ -439,6 +483,7 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
     s_Mission.full = true; // only where the game has its switches on too
     s_Mission.acts = true;
     BotActs s_Acts;
+    recording::ReplayWorld s_Own; // once told to have a mission of its own
     s_Session.SetMissionWorld(&s_Acts, s_Mission);
     s_Session.Join(std::move(s_Link.socket), s_HostEp, Now());
 
@@ -752,6 +797,19 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
                 s_Acts.held.push_back({ s_Key, s_Pin, static_cast<uint8_t>(s_Kind), s_Bits });
                 Log("Act %016llx pin %u (%s).", s_Key, s_Pin, s_Session.Mission() && s_Session.Mission()->Acts() ? "acts are on" : "acts are NOT on: not sent");
             }
+        }
+        else if (p_Command.starts_with("mission load ")) {
+            if (LoadRecording(s_Own, p_Command.substr(13), Log)) {
+                MissionSync::Config s_Guest;
+                s_Guest.full = true;
+                s_Session.SetMissionWorld(&s_Own, s_Guest);
+            }
+        }
+        else if (p_Command.starts_with("mission set ")) {
+            SetValue(s_Own, p_Command.substr(12), Log);
+        }
+        else if (p_Command == "mission status") {
+            DescribeMission(s_Session, Log);
         }
         else if (p_Command.rfind("worldevent ", 0) == 0) {
             // worldevent <name> [text]: tied to the host's current mission, so the host takes it only in sync.
@@ -1342,7 +1400,8 @@ private:
 //   replay load <file>   a mission recorded in the game ("missionrec start") as this host's own; its
 //                  values go to a guest with [sync] full on
 //   replay play | pause   let it run on, or stop where it is
-//   replay accept | refuse   how the guest's actions are answered while it replays
+//   replay accept | refuse   how the guest's actions, and the values it offers, are answered while it replays
+//   replay set <key> <value>   the host's game changes a value by itself (key in hex)
 //   chat <text>    send a chat line                                    status  print the session state
 //   quit           leave the session (the guest is told the host left)
 int RunHostBot(const std::string& p_CommandFile) {
@@ -1441,26 +1500,18 @@ int RunHostBot(const std::string& p_CommandFile) {
         else if (p_Command.starts_with("replay ")) {
             const std::string s_Arg = p_Command.substr(7);
             if (s_Arg.starts_with("load ")) {
-                std::ifstream s_In(s_Arg.substr(5));
-                recording::Recording s_Rec;
-                std::string s_Error;
-                if (!s_In)
-                    Log("Can't open the recording '%s'.", s_Arg.substr(5).c_str());
-                else if (!recording::Parse(s_In, s_Rec, s_Error))
-                    Log("Not a recording: %s.", s_Error.c_str());
-                else {
-                    const size_t s_Bricks = s_Rec.bricks.size(), s_Keys = s_Rec.entries.size();
-                    s_Replay.Load(std::move(s_Rec));
-                    Log("Recording loaded: %zu keys in %zu bricks, %zu values over %.1f s.", s_Keys, s_Bricks, s_Replay.Total(), s_Replay.Length());
-                }
+                LoadRecording(s_Replay, s_Arg.substr(5), Log);
             }
             else if (s_Arg == "play") {
                 s_Replay.Play(Now());
                 Log("Replay playing from %.1f s.", s_Replay.Position(Now()));
             }
             else if (s_Arg == "accept" || s_Arg == "refuse") {
-                s_Replay.acceptActs = s_Arg == "accept";
-                Log("The guest's acts are %s.", s_Replay.acceptActs ? "accepted" : "refused");
+                s_Replay.accept = s_Arg == "accept";
+                Log("The guest's acts and values are %s.", s_Replay.accept ? "accepted" : "refused");
+            }
+            else if (s_Arg.starts_with("set ")) {
+                SetValue(s_Replay, s_Arg.substr(4), Log);
             }
             else if (s_Arg == "pause") {
                 s_Replay.Pause(Now());
@@ -1470,6 +1521,7 @@ int RunHostBot(const std::string& p_CommandFile) {
                 const auto* s_Mission = s_Session.Mission();
                 Log("Replay at %.1f of %.1f s, %zu of %zu values played; mission sync %s.", s_Replay.Position(Now()), s_Replay.Length(),
                     s_Replay.Played(), s_Replay.Total(), s_Mission && s_Mission->Full() ? "on" : "not on");
+                DescribeMission(s_Session, Log);
             }
         }
         else if (p_Command == "status") {
@@ -1543,7 +1595,7 @@ int RunHostBot(const std::string& p_CommandFile) {
         s_Session.Tick(s_Now, s_Dt);
         for (const auto& s_Act : s_Replay.performed)
             Log("The guest's act %016llx pin %u kind %u bits %u: %s.", static_cast<unsigned long long>(s_Act.key), s_Act.pin, s_Act.kind, s_Act.bits,
-                s_Replay.acceptActs ? "accepted" : "refused");
+                s_Replay.accept ? "accepted" : "refused");
         s_Replay.performed.clear();
         PrintNotes(s_World);
 

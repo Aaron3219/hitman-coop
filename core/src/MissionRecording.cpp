@@ -183,4 +183,23 @@ bool ReplayWorld::ReadMissionValues(std::vector<state::Value>& p_Values) {
     return true;
 }
 
+ApplyOutcome ReplayWorld::ApplyMissionValue(size_t p_Entry, const state::Value& p_Value, state::Value& p_ReadBack) {
+    if (p_Entry >= m_Values.size())
+        return ApplyOutcome::Gone;
+    const bool s_Already = m_Values[p_Entry] == p_Value;
+    if (accept)
+        m_Values[p_Entry] = p_Value;
+    p_ReadBack = m_Values[p_Entry];
+    return s_Already ? ApplyOutcome::Already : accept ? ApplyOutcome::Applied : ApplyOutcome::Refused;
+}
+
+bool ReplayWorld::Set(uint64_t p_Key, int64_t p_Value) {
+    for (size_t i = 0; i < m_Values.size(); ++i)
+        if (m_Recording.entries[i].key == p_Key) {
+            m_Values[i].i = p_Value;
+            return true;
+        }
+    return false;
+}
+
 } // namespace coop::recording

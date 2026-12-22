@@ -52,7 +52,7 @@ private:
 bool Parse(std::istream& p_In, Recording& p_Out, std::string& p_Error);
 
 // A mission world that plays a recording back: the catalogue as recorded, and each value as it was
-// at the timeline's position. Applies nothing (it is the host).
+// at the timeline's position, until something else sets it.
 class ReplayWorld final : public IMissionWorld {
 public:
     void Load(Recording p_Recording);
@@ -69,12 +69,16 @@ public:
 
     bool MissionCatalogue(std::vector<catalogue::BrickDigest>& p_Bricks, std::vector<MissionCatalogueEntry>& p_Entries) override;
     bool ReadMissionValues(std::vector<state::Value>& p_Values) override;
+    // The partner's: the host's values as the guest, or what the guest offers as the host.
+    ApplyOutcome ApplyMissionValue(size_t p_Entry, const state::Value& p_Value, state::Value& p_ReadBack) override;
+    // This mission's own change of a value. False if it has no such key.
+    bool Set(uint64_t p_Key, int64_t p_Value);
     // The guest's acts: answered as told, and kept for the log. They change nothing in the recording.
     ActResult PerformAct(const MissionAct& p_Act) override {
         performed.push_back(p_Act);
-        return acceptActs ? ActResult::Done : ActResult::Impossible;
+        return accept ? ActResult::Done : ActResult::Impossible;
     }
-    bool acceptActs = true;
+    bool accept = true; // the partner's acts and values
     std::vector<MissionAct> performed;
 
 private:

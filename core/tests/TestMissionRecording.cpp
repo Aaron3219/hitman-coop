@@ -62,6 +62,14 @@ TEST(MissionRecording_RoundTripsAndReplaysOnItsTimeline) {
     w.Advance(52.0); // 5 s
     CHECK(w.ReadMissionValues(v) && v[1].i == 3 && v[2].i == -2);
     CHECK(w.Played() == w.Total() && w.Length() == 5.0);
+
+    Value s_Back; // the partner's values, taken or not, and a change of its own
+    CHECK(w.ApplyMissionValue(1, Value::Int(9), s_Back) == ApplyOutcome::Applied && s_Back.i == 9);
+    CHECK(w.ApplyMissionValue(1, Value::Int(9), s_Back) == ApplyOutcome::Already);
+    CHECK(w.ApplyMissionValue(3, Value::Int(9), s_Back) == ApplyOutcome::Gone);
+    w.accept = false;
+    CHECK(w.ApplyMissionValue(1, Value::Int(4), s_Back) == ApplyOutcome::Refused && s_Back.i == 9);
+    CHECK(w.Set(0x20, 7) && !w.Set(0x99, 7) && w.ReadMissionValues(v) && v[1].i == 9 && v[2].i == 7);
 }
 
 TEST(MissionRecording_RefusesWhatIsNotARecording) {

@@ -948,8 +948,7 @@ plugin's:
   may have run in part;
 - a milestone the host was too busy for was never asked for again.
 
-**Protocol 54: what only the guest's game changed (2026-12-22, core and plugin tests only, not
-run in the game).** A second review ran the stream's two sides against each other with one value both
+**Protocol 54: what only the guest's game changed (2026-12-22).** A second review ran the stream's two sides against each other with one value both
 games' copies of a scene set, 200 starting points each, no other messages:
 
 | The guest's copy is ahead by | Taken back before | With offers |
@@ -969,10 +968,28 @@ back that was ahead in a scene of several short stages. Hence the two things tha
 change has to come to rest (sync-design.md, 4.6). A second review ran 2,400 random missions of two games: both
 ended equal in every one. It found that half of the stepped machines are told through a proxy, which the first
 count had missed (the property has no known name), and that after a reconnect a guest's copy a few seconds
-behind could set the host back. Both are fixed. How the proxies read in the running game is not checked: the log
-line "mission catalogue" says how many keys are stepped.
-What two real games make of offers is open: how many there are, and whether one leads the host's
-story astray. The host's log names each.
+behind could set the host back. Both are fixed.
+
+In the game (three sessions, Dartmoor, unattended, the test bot as the other player with the game's own mission
+recorded and given to it, so that it is a guest or host with values of its own):
+
+| What | Result |
+|---|---|
+| The catalogue | 651 keys, 27 state machines, 71 keys stepped from what they hold: 58 numbers, 13 flags and machines. Of the machines 6 are stepped through a proxy in the mission's main brick, which reads as the game's data says |
+| Against protocol 52's 691 keys | 40 fewer, every one a persistent bool: 38 sit in a brick every mission may load and that holds no scene, so the count over mission bricks above had missed them |
+| Only the guest finds the chemistry set (`Chemistry set investigated`) | The host takes it, and its own wiring counts the clue once: 0 to 1 |
+| A number only the guest counted; a flag the host's game had just moved; a change in the first seconds of a run | Not offered, and put back to the host's |
+| A machine told "next state" through a proxy (`Patricks keys`) | The game does not offer it; as the host it does not take it from a bot that does |
+| A machine set directly (`Photoshoot`), from the game as the guest | Offered and taken |
+| A host that refuses | The guest's value is put back |
+| All traffic lost for 14 s, reconnected | 651 of 651 equal |
+| The mod's time per frame | 0.33 to 0.36 ms with the sync running, 0.35 to 0.36 ms in the same mission without a partner |
+
+651 of 651 were equal at the end of every part, none contested, no error in the log. Beside a host that stands
+still, the game offered about a dozen changes of its own in the first two minutes: timers, music, someone on the phone, three
+unnamed machines. A live host moves most of those by itself. Not run: two real games, a kill or an item told
+late, a scene the guest's copy ends first. What two real games make of offers is open: how many there are, and
+whether one leads the host's story astray. The host's log names each.
 
 ### The session's route, played once alone (2026-12-22, with the test bot as the guest)
 

@@ -6,7 +6,7 @@ used throughout this document and in the code:
 | Part | Switch (both games, off by default) | Replaces in main | State on `tooling/scene-hold-load`, 2026-12-22 |
 |---|---|---|---|
 | **Shadow mode** | `[sync] shadow`, the guest's alone | nothing: it compares | Done. Run with the test bot; never between two games |
-| **Value sync** (4.6) | `[sync] full` | `Coop_StoryState`, for the values in its catalogue (192 of the 779 main shares in Dartmoor); the others stay on it | Built. Checked on one PC up to protocol 53; the guest's offers (54) in core only |
+| **Value sync** (4.6) | `[sync] full` | `Coop_StoryState`, for the values in its catalogue (192 of the 779 main shares in Dartmoor); the others stay on it | Built, checked on one PC |
 | **Answered actions** (4.5) | `[sync] acts`, with `full` | `RequestAction`, `Coop_ActionRequest` | Built, checked on one PC |
 | **Scenes** (4.2 to 4.4, 4.7, 4.8) | to come | `StorySync`, the story part of `Coop_Pin`, the story inputs of NPC driving | In core, tested and not connected: the scene table and the NPC policy. The rest is not built |
 | **Lines** (4.9), then the per-mission ids | to come | story lines on `Coop_Voice`, the ids in `MissionGraph.h` and `SdkWorld.cpp` | Not started |
@@ -502,7 +502,7 @@ native action's output or its wrapper's) is check E29.
     `Toggle`, `NextState` or `PreviousState`, also through the proxy that stands for it (77 flags and 109
     machines over every mission, 52 of these only through a proxy). Each game takes that step
     itself. If a flag that is offered steps it, the host's wiring does so once the flag is taken, so what is
-    stepped waits until nothing else is on offer, for at most 10 s;
+    stepped waits until nothing else is on offer, for at most 10 s. The host does not take one either;
   - a key that never comes to rest for 10 s while the host's does not move.
 
   What applying the host's values changed here, by their wiring, is no change of the guest's own: the
@@ -936,8 +936,7 @@ core and plugin (4.10). D1 to D7 are made with their reasons; a review can
 overturn any of them without changing the model.
 
 **Built and waiting** are in the table at the top. The checks one PC can make on the
-value sync and the answered actions are made up to protocol 53 (sync-evidence.md); a run with the
-bot is still to do for the guest's offers. Each open check in
+value sync and the answered actions are made (sync-evidence.md). Each open check in
 section 11 has a fallback that keeps the model; only E5 can change where scenes run.
 
 **How it was checked:** four rounds of outside review against the code and the

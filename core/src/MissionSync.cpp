@@ -540,6 +540,9 @@ void MissionSync::OnOffer(const MsgMissionOffer& p_Msg, double p_Now) {
             if (s_Here == o.value) {
                 s_What = "so already";
             }
+            else if (m_Entries[s_It->second].steps) {
+                s_What = "not taken, each game steps it by itself";
+            }
             else if (s_Here != o.base) {
                 s_What = "not taken, this game's has changed since";
             }

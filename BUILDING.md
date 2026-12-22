@@ -288,6 +288,11 @@ Test channel commands made for this, none of them reachable without `test_contro
   `release` lets every held one go by replay; `all off` stops holding new ones and leaves the held
   ones held until `release`.
 
+The bot can also have a mission of its own, so that it is a guest like any other: `missionrec start` and
+`stop` in the game write its mission to `coop-cmd.txt.rec`, and `bot "mission load <file>"` gives it to the
+bot. `bot "mission set <key> <value>"` is then a change only the guest's game made. As the host, `replay load`,
+`replay set <key> <value>` and `replay accept | refuse` do the same.
+
 The bot's commands (`act <key> <pin>`, `at <x y z>`, `npcstill`, `npcrewind <m>`, `npcshift <dx> <dy>`, and the rest)
 are listed above `RunBot` in `core/nettest/NetTest.cpp`.
 

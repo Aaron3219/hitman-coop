@@ -761,6 +761,15 @@ TEST(MissionSync_AnOfferThatDoesNotFitIsNotTaken) {
     p.host.OnOffer({ 1, { { 99, Value::Bool(true), Value::Bool(false) }, { 1002, Value::Int(1), Value::Int(0) }, { 1003, Value::Bool(false), Value::Bool(false) },
         { 1001, Value::Bool(true), Value::Bool(true) } } }, p.t);
     p.host.OnOffer({ 2, { { 1001, Value::Bool(true), Value::Bool(false) } } }, p.t); // another mission
+    Pair s(Full(), Full()); // one this game steps by itself: a guest does not offer it, and it is not taken from one that does
+    for (auto* w : { &s.hostWorld, &s.guestWorld }) {
+        w->AddBrick(100, 1000, 1);
+        w->entries[0].steps = true;
+    }
+    s.Start();
+    s.Step(c_Joined);
+    s.host.OnOffer({ 1, { { 1000, Value::Bool(true), Value::Bool(false) } } }, s.t);
+    CHECK(s.hostWorld.applies == 0 && Has(s.hostLog, "not taken, each game steps it by itself"));
     CHECK(p.hostWorld.applies == 0 && p.host.Summarize(p.t).taken == 0);
     p.host.OnOffer({ 1, { { 1001, Value::Bool(true), Value::Bool(false) } } }, p.t);
     CHECK(p.hostWorld.Get(1001) && p.host.Summarize(p.t).taken == 1);
