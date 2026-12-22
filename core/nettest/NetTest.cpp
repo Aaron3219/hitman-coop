@@ -426,6 +426,7 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
 
     const Endpoint s_HostEp = s_Link.host;
     FakeWorld s_World("bot");
+    s_World.avatarAvailable = false; // not until it stands somewhere: a place never set is the map's origin
     SessionConfig s_Config;
     s_Config.playerName = "Test bot";
     s_Config.gameVersion = "";   // not a game: no version warning on either side
@@ -1193,6 +1194,7 @@ int RunBot(const std::string& p_Address, const std::string& p_CommandFile) {
             const float s_Yaw = (s_Front || s_At) ? s_Angle - 1.5707964f : s_Angle + 3.1415927f;
             s_World.player.rot = { 0.f, 0.f, std::sin(s_Yaw * 0.5f), std::cos(s_Yaw * 0.5f) };
             }
+            s_World.avatarAvailable = true;
         }
 
 #ifdef COOP_DRAG_REPLAY
@@ -1353,6 +1355,7 @@ int RunHostBot(const std::string& p_CommandFile) {
     }
 
     FakeWorld s_World("hostbot");
+    s_World.avatarAvailable = false; // not until it stands somewhere: a place never set is the map's origin
     SessionConfig s_Config;
     s_Config.playerName = "Test host bot";
     s_Config.gameVersion = "";   // not a game: no version warning on either side
@@ -1527,11 +1530,13 @@ int RunHostBot(const std::string& p_CommandFile) {
         // Our 47 stays near the guest's.
         if (s_At) {
             s_World.player.pos = s_AtPos;
+            s_World.avatarAvailable = true;
         }
         else if (s_Orbit && s_World.remoteShown) {
             s_Angle += s_Dt * 0.5f;
             const Vec3 s_Center = s_World.remoteXf.pos;
             s_World.player.pos = { s_Center.x + 3.f * std::cos(s_Angle), s_Center.y + 3.f * std::sin(s_Angle), s_Center.z };
+            s_World.avatarAvailable = true;
         }
 
         s_Replay.Advance(s_Now);
