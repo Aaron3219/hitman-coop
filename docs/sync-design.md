@@ -1,1085 +1,897 @@
-# Mission and NPC sync: design
+# Mission and NPC sync: specification
 
-Status: proposal, 2026-12-19. Not implemented. This replaces the by-cause design,
-which is kept as `docs/sync-design-by-cause.md` with its
-data tables, experiment write-ups and review response. This document refers to
-those instead of repeating them.
+This is the target. Main's sync is replaced one part at a time; the parts have names,
+used throughout this document and in the code:
 
-Audience: the two of us. It assumes you know both branches: `origin/main` at
-protocol 47 and `worktree/story-npc-authority` at protocol 50. Since this was
-written, main also holds a puppet's movement order (pull request 13, E35) and
-ends the held order when the NPC is handed back (E36, E37).
+| Part | Switch (both games, off by default) | Replaces in main | State on `tooling/scene-hold-load`, 2026-12-22 |
+|---|---|---|---|
+| **Shadow mode** | `[sync] shadow`, the guest's alone | nothing: it compares | Done. Run with the test bot; never between two games |
+| **Value sync** (4.6) | `[sync] full` | `Coop_StoryState` | Built, checked on one PC |
+| **Answered actions** (4.5) | `[sync] acts`, with `full` | `RequestAction`, `Coop_ActionRequest` | Built, checked on one PC |
+| **Scenes** (4.2 to 4.4, 4.7, 4.8) | to come | `StorySync`, the story part of `Coop_Pin`, the story inputs of NPC driving | In core, tested and not connected: the scene table and the NPC policy. The rest is not built |
+| **Lines** (4.9), then the per-mission ids | to come | story lines on `Coop_Voice`, the ids in `MissionGraph.h` and `SdkWorld.cpp` | Not started |
 
-Where things are. On main: the census tools this design rests on
-(`tools/mission-census.py`, `tools/prompt-coverage.py`), and the experiment
-tooling: the probe, the scene hold with release by replay, the per-frame NPC
-trace, the test bot's NPC moves and the kept-open session tool (BUILDING.md,
-"Experiments in the real game"). The cause trace and the story scenario are on
-`worktree/story-npc-authority`. The experiments marked "on main" ran on
-`probe-on-main`, a local branch with the same tooling and a few dead ends
-(the write watch, position seeding). Results folders under
-`tools/gametest/results/` are local.
+**What waits for what.** Value sync and answered actions are switched on for players
+after a run between two real games ([paired-session.md](paired-session.md)). The
+scenes part is not built before the same session has answered E5 (section 11).
+Nothing here has run between two games yet; main's earlier story sync has
+(protocols 45 and 47).
 
-How to read it. Each claim is one of four things, and says which:
+**In main already:** a puppet's movement order is held and ended at the hand-back
+(pull requests 13 and 16); a story NPC keeps its driver between two scenes (17, an
+interim rule the scenes part replaces); the experiment tooling (18); the mission scan
+keeps a template's wiring when the game leaves some members out (19); a mission story
+moves on when the partner's disguise or place completes a step (20).
 
-- **Shown**: seen in an experiment, or read from the game's data or the code.
-  Experiments are solo, on Dartmoor; the test bot was used only where noted.
-- **Inferred**: follows from what is shown, not tested.
-- **Decided**: a choice this design makes.
-- **Open**: needs an experiment or a decision from us.
+The evidence is in [sync-evidence.md](sync-evidence.md), cited as E-numbers; numbers
+without a write-up there are open checks, defined in section 11. The earlier design
+and its census tables are in [sync-design-by-cause.md](sync-design-by-cause.md).
 
-Nothing about two real games has been observed for any design. Figures marked
-"scratch" were counted with throwaway scripts over the census functions and are
-not printed by `tools/mission-census.py` yet.
+## 1. Goal
 
-## The problem
+Both players see one mission: a story stage changes once and in both games, a
+prompt one player used leaves both screens, a line plays once, an NPC is in one
+place. The fix is general: no per-mission or per-prompt code.
 
-Both games run the whole mission script, and the mod repairs the difference
-afterwards. A prompt one player used stays on offer for the other, lines play
-twice, story stages change seconds apart. Both branches fixed those per symptom
-and now carry per-mission entity ids and nine tuned time constants each.
+Not in scope: cutscenes, more than two players, save games.
 
-Earlier fixes failed for one reason: they replicated what a scene or an act
-caused while both games still ran the scene or the act. Each game then got the
-consequence twice, or the two copies disagreed.
+### 1.1 The game's script, in the terms this document uses
 
-## The model
+HITMAN 3's missions are made of **bricks**: data files that place entities and
+wire them together. A brick's **blueprint** lists its members; when it loads,
+its **factory** builds them as live entities. Entities talk through **pins**: an
+**output pin** fires and the engine calls the **input pins** wired to it,
+synchronously, in the same call. Entities also have **properties** (fields).
+
+- **Values and states.** A value entity (`ValueBool_Basic`, int and float
+  values) holds a value and has input pins to set it (`SetTrue`, `SetValue`)
+  and output pins that fire when it changes. A **state machine** holds one
+  current state among several; each state has `SetTrue` to make it current.
+  These are the mission's **state**.
+- **Conditions.** An `IBoolCondition` answers true or false from other entities
+  (a value, a state, an operator over other conditions, a sensor). Things that
+  depend on a condition register as its **listeners** and are told when its
+  answer changes; they do not ask again.
+- **Sensors** answer per player: a volume trigger (is 47 in this area), a
+  disguise check, a look-at or distance trigger.
+- **Scenes.** A scene (`ZDramaSituation`) is a small screenplay: roles cast with
+  NPCs (and optionally 47, `m_rHeroRole`), acts and lines, and output pins such
+  as `OnDone`. Its **controller** (`ZDramaController`) listens to the scene's
+  enable and start conditions and starts or stops it. Many scenes are routines
+  (a guard's patrol, staff idling); some move the story.
+- **Talk To** is an engine template around a scene: a prompt on an NPC that,
+  when pressed, sets an activation and lets the scene run. Inside it a
+  `ZDramaStateCondition` caches whether the scene has ended for good.
+- A condition operation's `ForceUpdateValue` input makes it evaluate again and
+  tell its listeners; the mod uses it after writing a field the condition reads.
+- A **scene clear** is the game tearing a mission's entities down, at unload or
+  restart.
+- **NPCs** are actors with an AI that thinks each frame and issues **movement
+  orders** (walk a path, stand) to their motion component, which moves the body.
+
+### 1.2 The mod today
+
+Two players each run the full game. One **hosts**; the other is the **guest**.
+The mod has two parts:
+
+- **core** (`core/`): game-independent C++: the connection, the reliable and
+  unreliable streams, messages (`Protocol.h`), and the session logic
+  (`Session`), which decides, for example, who drives each NPC. It talks to the
+  game only through the `IGameWorld` interface (`Session.h`), so it is tested
+  against a fake world (`core/tests/FakeWorld.h`) with simulated networks.
+- **plugin** (`plugin/Src/`): the game side, on the ZHMModSDK. `SdkWorld`
+  implements `IGameWorld`; detours on the game's functions watch pins
+  (`WorldScript`), conditions (`MissionPresence`) and movement (`ActorMotion`).
+
+NPC sync today: each NPC is driven by one game; in the other it is a
+**puppet**, placed every frame from the driver's stream, its AI skipped and its
+movement order held. Which game drives an NPC is decided on the host by rank:
+**contact** (a player fighting, choking or subduing it), the NPC **chasing** the
+guest's 47, an **investigation** it is on, then **proximity**; after a
+hand-over an NPC stays with its new driver for 8 s. Mission sync today: both games run the whole script; main
+sends mission values every few seconds (`Coop_StoryState`), fires a guest's
+interactions on the host (`Coop_ActionRequest`), grants Talk To conversations
+(`StorySync`), and merges presence at condition answers (`MissionPresence`).
+The symptoms that remain come from both games running the same scenes
+(section 2). A test channel (`test_control` in `HitmanCoop.ini`) lets scripts
+drive the mod; the tools are described in `BUILDING.md`. F2 opens the mod's
+in-game status window.
+
+## 2. The model
 
 **Each cause runs in one game. What it signals reaches both games' wiring once.
 The host's state is the reference.**
 
-| Thing | Where it runs | Why there |
+| Thing | Runs in | Why |
 |---|---|---|
-| A story scene | The game where its own conditions hold, on the host's say. If they hold in both, the host. | A scene about one player (their 47, their disguise, an NPC seeing them) is only true in that player's game |
-| A player's act: an interaction, a Talk To press | That player's game, on the host's say | It is the only game with that 47 |
-| An NPC's mind and body | The game driving it, as today | The NPC reacts to the player it is near |
-| The mission's state: values and states | Both games' wiring computes it. The host's copy is the reference. | One of the two has to be |
+| A story scene | The game where its conditions hold, granted by the host: the host when both hold it from the host's own play, the guest when only the guest's does or the guest's act or presence set it off on the host | A scene about one player (their 47, their disguise, an NPC seeing them) is only true in that player's game |
+| A player's act (an interaction, a Talk To press) | That player's game, granted by the host | It is the only game with that 47 |
+| An NPC's mind and body | The game driving it | The NPC reacts to the player near it |
+| Shared state (values and states) | Both games' wiring computes it; the host's copy is the reference | One of the two has to be |
 
 What travels:
 
 | What | Direction | Form |
 |---|---|---|
-| **Outputs**: what a scene or an act signals to the rest of the script | From the game that ran it to the other | The output pin, in order, once |
-| **Asks and grants**: may I run this scene, may I do this act | To the host and back | Request and answer |
-| **State**: every shared value and state | Host to guest | The value, with the host's sequence number |
-| **Presence**: is this player in that volume, in that disguise | Both ways | A bit per condition and player, as today |
-| **Scene lifecycle**: running, done, ended for good | From the game that ran it | Part of the scene table |
-| **Lines** | From the game that ran the scene | Keyed events |
-| **NPC stream** | From the driver | Unreliable, fenced by `authority`, as today |
+| Outputs (what a scene or act signals to the rest of the script) | From the game that ran it | The output pin, in order, once |
+| Asks and grants | Guest to host and back | Request and answer |
+| State | Host to guest | Every change of every shared key, in order |
+| Presence | Both ways | One bit per sensor and player |
+| Scene lifecycle (granted, running, done, ended for good) | From the host, and from the runner | Sequenced messages |
+| Lines | From the runner | Keyed events |
+| NPC stream | From the driver | Unreliable, fenced by `authority` (as today) |
 
-A scene's inside (its acts, its dialogue, its timing) runs once. Its outputs are
-the scene's interface to the rest of the wiring, and the other game's wiring gets
-exactly those, so it derives the same consequences itself: state, props, further
-scenes. The host's state stream then finds almost everything already equal, and
-corrects what is not.
+The receiving game never also runs the scene or the act. Its wiring gets the
+scene's outputs, so it derives the same consequences itself; the state stream
+then finds nearly everything equal and corrects the rest.
 
-This is host-authoritative: the host decides who runs what, and its state wins.
-It differs from the by-cause design in that nothing needs to know what caused a
-write, and nothing needs to drop a write. That design needed both, and experiment
-E14 showed the second has no mechanism through the hooks we have.
+**Engineering principles** the rest follows:
 
-It differs from protocol 46 ("replicate every pin event") in one thing, which is
-the whole point: the receiving game does not also run the scene or the act.
+- **One writer per decision.** The host decides who runs what and owns the
+  reference state; games never negotiate peer to peer.
+- **One unbroken stream per run.** Everything reliable goes over one ordered
+  stream, so nothing is lost, repeated or out of order within a sync run, and no
+  message needs a rule for that. Whatever breaks the stream ends the run; the
+  next begins with every value again.
+- **Level-triggered asks, fenced grants.** A game states what it currently
+  wants; a grant carries a revision, and anything under a stale revision is
+  refused.
+- **Decisions are pure functions in core**, tested with property tests over
+  many seeds with loss, delay and disconnects; the plugin only observes and
+  acts.
+- **Data-driven, never per mission.** Everything is derived from the bricks'
+  wiring by native type: story scenes, keys, casts, sensors.
+- **Dark launch.** A shadow mode compares before anything is applied, and the
+  behaviour change sits behind a switch both games must have on.
+- **Bounded and fail-safe.** Every queue is bounded; a hook that cannot be
+  installed turns story sync off rather than half on; the game says so.
+- **Observable.** Every decision is counted and logged so acceptance checks
+  read numbers, not impressions (section 4.11).
 
-## What it rests on
+## 3. Terms
 
-| Finding | Kind | Source |
-|---|---|---|
-| Every leaf value and state a prompt reads can be written natively, and holds: 56 of 56 bools and states | Shown | E0, E6 |
-| A scene's controller is told its conditions and never asks. Withholding that notification keeps the scene from starting, through its conditions announcing themselves again | Shown, 2 scenes | E2, E10, E11 |
-| A held controller also misses a stop, so a hold only goes on a scene that is not running | Shown, 1 scene | E12 |
-| Wired writes never pass the input-pin hook: 0 of the brick's 636 writing inputs | Shown, 2 runs | E14 |
-| A bool or state that changes announces it with an output of its own or of its instance: 344 of 344 changes, on 85 of the brick's 471 keys. Nearly all such outputs sat inside another signal (9 of 21,879 did not); whether the root of that chain names the cause was not measured | Shown, 1 run, bools and states only | E14 |
-| An output can be held in the output-pin hook and signalled later. Both branches hold the Talk To press; main holds a guest's interaction and fires it on the host | Shown, in play | both branches |
-| Signalling a scene's output on a copy that did not run it works: main's host does it when a guest's Talk To ends | Shown, in play, Talk To only | `origin/main` |
-| A Talk To started, spoke, ended and wrote state in a game that did not drive its NPC | Shown, 1 run, mission not at rest, NPC handed over by a bug | E13 |
-| A story scene displaces its NPC's routine scene, and the routine resumes afterwards | Shown, 1 NPC | E4 |
-| Letting a held scene go by replaying what was withheld works, and leaves a scene alone whose condition went false meanwhile | Shown, 4 scenes | E16 |
-| A held scene marked "ended for good" does not start when let go, and starts once the mark is cleared | Shown, 1 scene | E17 |
-| A running scene with no condition list stops, and starts again, when its controller is told so directly | Shown, 5 routines | E30 |
-| A scene's lifecycle can be given to a game that did not run it: write the field its condition answers from, tell the one condition that reads it to re-evaluate, and everything above follows | Shown, 1 scene and 1 prompt | E21 |
-| A sensor's output can be signalled by hand; what is wired to it follows, and the sensor's own answer stays as it was | Shown, 2 sensors | E21 |
-| A puppet looks right to the player watching it | **Open**, needs two players | E5 |
+- **Story scene**: a placed scene (`ZDramaSituation`) that writes shared state
+  through its own outputs, binds 47 (`m_rHeroRole`), or sits in a Talk To.
+  Every other scene is a **routine**. (172 of Dartmoor's 474 scenes are story
+  scenes; 3,069 of the game's 15,136.)
+- **Runner**: the game a story scene is granted to.
+- **Hold, let go**: a game's own copy of a scene is held (its controller is not
+  told its conditions) or let go. Not to be confused with **SceneRelease**, the
+  runner's report that a run has ended.
+- **Boundary output**: an output of a story scene, or of a member inside it with
+  a wire leading out of the scene. Known from the brick.
+- **Act**: a discrete thing a player does that the script hears of, at an
+  output pin (an interaction, a Talk To press). A pickup is not an act.
+- **Shared key**: a value or state the script reads or writes. **Local key**:
+  one whose every writer or every reader is the game's own presentation (audio,
+  music, camera, level meters). Classified by native type, not by mission.
+- **Entity-internal key**: a value or state inside a placed template of an NPC,
+  an item or a prop, worked out by whichever game drives that entity (an NPC's
+  AI state, a prop's own timers). Not mission state: NPC driving and the
+  entity's own channel cover it, and syncing it would fight the driver. The
+  rule (C6, `CatalogueRules::IsValueTemplate`): a state holder is mission state
+  if it sits directly in a brick, or inside nothing but value templates placed
+  there (`State`, `ValueBool_Basic`, `ValueBool_Timeout`, `ValueInt_StepCount`
+  and the like, told by the template's root name; templates that work a value
+  out are derived). A **state machine** is one key, the index of its current
+  state, and a value the mission scan finds to be one player's own (a hero or
+  camera sequence's, the shoe prints, where 47 sits) is no key. Floats are none:
+  no condition of a scene or Talk To in any mission refers to one (one drives a
+  scene's cooldown through a comparator; the cooldown's bool is a key). Anything
+  inside an NPC, an act, a role, a story scene or
+  Talk To, a prop, a sensor, or a music or HUD system belongs to that thing. Over
+  every mission this keeps 5,085 of the 5,432 values stories read or set
+  (sync-evidence.md, C6 and the apply test's corrections).
+- **Presence fact**: something a game knows about its own player: in a volume,
+  in a disguise, looking at something, within a distance.
+- **Key**: how both games name the same entity: the brick's resource id and the
+  member path inside it, as main's `SceneKeys.h` builds them.
+- **Order**: everything reliable goes over one ordered stream, so what the host
+  sends (state, grants, ends, committed releases, its outputs, answers) has one
+  order without numbers. The guest's messages that can change a mission
+  (`ChangesMission`: script events, items, bodies, who is down, acts) are counted by
+  the connection, the same at both ends; the host says how many it has applied.
+- **Apply scope**: what runs while the mod itself signals something in a game
+  (an applied value, a received output, an accepted act, a merged presence
+  output). It carries the origin of what is being applied: the host or the
+  guest.
+- **Origin** of a game's ask becoming true: the player whose deed raised it.
+  The game's own, unless it rose inside an apply scope, in which case it is that
+  scope's origin.
+- **Sync run**: from a guest's sync start (join, loading into a running
+  mission, reconnect) to its end. Main's own epoch counts mission loads; it is
+  unchanged. The host's scene table lives for the mission run, across sync runs.
+- **Revision**: a scene grant's number, the fencing token for everything sent
+  under it. **Lease**: how long a grant stays valid without its runner (section 7).
 
-## Scenes
+## 4. Components
 
-**Decided.** A **story scene** is one that writes shared state through its own
-outputs, binds 47, or sits in a Talk To. Everything else is a routine.
+### 4.1 Catalogue
 
-**Shown (scratch):** that is 3,069 of the game's 15,136 scenes and 172 of
-Dartmoor's 474. A wider rule that also counts writes by the acts and lines inside
-a scene gives 4,236 and 199; on Dartmoor the 27 extra are mostly patrols, loops
-and ambient talk, and five are reactions that write state, such as "React to
-bell". The narrow rule is chosen so that guards on patrol are not held.
-What it costs is listed under "Known gaps".
-
-### One rule for who runs a scene
-
-1. **Both games hold every story scene**, from mission load.
-2. A held controller that is told its enable and start conditions are both true
-   **asks** the host. A scene with no condition list counts as told true at load;
-   such a scene is held by telling its controller that its own, empty enable
-   operation is false, which stopped and restarted five running routines (E30).
-3. **If both games ask, or only the host does, the host runs it. If only the
-   guest asks, the guest runs it**, provided the shared keys the scene's
-   conditions read have the same values in the guest as on the host. The ask
-   carries those values. If they differ, the guest is ahead of the host or
-   wrong, and the ask waits: the guest's own state is a prediction, and a scene
-   is not started on one.
-4. The game that runs it lets its controller go. The other keeps holding and is
-   sent the scene's outputs, its lifecycle and its lines.
-5. **An NPC's story scenes run in one game at a time.** While a scene is running,
-   another scene that needs one of its NPCs is granted to the same game, where
-   the engine arbitrates between them as it always did. If only the other game
-   asks for it, the host uses the scenes' authored priority lists: when the
-   asker outranks the running scene, the host ends that grant and gives the asker
-   one; otherwise the asker waits.
-
-**Shown (scratch):** 2,646 of 2,886 placed story scenes carry a priority list, and
-154 have no condition list at all. The priority property's name is a hash match,
-not read from a header.
-
-That one rule places every kind of scene without knowing what kind it is:
-
-| Scene | Who asks | Runs in |
-|---|---|---|
-| Reads only shared state | Both, because both have the state | The host |
-| A Talk To | The game where it was pressed | That game |
-| Gated on a player's place, disguise or items | The game whose player satisfies it | That game |
-| Gated on an NPC seeing or hearing 47 | The game that drives the NPC and whose 47 it sees | That game |
-| Gated on two per-player facts that different players satisfy | Neither | Nowhere, which is right: no one player satisfies it |
-
-So per-player facts need no replication for scenes: each game answers its own
-scene conditions from its own player. **Shown (scratch):** 446 scenes bind 47, and
-818 of the 2,623 other state-writing placed scenes read a per-player input. The
-earlier draft sent those bits to the host and had the host work out whose scene
-it was; 66 of the 151 placed scenes about 47 that read a per-player input (of
-263) read a kind of condition the mod
-cannot send today, and a scene gated on "an NPC sees 47" cannot be computed for
-the guest in the host's game at all, because NPCs do not perceive the partner's
-stand-in.
-
-**Open decision:** when both ask, "the host" is the simple tie-break. "The game
-already driving the scene's NPCs" would mean fewer handovers and fewer puppets
-near the guest. It is not chosen here because it has not been thought through
-against a paired run.
-
-**Known limit.** A scene that binds 47 and reads only shared state (78 of the 263
-placed ones, scratch: 47's remark after a clue, banter during an escort) is asked by both
-and runs on the host, so the host's 47 speaks even when the guest's deed set it
-off. State is right; the speaker may not be. Picking the right 47 needs to know
-who caused the state, which is what this design avoids. It can be added later
-as a hint without touching correctness.
-
-### Holding and letting go
-
-- A hold is placed at mission load, before the script's first notification, in a
-  game that is in a session. A host that was playing alone holds its story
-  controllers that are not running when a guest connects; those already running
-  are the host's.
-- **Letting go replays** the withheld `(listener, condition, value)` calls into
-  the original method. That needs no knowledge of the scene's conditions.
-  **Shown (E16):** it starts a held scene at once, on four scenes with three
-  kinds of condition, and it does not start one whose condition went false
-  again while it was held. The game passes the condition as a reference to a
-  temporary on the caller's stack, so the hold keeps a copy of what it points at
-  and replays that.
-- **A scene that has run** in this mission is granted again only to a game whose
-  own conditions for it went false and came true again since. The scene table
-  says what has run, also to a guest that joins late.
-- **A held copy of a scene that ran elsewhere** is dealt with by its kind
-  (E17). One authored to end for good gets `m_bIsTerminated` written: a held
-  scene marked that way was told its condition was true and did not start, and
-  started at once when the mark was cleared. A repeatable one is let go
-  *without* replay, so its controller hears nothing until its conditions next
-  change (inferred from how a release without telling behaved in E11). `Done`
-  is no lever: on a scene that never ran it changed no field, and whether the
-  scene then started differed between two runs.
-- A controller whose entity is deleted, or whose scene is cleared, has its record
-  dropped without a replay.
-- The hooked method is found by its code bytes, recorded once and checked at
-  load. Today the probe takes a slot number typed by hand. A game where the
-  check fails does not hold scenes, and story sync is off for that session.
-
-### The scene table
-
-The host keeps one record per story scene per mission run: who runs it, a
-revision, whether it is running, how often it has run, whether it ended for good.
-
-- **Asks are level, not events.** A game asks for as long as its held controller
-  would start, and withdraws when that stops. The host looks again when a scene
-  ends. Nothing needs a retry timer.
-- **The revision fences a grant.** Outputs and lines carry it; the host refuses
-  any under another revision.
-- **The host ends a grant** when an NPC of the scene's cast leaves the runner
-  (contact, chase, a knock-out, a death), when a scene that outranks it has to
-  run in the other game, or when the runner stops asking before the scene
-  started. It sends `SceneEnd` with a new revision, and the runner's
-  controller is told its enable condition is false. Whether a running scene
-  ends cleanly that way is open (E18).
-- **Release.** The runner sends release after the scene's last output. The host
-  commits the outputs, then the release. Neither game treats the scene as over
-  before that, so a prompt does not come back for a round trip.
-- **The table answers lifecycle** in every game that holds the scene, the host
-  included: conditions that read "is this scene running, done, ended for good"
-  are answered from the table. **Shown (E21):** no hook is needed for "running":
-  a scene's answer as a condition is its `m_bIsRunning` field, so the holding
-  game writes that field on its held copy and signals `ForceUpdateValue` on each
-  operation that reads the scene directly; what is above those follows by
-  itself. "Ended for good" is cached in a `ZDramaStateCondition`'s own value and
-  can be written the same way.
-  The host's own Talk To press goes through the table like the guest's.
-- **The game that last ran a scene keeps reporting its lifecycle** after the
-  release, by polling its own copy. The mission can reset a scene that ended for
-  good (104 story scenes authored to end for good have `Reset` wired; scratch),
-  and a wired `Reset` passes no hook.
-
-### What a scene sends
-
-**Decided.** While a scene runs, each of its **boundary outputs** is sent to the
-other game, which signals the same output on its own held copy. The engine there
-delivers it to whatever is wired, exactly as if the scene had run.
-
-- A boundary output is an output of the scene itself. That set is known from the
+- **Story or routine** is decided per placed scene from the brick's blueprint
+  when its factory is built (main's `OnBlueprint` detour), before any of its
+  entities exist, by the rule in section 3. At a controller's first
+  notification the hold looks up its scene: the controller's first scene in
+  `m_aDramas` (+0x28, E16c) and that scene's member id.
+- The full catalogue is scanned once the mission is up (`SdkWorld`'s mission
+  scan and `MissionGraph` walk): every story scene with its controller,
+  boundary outputs, cast roles and hero role; every shared and local key; every
+  presence sensor. It is checked against `tools/mission-census.py` for the same
   brick.
-- An output of something inside the scene with a wire leading out of it (an act
-  wired straight to a setter) is also a boundary output. **Shown (scratch):** 86
-  of the 446 scenes about 47 have one. Signalling an inner output on a held copy
-  would also reach whatever it is wired to inside the scene; whether that
-  disturbs the held scene is open (E33). If it does, the key such a wire writes
-  is sent as its value under the grant instead: the one case where a value
-  travels from the guest.
-- An output is queued in the hook before the game's function runs, so it travels
-  ahead of the state it causes, and it carries the sender's own sequence number.
-  The receiving game's wiring has then already done the write when the host's
-  value for it arrives, and the two agree.
-- An output also reaches other scenes' input pins: 400 `Done`, 53 `Reset` and 7
-  `Start` wires lead from one story scene to another (scratch). `Done` reaching a
-  held copy that never ran changed none of its fields (E17), but its effect on
-  a later start was not consistent, so this stays open. Any output a held copy
-  sends that the mod did not signal is swallowed.
-- `origin/main` sends one command when a guest's Talk To ends and the host
-  signals `Proceed`, `Success` or `OnDone` on its Talk To. This is that, for every
-  output of every story scene, in both directions.
+- Both games exchange a digest per brick (section 5). A brick whose digest differs is
+  not synced: its story scenes are let go in both games, which run them as today,
+  both logs name the brick, and F2 says how many are left out.
+- **State holders** (`CatalogueRules.h`): `ZValueBoolBasic`, `ZValueBool`,
+  `ZPersistentBool` and `ZHM5ValueEntity_bool` (field `m_bValue`, `m_Value`),
+  `ZValueInt_Basic`, `ZValueInt` and `ZHM5ValueEntity_int32` (`m_nValue`,
+  `m_Value`), `ZStateControllerEntity` (which of `m_States` is current), and a
+  `ZStateEntity` in no machine (`m_bIsCurrent`). A machine is synced whole or not
+  at all. Every other value type works one out or passes one on; floats are left
+  out (section 3). Found in Freeform Training and Dartmoor
+  with `catalogue types`.
+- **Measured in Dartmoor:** 171,301 state holders in 15 bricks; the same keys,
+  kinds, types and digests after a restart and after a fresh load from the menu.
+  Bricks are named by their key, not their resource id: two scene parts can
+  share one.
+- **The catalogue holds mission state only** (section 3, C6): the walk descends
+  into value templates and nowhere else. Which templates are value templates is
+  recorded when their blueprints load. It waits for the mission scan, which knows
+  each player's own values. An entity is one key, under its placement.
 
-### When the runner is lost
+### 4.2 Scene hold
 
-A scene whose release never arrived counts as not run. Continuing a scene from
-the middle is not supported: no scene input wired in Dartmoor is a seek.
+Every story scene is held in both games from its controller's first
+notification, and stays held except while its game is the runner.
 
-**Open decision:** what the guest does when the host is gone. Letting every hold
-go would start every scene whose conditions still hold, including ones that
-already ran. E17 gives the two levers that prevent it (see "Holding and letting
-go"), each seen on one scene. Recommended: let go under those rules, once the
-whole procedure has been run solo against the bot as host; until then story
-sync ends, holds stay, and the game says so.
+- The controllers' listener method (`ZDramaController`, `IBoolConditionListener`
+  slot 5) is found by its code and the one table entry that holds it, and
+  routed through `SceneHold` at startup (E16b; `SceneHoldCode.h`). In
+  production it is installed for every session.
+- A held controller's notifications are withheld, the latest value per
+  condition kept. A controller whose scene is not yet classified (section 4.1)
+  is held and let go at the scan if it is a routine.
+- **Letting go** tells the controller the current value of its enable and start
+  conditions, read from the conditions themselves (the `tell` the probe uses,
+  E30). Replaying the kept calls is the shown alternative (E16, E16b).
+- **The runner** lets its copy go at the grant, and holds it again once its run
+  has ended and the scene has stopped (a hold placed on a running scene misses
+  its stop, E12). Every other game keeps its copy held.
+- A scene's teardown is let through: nothing is held from the mod's scene clear
+  until the game has deleted the scene's entities, and what was held is
+  forgotten then (E16b).
+- **Escape.** A held scene can start without a notification when its
+  conditions already hold as its controller comes alive (2 of 109 on Dartmoor,
+  E16b; holding the controller's decision does not prevent it, E16c). Each game
+  checks its held story scenes' `m_bIsRunning` once a second, and once more
+  right before it first writes a copy's lifecycle (4.3); copies whose lifecycle
+  it writes itself are skipped after that. A start hook instead of the field is
+  check C3.
+  - A game that finds an escape reports it to the host and keeps the copy's
+    outputs queued, not signalled, until the host has decided.
+  - The host decides once per escape, by the first rule that applies:
+    1. the scene's `Start` pin is wired from a story scene whose record is
+       Running or Ending under the revision the reporting game last knew of
+       it: that scene's runner (a follow-on; check C5). The report names those
+       revisions, so a start that reaches the other game late is not adopted
+       under a later run of its source;
+    2. the record is Idle and its copy escaped in a game the grant rule, with
+       rules 4 and 5, would pick: that game;
+    3. otherwise no game.
+  - A chosen game becomes the runner: the record goes to Running (`SceneGrant`
+    as if granted, the edge used) and the copy's queued outputs are sent. In
+    every other game the copy is stopped by telling its controller its enable
+    condition is false (E18 checks that this ends a story scene), its queued
+    outputs are dropped, and what it wrote is a prediction the state stream
+    corrects.
+- **A scene that ran elsewhere.** One authored to end for good gets
+  `m_bIsTerminated` written on the held copy, which then does not start when
+  let go (E17). A repeatable one stays held.
+- If the method is not found, or its entry cannot be written, story sync is off
+  for the session and the game says so.
 
-## Acts
+### 4.3 Scene table (host)
 
-**Decided.** A discrete thing a player does that the script hears of is held in
-the guest and asked of the host.
+One record per story scene per mission run, owned by the host in core; the
+guest keeps a copy from the sequenced stream. When a scene runs is decided only
+on the host, from two levels, so no edge is ever compared across the two
+games.
+
+**Asks are levels.** A game's ask for a held scene is true while the scene's
+enable and start conditions are true in that game, read from the conditions
+themselves as letting go reads them (a scene with no condition list counts as
+true). Each game reports its ask when it changes, with the origin of a rise.
+
+- **H**, the host's ask, comes from the host's own copy.
+- **G**, the guest's ask. The guest sends the values of the shared keys the
+  scene's conditions read with its rise, and again whenever they change while
+  it asks. G **becomes true** on the host the first time those values equal the
+  host's (floats within their rate-limit tolerance), so a guest asking on a
+  prediction the host does not share is not counted. From then on only the
+  guest's withdraw makes G false; later changes of the host's values do not.
+  While the guest is absent (from the host's lease running out, section 7,
+  until its next sync start) G keeps its last value but is never granted to:
+  a lost connection is not a withdraw, and a reconnect is not a rise. G ends
+  when the guest withdraws after coming back, or when it is gone for good.
+
+**A scene runs once per rise of `H or G`**, as the host sees it:
+
+- When `H or G` rises, the record's **edge** is set pending. Whenever `H or G`
+  is false, a pending edge is dropped, as the engine would drop a start whose
+  conditions went false; nothing is granted while neither game asks.
+- A pending edge is used up only by a run that **started**. A grant that lapses
+  before its copy started, or a run the host ends (below), leaves it pending,
+  and the scene is granted again by the same rule.
+- A run that ended by itself uses its edge: the scene runs again only after
+  `H or G` falls and rises again. A guest whose ask becomes true by applying the
+  host's state therefore raises nothing while `H` is true, and a guest joining
+  a running mission raises nothing for a scene the host has run.
+
+**Who runs it (the grant rule).** The host applies it once per tick, after
+collecting both games' asks and its own state changes; a rise of G alone waits
+one tick, so an H that rises in the same or next tick wins. For a pending edge:
+
+1. If only **G** is true, the guest runs it.
+2. If **H** rose with origin guest (inside an apply scope of the guest's act or
+   presence), the guest runs it if G is true within 1 s; otherwise the host.
+3. Otherwise the host runs it (decision D1). So a scene about one player runs in
+   that player's game, and a scene that shared state alone sets off runs on the
+   host.
+4. **One game per NPC.** While a story scene is Granted, Running or Ending,
+   another story scene that needs one of its NPCs is granted only to the same
+   game, and only while that game asks; otherwise it waits. Where its NPCs are
+   in scenes of both games, it waits until one of those is done. Nothing is
+   preempted. A scene is not granted at all while one of its cast is in contact
+   with, or chasing, the other game's player; it waits. A scene whose cast
+   cannot be known from the brick (below) runs only on the host, where the
+   engine arbitrates between the host's scenes as it always did.
+5. **One Talk To at a time** across both games (decision D2): a scene in a Talk
+   To is not granted while another Talk To's record is Granted, Running or
+   Ending. Talk To is an engine template, not a mission.
+
+An ask that rises after the apply scope has closed (a delayed trigger, a
+timeout) keeps the scope's origin only as check C2 provides.
+
+**Cast.** A scene's cast is taken from the catalogue: each role's NPC is placed
+in the brick, or comes from a provider that can bring only one NPC (in
+Dartmoor 434 of 474 scenes; E9). Roles a provider fills from several NPCs, or
+that cannot be resolved from the brick, make the cast unknown, and rule 4 puts
+such a scene on the host.
+
+**Lifecycle** is answered from the table in the game that is not the runner:
+from the grant, it writes `m_bIsRunning` on its held copy and signals
+`ForceUpdateValue` on each operation that reads the scene directly; at the end,
+or when a grant lapses, it writes it back. "Ended for good" is written into the
+`ZDramaStateCondition`'s value the same way. Shown on one scene and one prompt
+(E21); over a whole run on a held copy it is check E21b. The runner's own copy
+is left to the engine. The game that last ran a scene keeps reporting its
+lifecycle after the run, by polling its own copy, because a wired `Reset`
+passes no hook. Pins wired into a held copy arrive in both games, from wiring
+both run or from a boundary output sent (4.4), and act on it natively. A `Start`
+pin starts a scene past its controller, so in the game that does not run the
+source scene it is an escape, stopped as in 4.2.
+
+Record states and transitions:
+
+| From | Event | To | Action |
+|---|---|---|---|
+| Idle, edge pending | the grant rule picks a runner | Granted(runner, rev+1) | `SceneGrant` sequenced; the other game mirrors "running" |
+| Idle | an escape found in a game that should run it (4.2) | Running(that game, rev+1) | `SceneGrant` sequenced as if granted; the edge is used |
+| Granted | the runner's copy starts (after D3's wait) | Running | `SceneLifecycle(running)` from the runner; the edge is used |
+| Granted | the runner reports its copy has not started 2 s after it was let go, or it withdraws | Idle, edge still pending if `H or G` | the runner holds its copy again; `SceneEnd`; the other game writes its mirror back. The edge stays pending but is granted again only after something that could let the copy start has changed (a cast NPC's driver, life, consciousness, contact, chase or investigation, or the asks) or 30 s have passed; repeated lapses are logged |
+| Granted, Running, Ending | `SceneRelease(rev, done)`: the copy stopped by itself, also when a `SceneEnd` was on its way | Idle (ended for good if authored so) | the host commits the outputs, then the release; lifecycle "done"; the run counts |
+| Granted, Running | a cast NPC leaves the runner (contact, chase, knock-out, death) | Ending(rev) | `SceneEnd(rev)` sequenced; the runner tells its controller enable false (E18), waits for the scene to stop, then sends `SceneRelease(rev, stopped)` |
+| Ending | `SceneRelease(rev, stopped)` | Idle, interrupted, edge pending again | committed outputs kept for the next run's swallowing |
+| Granted, Running | `SceneRelease(rev, lease lost)`: the runner's lease ran out on its side (section 7) | Idle, interrupted, edge pending again | as for Ending |
+| Running, Ending | the runner reports its copy did not start or is not running (an adopted escape it no longer has, a lapse crossing a `SceneEnd`) | Idle, interrupted, edge pending again | as for Ending |
+| Granted, Running, Ending | the host's lease on the runner runs out | Idle, interrupted if it started, edge pending again | section 7 |
+
+The runner answers every `SceneEnd` with a `SceneRelease`, also when its copy
+is already held (the grant never reached it, or the copy lapsed or finished
+first); the host ignores a release under a revision that is no longer current.
+A rise of `H or G` during a run is a new edge: the scene runs once more after
+it.
+
+**Interrupted runs.** A run the host ended does not count: its edge is pending
+again, and it is granted again by the same rule once the asks allow it (the
+contact or chase over). Outputs the interrupted run had committed are swallowed
+when the next run signals them again, in both games (check E18b), so their
+consequences do not repeat.
+
+### 4.4 Outputs
+
+While a scene runs, each boundary output it signals is queued in the output-pin
+hook before the game's function runs, and sent with the sender's sequence
+number and the scene's revision. The other game signals the same output on its
+held copy; the engine delivers it to whatever is wired. Any output a held copy
+sends that the mod did not signal is swallowed.
+
+- The host accepts a runner's outputs under a revision until it has committed
+  that revision's `SceneRelease`, even after it sent `SceneEnd`: the runner's
+  own wiring has already run them. Outputs, values and releases under a
+  revision the host has committed, or whose lease ran out on the host, are
+  refused (I6). The host still acknowledges their message numbers, so the
+  stream and repair correct what they changed in the guest's game (4.6).
+- An inner member's output with a wire out of the scene is sent the same way.
+  If signalling it on a held copy disturbs that copy (E33), the key the wire
+  writes is sent as a value under the grant instead (`RunnerValue`).
+- In the receiving game, everything the mod signals runs inside the apply scope,
+  which the output hook sees, so nothing is held or sent again. This replaces
+  `ReplayScope` and its 1000 ms echo window.
+- Generalises main's `Coop_Pin` and its firing of a guest's Talk To end on the
+  host, to every boundary output in both directions.
+
+### 4.5 Acts
 
 1. The guest's output-pin hook holds the act's output and sends
-   `Request{seq, key, pin, value, applied}`. `seq` is the guest's own counter;
-   `applied` is the host sequence number the guest had applied.
-2. The host refuses if the key is unknown, or if a value that output's wiring
-   writes has changed since `applied`: the other player got there first. It
-   answers `accept` or `reject` naming `seq`, and gives the same answer if asked
-   again.
-3. On accept the host signals the output on its own copy. Its wiring runs once.
-4. On accept the guest signals its held output inside the apply scope. Its wiring
-   runs once.
-5. On reject the guest drops it. Nothing ran, so nothing is undone.
-6. The host's own act is not asked. Its output is queued for the guest as the
-   host's game signals it, ahead of the state it causes, and the guest signals it
-   on its own copy. Both branches send a fired act to the partner today
-   (`Coop_Pin`), main after the state.
+   `Request{id, key, pin, value}`.
+2. The host performs requests in order, if its game can: the key is known there, and
+   not everything the act sets is so already (a milestone it has reached itself counts
+   as done). Meant, and not built: the entity's own enabling condition (the
+   interaction's, or the Talk To prompt's) still holds; where to ask it is part of
+   check E29. An act its game cannot perform yet (another one is still running)
+   waits up to 10 s, and the ones behind it wait too. The host answers every request
+   once: done, impossible or busy. The guest has at most 8 requests without an answer
+   (I9); an act beyond that is not asked.
+3. On accept the host signals the output on its copy inside an apply scope whose
+   origin is the guest, so a scene it sets off is the guest's (4.3 rule 2). The
+   guest signals its held output inside its own apply scope. Each wiring runs
+   once.
+4. On any other verdict (impossible, busy, too many waiting, or the run ended first)
+   the guest drops the act; nothing ran. The player is told which, and an act that
+   waits longer than 1.5 s says so. A milestone the guest had reached counts as not
+   reached, so it can be reached and asked for again. A player who leaves the mission
+   is told nothing.
+5. The host's own act is not asked: its output is sent to the guest ahead of the
+   state it causes, and the guest signals it.
+Generalises main's `RequestAction` / `Coop_ActionRequest`, which has no request
+id, no answer and a list of twelve pin names. Built (`MissionSync`) behind `[sync] acts`
+with `[sync] full`: rules 1 to 4, for the interactions main already holds at
+the guest. The host's own acts (rule 5) still travel main's way. Where to hold an interaction (the
+native action's output or its wrapper's) is check E29.
 
-**Shown:** `origin/main` does steps 1, 3 and 4 for a guest's interactions as
-fire-and-echo, chosen by entity type and wiring, not by mission (`RequestAction`,
-`Coop_ActionRequest`). It has no request id and no answer, covers a list of
-twelve pin names, and judges duplicates by time windows. Its one guard against a
-double press is to drop a request whose effects already read true. Steps 2 and 5
-are new.
+### 4.6 State stream
 
-**Not acts:** a pickup. The item is in the inventory before the script hears of
-it, so there is nothing to hold. The item channel carries the fact, and applying
-it fires the spawner's `OnPickup` in the receiving game, as today.
+- **Capture (host):** at the output a key sends when it changes, with a
+  per-frame poll as the backstop (E14). Bools, state machines (an index) and int
+  values with a `SetValue` input (E22). Plain counters (`ZValueInt`, no pins) by
+  polling, and written by their field on the guest (E22). Today `MissionSync`
+  only polls, every 0.5 s: a value that changes and returns in between is not
+  sent.
+- **Send:** values, never operations: what changed since the last message, with how
+  many of the guest's messages the host had applied when it read them. A run begins with every value (the snapshot), as fast as the connection
+  takes it; what changes meanwhile goes after its last part, so no older value
+  follows a newer one.
+- **Apply (guest):** if the key already has that value, nothing; otherwise
+  signal its native absolute input (or write the field; a machine through its
+  state's `SetCurrent`) inside the apply scope, origin the host, and read back.
+  What the game holds then is believed, whether it took the value or not, and so
+  is what the value's wiring changed. A key this game has left alone takes the host's
+  value at once. A key that changed here (the output of an act or a scene, a timer, an
+  NPC trigger, the wiring of any of them) takes a host value only once the host has
+  applied every message the guest had sent that can change a mission, since any of them
+  may be its cause or
+  change it again on the host; so does one that still differs from an earlier change.
+  A change undone at once is still a change. A host value that arrived meanwhile is
+  applied as soon as the host has caught up, and what the host did not do is repaired
+  then. Applied means carried out: while the host's game is still working on one (an
+  item the guest picked up is on its way), it does not say so. This is client-side
+  prediction. Waiting per key instead
+  is not possible: the guest does not know which keys the host's wiring will
+  change for a message.
+- **The guest's own writes** (timers, NPC triggers, routines) are predictions;
+  nothing sends them.
+- **Repair (guest):** the host sends a **checkpoint** every 0.5 s: how many of the
+  guest's messages it has applied, sent after that
+  tick's values, so its acknowledgement covers everything applying those
+  messages changed. A key that differs from the host's copy at two checkpoints
+  in a row is repaired once with the host's value, once the host has applied
+  every guest message that can change state. Keys
+  written by the boundary outputs of a scene the guest is running are compared
+  after its run; nothing else is exempt, so a wrong key behind an open ask is
+  repaired too. A key still different after three repairs is **contested**: left
+  alone until the host's value changes, which starts afresh. The guest's log names it,
+  F2 counts it. Its
+  repairs are also forgotten once it has stayed equal for 20 checkpoints (10 s):
+  equal
+  once is not settled, the guest's own logic may take it back every second, and
+  each repair fires the key's wiring.
 
-**Open.** At which output to hold an interaction: the native action's (every prop
-then animates a round trip late) or the wrapper's (its inner toggles have run by
-then). And whether a guest's act fired on the host reaches things meant for one
-47 only, such as a camera or a teleport. E29 runs both on Dartmoor's props.
+### 4.7 Presence
 
-## State
+A sensor's own answer is never altered: a scene reading it sees its own game's
+player only, which is what keeps asks and origins right. Where a sensor's
+**outputs** are wired to something, both games make them behave as one sensor
+for "either player": each game publishes its own bit when its sensor's output
+fires, and in each game the output hook applies:
 
-**Decided.** The host sends every change of every shared key. The guest applies
-it, and keeps a copy of the host's table.
+| Own bit | Other's bit | Then |
+|---|---|---|
+| rises | false | the native "entered" passes |
+| rises | true | the native "entered" is swallowed: "either" was already true |
+| false | rises | the mod signals "entered" on its copy, origin the other player |
+| falls | true | the native "left" is swallowed: "either" is still true |
+| true | falls | nothing |
+| false | falls | the mod signals "left" on its copy |
+| falls | false | the native "left" passes |
 
-- **The catalogue** is a scan of each brick's wiring: every value and state a
-  condition reads or a setter writes, including those inside template instances.
-  After the scan both games exchange a digest per brick. A brick whose digest
-  differs is not synced, and is named in the log.
-- **Bools and states first.** **Shown (E22):** an int and a float value with a
-  `SetValue` input took an absolute value, held it, and sent `OnValue` on each
-  write, so they can be captured and applied like bools. The plain counter type
-  (`ZValueInt`, such as "Clues found") has no pins at all: its field can be
-  written and holds, but nothing announces a change, so it is found by polling
-  only. Not checked: vectors, colours, and the rate of each type. **Shown
-  (scratch):** three float values fed by a sorter, a music mixer and a level
-  meter sent about 21,000 outputs in one run, so floats need a rate limit or
-  the local class before they are sent.
-- **Shared and local keys.** A key is **local**, not sent and not compared, when
-  everything that writes it or everything that reads it is a game's own
-  presentation: audio, music, a level meter, the camera. The class is worked out
-  from the brick's wiring by native type, not per mission, and is part of the
-  digest. Everything else is shared, including a key a per-player sensor writes
-  and the script reads. **Shown (scratch):** in the E14 run 12 keys had only
-  presentation or sensor natives at the root of their changes, about half of all
-  bool and state changes; none is read by a story scene or a prompt. The wiring
-  and the run-time root can disagree: the wind flag roots at an audio event in
-  the trace and at a random timer in the wiring.
-- **Capture on the host** is at the output a key sends when it changes, with the
-  per-frame poll that E14 used as the backstop.
-- **What is sent** is the value, never an operation. Each change carries the
-  host's sequence number. Numbers are contiguous; a gap means resync.
-- **Applying in the guest:** read the key; if it already has that value, do
-  nothing; otherwise signal its native absolute input inside the apply scope, and
-  read back.
+A sensor wired one way only (sets and never clears) needs only the rising rows.
+Signalling a sensor's output by hand works (E21). Replaces main's merge at the
+answer (`MissionPresence` hooking the getter of every Talk To's and every hero
+scene's enable condition). **Mission story steps should answer for
+either player**, as main has it: a step is about the team, not about who runs a
+scene. Main merges in the condition itself, so every reader sees it, and some
+conditions are read by a step and a scene both ("47 wearing fight gear"
+completes "Disguise as Quinn" and lets a guard step aside). Before scenes are
+granted by their asks, the merge has to be the step's alone, or those conditions
+listed (C7).
 
-**The guest's own writes.** Its wiring still runs whatever is not a held scene
-or a held act: timers, triggers on NPCs, death wiring, routines. Those writes are
-predictions. Nothing sends them. The host's wiring runs the same and its value
-arrives.
+### 4.8 NPC driving
 
-**Repair.** The guest compares its live values with its copy of the host's table.
-It needs no fetch.
+- One game drives each NPC, chosen by a pure policy function in core. Its one
+  story input is **`sceneOwner(npc)`**: the runner of a story scene with that
+  NPC, from grant to the end of the run. Rank: contact, guest chase,
+  `sceneOwner`, investigation, hold, `talkTarget` (an NPC with a story Talk To
+  prompt within 8 m of a player stays with that player's game), proximity.
+  Done: `npcs::ChooseNpcOwner` (`core/include/coop/NpcPolicy.h`), tested rank
+  by rank; the session gathers the facts and calls it. Until the scenes part its story
+  input is worked out from main's signals (the Talk To grant, the two games'
+  story talks, scene flags and claims, and the rule that a scene which has run
+  in both games keeps its driver); then it is the scene table's runner, and the
+  function does not change.
+- Contact or a chase that takes a cast NPC from the runner ends the grant
+  (4.3). Rule 4 does not grant the scene again while that contact or chase
+  lasts, so this cannot loop.
+- It replaces the story inputs on main: `StoryTalkOwner`, `NpcFlag_StoryScene`,
+  the story claim kinds of `NpcClaim` (`NpcClaim_StoryScene`,
+  `NpcClaim_StoryTalk`; `NpcClaim_Contact` stays), and the interim
+  scene-episode rule.
+- The hold time after a hand-over restarts when a scene ends.
+- **In main:** a puppet's AI is skipped and its movement order is held; at the
+  hand-back the held order is ended so its AI orders afresh (E35 to E38).
+- The game that does not run an NPC's story scene stops that NPC's routines
+  (telling their controllers they are disabled, E30) and holds them while the
+  scene runs elsewhere, so their next notification does not restart them; it
+  lets them go when the scene ends. The routine's acts and lines then do not run
+  next to the scene.
 
-- The guest numbers every reliable message it sends: asks, requests, outputs,
-  presence, and its item, kill and door events. The host sends a **mark** every
-  fixed number of its frames: its sequence number, and the last guest message it
-  has applied. That interval is a clock. It damps repair and decides nothing
-  else.
-- A key that differs from the host's copy is repaired only if it differs at two
-  marks in a row and the host had applied everything the guest sent before the
-  first. So a correct prediction that is merely ahead of the host is left alone.
-- A game does not repair a key inside a scene it is asking for or running; those
-  are compared after the release. A Talk To's activation is such a key: the press
-  sets it only in the game that runs the scene.
-- A repair applies the host's value once. It never reverts and re-applies, never
-  uses a relative input, never writes a computed condition or a scene's fields.
-- **Contested keys.** A key that still differs after three repairs is contested:
-  left alone, listed in the F2 window with what last wrote it, and left out of the
-  pass criteria. Holding whatever rewrites it was considered and dropped: holding
-  the outputs of an act or of a derived value stops everything wired under it.
-  It can come back for timers once shadow mode has named some. **Shown
-  (scratch):** 320 writing inputs game-wide have a random timer among their
-  causes; Dartmoor's 20 are ambience plus three flags.
+### 4.9 Presentation
 
-**Open.** A wrong prediction's side effects stay: a line of narration, an
-objective event. Shadow mode counts how often; E31 measures what one costs.
+- A story scene's line is an event from its runner, keyed `(line, speaker,
+  revision, run)`. The other game plays it on the puppet as audio, subtitle and
+  lip-sync only, with its output pins swallowed (E20). Repeats are dropped by
+  key, not by time.
+- Narration and cues wired to state or to an output are not sent: they play when
+  the output is signalled or the state applied.
+- The six voice timing constants in `WorldScript.cpp` go with keyed lines; the
+  three duplicate and echo windows go with the apply scope.
 
-## Presence
+### 4.10 Core–plugin interface
 
-A per-player fact is one a game knows about its own player: in a volume, in a
-disguise, looking at something, within a distance.
+Core decides; the plugin observes and acts. The interface `IMissionWorld`
+(`core/include/coop/MissionWorld.h`, beside `IGameWorld`, implemented by `SdkWorld`)
+carries everything; core polls it once per tick.
 
-**Decided.**
+Built, for the value sync and the answered actions: `MissionCatalogue` (every key and
+a digest per brick), `ReadMissionValues`, `ApplyMissionValue` (with what the game
+holds afterwards), `MissionSyncTakes` (what main's channels leave alone), `TakeActs`
+and `ResolveAct` (guest), `PerformAct` (host). The tables below are what the whole
+design needs; names not in the header are plans.
 
-- **Its answer is never altered.** A scene that reads it sees its own game's
-  player only. That is what makes the scene rule work.
-- **Its outputs are merged.** Where a sensor is wired to something, "someone is in
-  the room" should hold for either player. Each game publishes its own bit when
-  its sensor's output fires. The host signals the sensor's output on its own copy
-  when the guest's bit rises and its own is not already true, and a "left"
-  output is held in either game while the other player's bit is still true.
-- A sensor wired one way only, which sets and never clears, needs no merge: the
-  first player's edge is the edge.
+| Plugin to core (collected each tick) | Meaning |
+|---|---|
+| `ListStoryScenes` | the catalogue's story scenes: key, cast or unknown, binds 47, in a Talk To, authored to end for good, the shared keys its conditions read, its boundary outputs |
+| `ListKeys`, `BrickDigests` | shared and local keys; a digest per brick |
+| `CollectSceneEvents` | per held scene: its ask became true or false (with the origin of a rise), the runner's copy started or stopped, an escape found |
+| `CollectOutputs` | boundary outputs this game's runner copies signalled; acts held (guest) or fired (host); each with its key and pin |
+| `CollectStateChanges` (host) | shared keys that changed, with their new value |
+| `CollectPresence` | this game's sensor bits |
+| `CollectLines` | lines started or stopped by this game's runner copies |
 
-**Shown:** both branches merge today, but at the answer: the hooked getter replies
-"partner or own" to whoever asks, which also changes what a scene sees, and main
-binds the enable conditions of every Talk To and every scene about 47 that way.
-The mod binds five kinds of condition on protocol 50 and four on main, and pushes
-a merged edge only for one shape, a volume wired straight to a value's inputs. Of
-the 1,013 inputs area triggers cause game-wide, 428 have that shape, 281 are
-volumes of another shape, and 304 are look-at, distance or mixed (scratch). Of
-211 bool keys a look-at or distance sensor writes, 91 are wired both ways and 115
-one way (scratch).
+| Core to plugin (commands) | Meaning |
+|---|---|
+| `HoldScene(key)`, `LetGoScene(key)` | hold a scene's copy, or let it go by telling its conditions' current values |
+| `StopScene(key)` | tell its controller enable is false |
+| `MarkEnded(key)` | write `m_bIsTerminated` on a held copy |
+| `MirrorLifecycle(key, state)` | write and push the lifecycle on a held copy |
+| `SignalOutput(key, pin, value, origin)` | signal an output on this game's copy inside the apply scope |
+| `ApplyValue(key, value) -> read back`, `ReadValue(key)` | apply a shared key inside the apply scope; read one for repair |
+| `ReleaseAct(seq)`, `DropAct(seq)` | let a held act's output go, or drop it |
+| `SwallowOutputs(key, pins)` | swallow these outputs of a run (an interrupted run's repeats) |
+| `PlayLine(line, speaker, start)` | play or stop a line on a puppet, outputs swallowed |
+| `SetRoutineDisabled(npc, disabled)` | stop and hold an NPC's routines, or let them go |
+| `SetPartnerPresence(sensor, bit)` | the other player's bit, for the merge in 4.7 |
 
-**Known limit.** Something that reads a per-player fact by reference and not by
-wire, and writes shared state from it, is not merged this way. Shadow mode lists
-the keys that leaves different.
+**Decision snapshot.** The plugin's hooks decide inside the game's call (hold
+a notification, swallow an output, hold an act, the apply scope's origin), but
+core runs once a tick. Core therefore publishes, each tick, an immutable
+snapshot of those decisions (held scenes, outputs to swallow, the act policy,
+the partner's presence bits) that the hooks read without waiting; what the
+hooks saw is reported back in the next tick's collections.
 
-**Shown (E21):** signalling a sensor's output by hand works. A look-at trigger's
-`Activated` and `Deactivated` set and cleared the value wired to them, and a
-volume trigger's `OnTrue` set "Investigator arrived" and the condition reading
-it, with no push: a write through a native input notifies its listeners itself.
-The sensor's own answer did not change. Only an answer changed behind the
-engine's back, by a hook or a field write, needs the one push described under
-"The scene table".
+**Test world.** `FakeWorld` gets a small script model: keys; conditions as
+boolean expressions over keys and each player's presence facts; scenes with
+conditions, a cast and outputs that set keys; acts that set keys; timers. Both
+fakes run the same model, which is the oracle for I4 and I10. `SceneTable` is
+also checked exhaustively: every interleaving of two peers' events up to a
+fixed depth, as a model checker would, since two peers keep the state space
+small. The events include message loss in either direction, stalls of either
+game, lease expiry and reconnect, so the edge cases of section 7 are checked
+mechanically, not only by reading.
 
-## NPCs
+What these checks cover today, and what they found, is in sync-evidence.md ("What the
+core checks cover").
 
-**Decided.** One game drives each NPC, chosen by a pure policy function. **The
-game that runs an NPC's story scene drives it.**
+**Core modules,** each pure and unit-tested: `SceneTable` (records, asks, grant rule,
+transitions), `StateStream` (the host's sending, the guest's applying, checkpoints,
+repair), `Catalogue` (digests and which bricks
+match), `NpcPolicy` (`ChooseNpcOwner`), and `MissionSync`, which owns a sync run: its
+messages, what both games' switches allow, the guest's acts, and the modules above. It
+drives the stream; the scene table and presence are not connected yet.
 
-- The policy gets one story input, `sceneOwner(npc)`: the game running a story
-  scene with that NPC, from grant to release. Rank: contact, guest chase,
-  `sceneOwner`, investigation, hold, `talkTarget`, proximity. `talkTarget` stays
-  until E28 shows a prompt is offered on a puppet.
-- It replaces the story inputs on both branches: `hostTalk`, `clientTalk`,
-  `hostScene`, `clientScene` and the guest's story claims on both; `directed`
-  and the interim `m_SceneEpisodes` rule on protocol 50;
-  `StoryTalkOwner` on main.
-- The hold time after a handover restarts when a scene ends, so two scenes in a
-  row do not bounce the NPC.
-- `origin/main` already fences the NPC stream by `authority`. Protocol 50 adds a
-  handshake before a handover and a stability gate before a puppet resumes.
-  Whether to port those is decided by a paired baseline.
+### 4.11 Observability
 
-Because a scene runs in the game it is about, an NPC in a scene the guest set
-off is usually driven by the guest already. Puppets in the guest's game are the
-casts of scenes the host runs: those that read only shared state.
+Each game counts, per mission and in the F2 window, and logs at Info: asks,
+grants by rule, escapes, interrupted runs, outputs sent, received and
+refused, requests accepted and rejected, state changes sent and applied,
+repairs, contested keys (with what last wrote each), and digests that
+differ. The test channel's status adds the same counters, so the acceptance
+checks in section 11 read numbers. Built for the value sync and the acts: the guest's
+log counts values every ten seconds and names each that stays different for 2 s, and
+its end; the host's log says what became of each act and why; F2 says whether mission
+sync is on, and if not, why.
 
-**Open: does a scene wait for its cast?** If the other game drives an NPC when a
-scene needs it, the scene would start on a puppet and the NPC arrive a moment
-later. Protocol 50 runs a guest's Talk To on an NPC the host drives, in play, and
-E13 saw one start, speak and end. Whether an NPC takes up a scene's movement
-after a handover is E27; how long a handover takes is E7.
+## 5. Protocol
 
-**The routine in the other game.** A story scene displaces its NPC's routine in
-the game that runs it (E4). **Shown (E30):** in the game that does not drive an
-NPC, that NPC's routine scene keeps running. With five NPCs handed to the bot,
-all five routines were running in the host's game while their NPCs were puppets
-there. Telling each routine's controller that it is disabled stopped it, and
-telling it the truth again started it. **Shown (scratch):** 27 of 27 Dartmoor
-NPCs in a story scene are also cast by a routine.
+The protocol number (`kProtocolVersion`) is 47 in main and 52 on this branch; every
+change of a message raises it, and games of different numbers do not connect, as today.
+Everything except the NPC stream travels on the one reliable ordered stream.
+Every message carries the mission's epoch. The messages are in `core/include/coop/Protocol.h`;
+those marked * are not built.
 
-**Decided.** The game that does not run an NPC's story scene tells that NPC's
-routine controllers they are disabled while the scene runs elsewhere, and tells
-them the truth when it ends. That is what the engine does by itself in the game
-that runs the scene. It keeps the routine's acts and lines from running next to
-the scene's. It is not a fix for drift (below).
-
-**NPC drift: what the experiments say.** The hypothesis was that a placed puppet
-is moved by its own game's copy of its routine. It is **not supported**.
-
-- On protocol 50 no puppet was out of place in any of 22 sync checks, routine
-  running or stopped (E30).
-- On a main-based build with the probe (`probe-on-main`) puppets were out
-  of place 13 times in one session, by 1.5 to 27.8 m, and every time in the half
-  minute after a hand-over (E30b). Once settled, none moved again in the minutes
-  watched.
-- Switching the routines off just before the hand-over changed nothing: 6
-  findings in 12 checks with the routines running, 6 in 12 with them told
-  disabled. Both were the same two guards, who patrol together. Three rounds
-  each; a small sample.
-
-- What writes the body is its motion component (E30d). In all 63 readings the
-  body, just before the next placement, was exactly at the component's output
-  position, and that position kept advancing along the NPC's walk, up to 34 m
-  from where the partner had it.
-- Writing the placed position into the component's input and output on every
-  placement, which is what protocol 50's motion alignment does, did not stop it:
-  the two patrol guards walked 31.7 and 34.4 m with it on, 12.7 and 15.7 m with
-  it off (one round each; the difference is how long they walked, not the
-  switch).
-- The sync check under-reports this. In one round the body was up to 15.7 m off
-  in half of all frames and three sync checks named nobody. So "no puppet out
-  of place in 22 checks" on protocol 50 (E30) is weaker evidence than it was
-  taken for.
-
-**Shown: the walk is the NPC's movement order (E35).** What the AI tells an NPC
-to do next (walk a path, stand) is an order object held by its motion component.
-The game's motion loop advances the current order every frame, and that is what
-writes the walking position. Skipping a puppet's AI stops new orders being
-thought up; the order already running carries on until it is done.
-
-**The rule: a puppet has no source of motion of its own.** Two ways to get
-there were tried on a main-based build (E35):
-
-- *Ending the order* with the game's own two functions kept every puppet where
-  it was placed, but the two patrol guards then stood still for over eight
-  minutes with their AI back on, and restarting their routine did not move
-  them. Not usable as it is.
-- *Holding the order*: the motion loop's order update is not run for a puppet,
-  so the order stays as it is. In 18 hand-overs no puppet was moved more than
-  0.18 m, against up to 11.6 m without it, and the guards walked their patrol
-  on after every hand-back.
-- *Resuming the held order at the hand-back* puts the NPC back where it was
-  held, in one frame, however far the partner's game moved it meanwhile: 6 to
-  22 m in E36 and E37. The order keeps its own idea of where the NPC is;
-  writing the position into the motion component does not change it.
-- *Ending the held order at the hand-back*, on the NPC's first order update
-  with its AI thinking again, leaves it where it is: its AI gives it a standing
-  order at once and a walking order about 15 s later (E37). Unlike ending an
-  order on a puppet, nothing got stuck.
-
-Holding is the same idea the mod already applies to a puppet's AI, one level
-down, and it is the lever this design takes: **while an NPC is a puppet, its AI
-does not think and its order does not advance; when it is handed back, the
-held order is ended and its AI orders afresh from where it is.** It probably
-also covers a scene's acts on a puppet, which reach the body as orders too
-(E36 round 6, not conclusive).
-
-**Protocol 50 does not end the walk either (E34).** Its own log of the E30
-session has the reading: the same patrol guard, handed to the bot, was found
-further from its placement every half second, from 0.1 m to 21.2 m in 13 s, a
-steady 1.6 m/s. Protocol 50 puts the body back a second time each frame
-(`CheckNpcMotion`), and both sync checks in those seconds named nobody. So what
-protocol 50 changes is how often the body is put back, which is what hides the
-walk from the check; the NPC's movement goes on in both builds. Whether the
-body is drawn in the right place, and what the game's own systems see of it
-between the two placements, was not measured.
-
-So neither branch had the fix; the order hold above, with the held order
-ended at the hand-back, is it, and it is in main. With it, putting the body
-back twice a frame should have nothing left to correct, which decides whether
-protocol 50's puppet motion work is still needed.
-
-## Presentation
-
-- **A line** of a story scene is an event from the game running it, keyed
-  `(line, speaker, scene revision, run)`. The other game plays it on the puppet
-  as audio, subtitle and lip-sync only; its output pins are swallowed in the
-  output hook. Repeats are dropped by key, not by time.
-- **A routine's lines** keep today's behaviour until it is decided whether a
-  puppet's routine is switched off in the game that does not drive it.
-- **Narration and cues wired to state or to an output** are not sent. They play
-  when the output is signalled or the state applied, once.
-- Of the nine timing constants in `WorldScript.cpp`, the six voice ones go with
-  keyed lines and the three duplicate and echo windows with the apply scope.
-
-**The apply scope.** In the guest, everything the mod itself signals (an applied
-value, a received output, an accepted act) runs inside a scope the output hook
-sees, so nothing in it is held again as a new act. On the host there is no such
-suppression: whatever a guest's output or act changes is captured and sent like
-any other change. This replaces `ReplayScope` and its 1000 ms echo window.
-
-## Protocol
-
-Everything except the NPC stream travels on the one existing reliable ordered
-stream, so both games see grants, outputs, state and releases in one order.
-Every message carries the epoch.
+**How a sync run begins.** The guest speaks first: the number of its run, what it has
+switched on, and its catalogue's digests if that is anything. The host answers with the
+same run number and its own switches, and its digests if there is something to sync.
+Both now know what the run does. With nothing to do, neither game has read its mission.
+The run number is the guest's because the guest is who comes and goes: a new number
+within a mission makes the host start over with it, and an answer to a run the guest
+has left is recognised.
 
 | Message | Direction | Fields |
 |---|---|---|
-| CatalogueDigest | both | Per brick: id, digest |
-| Snapshot | host to guest | Base sequence; every `(key, value)`; scene table; presence bits; the last output it includes; in paced chunks |
-| State | host to guest | Sequence, key, value |
-| Mark | host to guest | Sequence, last guest message applied |
-| Output | runner to the other | Sender's sequence, scene or act key, pin, value; scene revision |
-| Request, Answer | guest to host, and back | Request sequence, key, pin, value, applied; accept or reject |
-| SceneAsk, SceneWithdraw | guest to host | Scene key; the values of the shared keys its conditions read; whether its conditions went false since its last run |
-| SceneGrant, SceneEnd | host to guest, sequenced | Scene key, revision, runner |
-| SceneRelease | runner to host, then sequenced | Scene key, revision |
-| Presence | both | Key, player, value |
-| Line | runner to the other | Line key, speaker, revision, run, start or stop |
-| ResyncRequest | guest to host | Last applied, reason |
-| NPC stream | driver to the other | Authority, transform, pose. Unreliable |
+| CatalogueDigest | guest to host, then back | the guest's run, the sender's switches; per brick: id, digest |
+| State | host to guest | (key, value) pairs, how many guest messages the host has applied; whether it is a part of the snapshot, or its last (with the scene table* and presence bits*) |
+| Checkpoint | host to guest | how many guest messages the host has applied |
+| Output* | runner to the other | scene or act key, pin, value; the revision for a scene, none for an act |
+| Request / Answer | guest to host, and back | id, key, pin, value / id, the verdict: done, impossible or busy |
+| SceneAsk / SceneWithdraw* | guest to host | scene key; the origin of a rise; values of the keys its conditions read; for a withdraw, whether the grant lapsed |
+| RunnerValue* | runner to the other | scene key, revision, key, value (4.4) |
+| SceneGrant / SceneEnd* | host to guest | scene key, revision, runner |
+| SceneLifecycle* | runner to host, then sequenced to the guest | scene key, revision, running, done or ended for good; also from polling after a run |
+| SceneRelease* | runner to host, then sequenced | scene key, revision, why: done (stopped by itself), stopped (on a `SceneEnd`), lease lost |
+| SceneEscape* | either game to host | scene key; for each scene wired to its `Start` pin, the revision the reporter last knew |
+| Heartbeat* | guest to host | nothing; sent every 0.5 s and counted like the guest's others, for the leases (section 7) |
+| Presence* | both | sensor key, player, value |
+| Line* | runner to the other | line key, speaker, revision, run, start or stop |
+| NPC stream | driver to the other | authority, transform, pose (unreliable, as today) |
 
-Invariants for the property tests in core:
+## 6. Invariants
 
-- I1. Only the host numbers state. Its numbers are contiguous per epoch. Each
-  game numbers its own messages.
-- I2. In an epoch every request gets exactly one answer, the same if repeated,
-  or is dropped together with its held output at a resync.
-- I3. An accepted act's output is signalled once in each game.
+Property tests in core check these after every step, over many seeds with loss,
+delay and cuts, with the failing seed printed.
+
+- I1. Within a run nothing reliable is lost, repeated or out of order, and both games
+  count the same guest messages.
+- I2. Every act of the guest's ends once, with a verdict: the host's, or that it was
+  not asked, or that the run ended first.
+- I3. An accepted act's output is signalled once in each game, on the host first. One
+  the host refused does not run in either.
 - I4. A story scene runs in at most one game at a time, and at most once per
-  rising edge of its conditions in a mission run.
+  rise of `H or G` on the host; a run the host interrupted is continued by the
+  next run, whose repeated outputs are swallowed.
 - I5. An NPC's story scenes run in one game at a time.
-- I6. An output or line under an old revision is refused.
-- I7. A release is committed after every output of its scene.
+- I6. An output under a revision whose release the host has committed, or
+  whose lease ran out, is refused; a line likewise.
+- I7. A release is committed after every output of its run.
 - I8. A value the guest applied is never sent or asked as something new.
-- I9. Every queue is bounded; exceeding a bound causes a resync or a disconnect,
-  never a silent drop.
+- I9. Every queue is bounded; exceeding a bound ends the run or the connection, or is
+  told to the player, never a silent drop.
 - I10. Once play stops, every shared key that is not contested is equal within
-  two marks.
+  three checkpoints.
 
-## When things go wrong
+## 7. Failure handling
 
 | Event | What happens |
 |---|---|
-| Sync start: first join, a guest loading into a running mission, reconnect | New epoch. The guest's game holds from load. Catalogue digest, snapshot with the scene table, then the stream. After the snapshot the guest sends its presence bits and its asks. Old grants are void; unanswered requests are dropped. |
-| A sequence gap, a full queue, a stalled peer, both still connected | Resync in the same epoch: a snapshot. Grants stay. |
-| The guest is lost while it runs a scene | The scene counts as not run. The host lets it go if its own conditions hold. |
-| The host is lost | Story sync ends and holds stay, and the game says so (see the open decision). |
-| A request gets no answer while connected | It is dropped after a resync, and the held output with it. |
-| A hook cannot be installed or validated | Story sync is off for the session, and says so. |
+| Sync start (join, a guest loading into a running mission, reconnect) | A new sync run; sequences restart. The guest's game holds from load. On a reconnect the guest first sends the outputs it queued, numbered in the new run with their revisions; the host commits those it still accepts (4.4) and refuses the rest. Then the catalogue digest, the snapshot (applied under 4.6's acknowledgement rule) with the scene table, and the stream. Then the guest sends its presence bits and asks. The host's own grants stay; a grant to the guest stays only if its lease has not run out on either side. |
+| The two games' sync switches differ | The part is off for the run, both players are told once and F2 says why; main's channel for it runs. |
+| The reliable stream breaks, or its queue overflows | The connection ends, as today, and with it the run: acts without an answer end with that verdict, and main's channels take over. Reconnected, a new run begins. |
+| Messages stop arriving, in either direction | Grants to the guest are **leases**, renewed by the guest's numbered messages, of which `Heartbeat` goes out every 0.5 s; the host's `Checkpoint` acknowledges them at least every 0.5 s. On the host a lease runs out 10 s after it last **received** a message from the guest. On the guest it runs out 8 s after it **sent** the last of its messages that the host has acknowledged (every `State` and `Checkpoint` names the last guest message applied). A message is received after it was sent, so the guest's lease runs out first whichever direction is lost and whichever game stalls; each side measures on its own monotonic clock. The guest checks its leases every frame before the game's scenes update, so a game coming out of a hitch stops its copy before it runs on. Holds stay meanwhile, and a runner copy queues its outputs (bounded). |
+| The guest's lease runs out | It stops its copy (enable false, as for an escape), holds it again, keeps its queued outputs, and sends `SceneRelease(rev, lease lost)` after them; the record goes Idle with its edge pending (4.3), also when the host's lease never ran out. |
+| The host's lease runs out | The run is interrupted if it started, and its edge is pending again; nothing is granted to the guest until its next sync start, and its asks keep their last value (4.3). A guest copy still running at its reconnect is stopped at the snapshot if the table no longer names it the runner. |
+| The host is lost: the guest gives up reconnecting | Decision D4. |
+| The guest is gone for good (the host stops waiting for it) | Its asks end on the host; scenes only it asked for are no longer owed. |
+| A hook cannot be installed or validated | Story sync is off for the session, and the game says so. Main's NPC sync stays. |
+| A held scene starts anyway (escape) | Section 4.2. |
 
-## Known gaps
+## 8. Decisions
 
-Stated here so they are not found later as surprises.
+Each is decided for the first build, with what reverses it.
 
-- **The wrong 47 may speak** in a scene that binds 47 and reads only shared state
-  (up to 78 placed scenes game-wide).
-- **Writes by acts inside a routine.** The narrow story rule leaves 1,167 scenes
-  as routines although something inside them writes state; on Dartmoor five are
-  reactions and three relative inputs sit in them. Both games run them and the
-  host's value wins. Where the guest drives the NPC and the host's copy
-  does not complete the act on a puppet, that write is lost (E27).
-- **Counters of the plain kind** announce nothing when they change (E22), so they
-  are only compared by polling. Until that is built they come out right only
-  where an output or act that both games' wiring ran produced them.
-- **Free-running and random timers** fire in both games on their own clocks. The
-  contested-key rule is the answer for now.
-- **Kills, bodies, items and doors** keep their own channels. Their consequences
-  in the script happen in each game when the fact is applied through the engine's
-  own path. One path is known not to: an NPC knocked out in one game and killed
-  in the other is marked dead without the engine's kill.
-- Cutscenes, more than two players and save games are out of scope.
+| # | Question | Decision | Why | Revisit if |
+|---|---|---|---|---|
+| D1 | Both games ask, and the host's rise is its own | The host runs the scene | Simplest tie-break; a guest act or presence that set it off makes it the guest's instead (4.3 rule 2) | Paired runs show many scenes the guest's player set off running on the host |
+| D2 | Two Talk Tos at once in different games | One at a time across both games, enforced at the grant (4.3 rule 5) | The Talk To template's "any Talk To playing" value is shared state; the game was authored for one | Main allows two with different NPCs, so this takes something away: settle it before the scene part ships. If players find it limiting, that value is classed local |
+| D3 | Does a granted scene wait for its cast | Yes, bounded: the runner lets its copy go once it drives every resolved NPC of the cast, or after 1.0 s | Starting on a puppet risks two authorities over one NPC for a moment; an unbounded wait risks a stuck story | E27: the scene waits by itself, so the bound is about looks only; E7 sets it |
+| D4 | The host is lost | Holds stay, story sync ends, the game says so | Letting go risks re-running scenes that already ran | The let-go procedure (E17's two levers) passes a solo run with the bot as host |
+| D5 | Port protocol 50's NPC hand-over handshake and stability gate | No | Main's `authority` fence and the order hold cover the drift that was found (E34 to E38) | A paired run shows hand-over glitches the order hold does not cover |
+| D6 | Which mission story is tracked | One for both, as main does: either player's change, the last in the host's order. A choice like an act (4.5) that the host orders, applied in both games through the mission story template's own `SetTracked` input, never its inner flags | Tracking only drives guidance (marker, objective text, sounds, music, the "story completed" line); nothing in the story reads it, so this is about the players, not about consistency. One shared target steers both toward one story | Players want to follow different stories; then tracking is a local key |
 
-## What each branch contributes
+## 9. Known gaps
 
-Base is `origin/main`. The story code on both branches is replaced, not merged;
-they conflict in 18 files (2026-12-20).
+- **The wrong 47 may speak** in a scene that binds 47 and whose rise came from
+  shared state alone: it runs on the host, so the host's 47 speaks even when the
+  guest's earlier deed set the state (78 placed scenes game-wide). State is
+  right; the speaker may not be.
+- **Writes by acts inside routines**: both games run them and the host's value
+  wins; where the guest drives the NPC and the host's copy does not complete the
+  act on a puppet, the write is lost (check E24).
+- **Plain counters** announce nothing (E22): compared by polling only.
+- **Free-running and random timers** fire in both games on their own clocks;
+  contested keys are the answer for now. So do numbers worked out from where
+  something is at the moment. In Miami those were all that kept differing: smoke,
+  a mechanic's idle, a background talk, "NoMovementOnX" (sync-evidence.md).
+- **Kills, bodies, items and doors** keep their own channels. An NPC knocked out
+  in one game and killed in the other is marked dead without the engine's kill.
+- **Escaped scenes** run briefly in the guest before they are stopped; what they
+  wrote is corrected, a line they started is not.
+- **A wrong prediction's side effects stay**: a line of narration, an objective
+  event (check E31).
+- **A snapshot at a late join** applies values through their inputs, so
+  narration wired to them plays once (E1).
+- **A scene the guest was running when it lost the connection** is interrupted
+  and runs again later; whatever the guest's copy did after the loss stays in
+  its game until repaired.
+- **A scene with an unknown cast runs on the host** even when the guest's player
+  set it off (4.3 rule 4).
+- **Two players at one interaction.** The host performs a guest's act without asking
+  whether the interaction is still usable there (4.5, rule 2). Both pressing at once
+  is caught, since everything it sets is so already. If the host's player finished the
+  same one-time interaction a moment earlier and the script has moved on since, the
+  act sets its state again. Main has the same gap.
+- **An act the host accepted whose answer never arrived** before a new sync run
+  ran on the host only; the guest drops its held act with a notice.
+- **A scene started through a `Start` wire** starts briefly in the game that
+  does not run its source before it is stopped (C5).
+- **Two deeds within one message delay.** When one player's conditions end and
+  the other's begin within one message delay, the host cannot tell which came
+  first: a guest's ask that arrives just after the host's fell is a new rise,
+  and the scene may run twice; a guest's withdraw that arrives just after the
+  host's rise hides it, and the host's period gets no run of its own. The same
+  holds for the whole time the guest is away. If paired runs show it, the
+  host's own fall can take effect only once the guest has acknowledged it.
+- **NPC routine state machines a story scene advances** (through a
+  state-control proxy: "Alexa's loop", "Patrick's keys"; 232 in 26 bricks).
+  A machine placed in the brick itself is a key now ("Primary loop"); whether
+  every proxy's machine is one is not checked. Repair cannot hold a machine a
+  running scene advances: that needs the scene held.
+- **The figures are Dartmoor's.** Cast rates, escape counts and which pins are
+  wired into scenes were measured there; check C4 measures every mission.
+- **Mission stories follow only as far as main's presence takes them.** A story
+  is a chain of conditions each game works out (sync-evidence.md, C7). Main
+  answers a step's conditions for either player, except items, menus and what is
+  behind an inverted condition. It tells no listener when such an answer changes:
+  only a volume wired to a value, and where a player sits, are signalled. Telling
+  the step's own condition is enough (sync-evidence.md), which main does since pull
+  request 20: what came true is told before what ended, and a lost partner takes no
+  completed step back. A story revealed in one player's profile starts unlocked for
+  that player only. Check C7.
+- **What replaces main's objectives, breadcrumbs, camera scans, ambient lines and
+  narration is not said here.** Until it is, main's channels for them stay.
 
-| Piece | From | Fate |
-|---|---|---|
-| Holding a guest's act and firing it on the host (`RequestAction`, `Coop_ActionRequest`) | main | Kept as the model for acts; gains a request id, an answer and the "changed since" check; loses its pin-name list |
-| Sending a fired output to the partner (`Coop_Pin`) | both | Becomes `Output`, for acts and scenes; its replay of state inputs goes |
-| Firing a guest's Talk To end on the host | main | Generalised to every boundary output, both ways |
-| Talk To grant with a revision | main | Becomes the scene table |
-| Presence bits (`Coop_Presence`, `MissionPresence`) | both | The bits are kept; the merge moves from a condition's answer to its outputs; main's 5 s resend goes |
-| The `authority` fence on the NPC stream | main | Kept |
-| Pure policy function and its tests; handshake; stability gate | protocol 50 | Policy function kept; the rest if the baseline supports it |
-| A puppet's pose pinned every frame; motion-component alignment | protocol 50 | Not the fix: the puppet keeps walking and is put back twice a frame (E30d, E34). Dropped if the order hold (E35) leaves it nothing to correct in a paired run |
-| A puppet's movement order is not advanced, and is ended at the hand-back | main (pull request 13 and its follow-up) | Merged: the fix for drift after a hand-over (E35) without a jump at the hand-back (E36, E37), shown solo |
-| Wiring catalogue | protocol 50 | Kept, widened |
-| Tools, probe, scene hold, cause trace, story scenario | protocol 50 | Ported to main first; the census tools are there |
-| `Coop_StoryState`, `Coop_Gate`, `Coop_Talk`, `Coop_TalkRequest`, `Coop_TalkState`, `StoryAuthority.h` | one each | Replaced; `Coop_Gate`, `Coop_Talk` and `StoryAuthority.h` are never ported |
-| Per-prompt bookkeeping (`once`, `consumed`, destination inference, cast reservation) | both | Deleted: a prompt is a view of state and lifecycle |
-| Per-mission ids in `MissionGraph.h` and `SdkWorld.cpp` | both | Removed one at a time at the end, each against a check |
+## 10. What changes in the code
 
-## Build order
+Protocol 50's story code (`worktree/story-npc-authority`) is a reference, not merged.
 
-Two rules order it. Nothing stops a game's wiring before something carries what
-that wiring did. And the riskiest bets are tested before anything is built on
-them.
-
-| Step | What | Check |
-|---|---|---|
-| 0 | Tools, probe and story scenario onto main (begun: the census tools, the probe, the scene hold, the NPC trace and the session tool are on main; the story scenario is next). The scene hold found by its code bytes and installable from load. The remaining solo experiments. A test bot that can host. | Each experiment written up with its sample |
-| 0b | **The first paired session, whenever a second player is there:** the baseline run, and E5 on protocol 50 with the guest probe-holding one host-run escort scene. No new code. | Both players' recordings and logs |
-| 1 | **Shadow.** The widened catalogue; the host sends its values; the guest compares and applies nothing. | Solo with the bot as host: every key reported equal, different or not received. Paired: which keys differ, which would be contested, which look local. |
-| 2 | Core: the scene table, outputs, requests and answers, the policy input. Not used by the plugin yet. | The invariants over many seeds with loss, delay and cuts |
-| 3 | **The switch.** Holds from load; ask, grant and release; outputs both ways; state applied; lifecycle pushed; keyed lines; `sceneOwner`. Under the switch main's own story channels are off: `Coop_StoryState`, `Coop_TalkRequest`, `Coop_TalkState`, the Talk To end command, story lines on `Coop_Voice`, `Coop_Pin`'s replay of state inputs, and the presence bindings on scene conditions. Main's act path stays, with its echo queued ahead of the state. | Solo: a scripted trace with the bot as host and as guest; no scene run twice. Paired: no repeated line; a prompt either player used leaves both screens; stages change together. |
-| 4 | Acts with a request id and an answer; presence merged at outputs; repair and contested keys on. | Solo: a request trace, exactly once. Paired: no key differs once play stops. |
-| 5 | Delete what was replaced. Then per-mission ids, one at a time. | All tests; each removed id against a paired check |
-
-Steps 0 to 2 change no sync behaviour. Steps 3 and 4 each have an ini switch
-that both games must have on; off is main's behaviour. Applying state and holding
-scenes go on together, because applying the host's values while the guest still
-runs every scene steps relative writes twice: 23 of Dartmoor's 37 relative
-inputs fire only inside story scenes (scratch). Until step 4 turns repair on, a
-key that diverges in the guest stays so until the host next changes it.
-
-**Tests.** Core scenarios run over many seeds with the failing seed printed and
-the invariants checked after every step. `FakeWorld` gets a fake script so both
-fakes fire the same wiring. The plugin's catalogue is dumped through the test
-channel and compared with `mission-census.py` for the same brick.
-
-## Experiments
-
-Done, with results and conditions in the by-cause document: E0 to E4, E6, E8 to
-E14. Done for this design: E16, E17, E21, E22, E30, E30b, E30d, E34 and E35, below.
-
-### E16 and E21 (run 2026-12-20)
-
-Solo on Dartmoor, no bot, with the probe: `20261220-002712-session` (E21, and a
-first E16 attempt that failed) and `20261220-003300-session` (E16).
-
-**E16: letting a held scene go by replay.**
-
-| Scene | Its condition | Held | Let go by replay |
-|---|---|---|---|
-| "React to bell" | A value, through a condition wrapper | Stayed stopped with the value true | Started within a second; stopped when the value went false |
-| "React to bell", second copy | The same, set true and then false while held | Stayed stopped | **Did not start.** Afterwards it started and stopped normally from its value |
-| "Ready to take photo" | A state, read directly | Stayed stopped with the state current | Started within a second; stopped when the state machine was put back |
-| The butler's "Introduce yourself" Talk To | Its activation | Stayed stopped after the press was signalled | Started within a second, ran 14 s and ended by itself |
-
-- The first attempt replayed the saved arguments as they were, and nothing
-  started. The first argument is the address of a temporary on the caller's
-  stack holding a reference to the condition (entity, interface, a small
-  number). Replaying a copy of that worked on every case.
-- Each held controller had one call kept: the scene's own enable or start
-  operation is what tells it, whatever the scene's conditions are made of.
-- Not run: a scene held from mission load; a scene with several roles; a second
-  mission. Scenes with no condition list were only looked at: three of them had
-  both controller flags true at rest and two were running, so they are never
-  told anything a hold could withhold. Holding those needs something else.
-
-**E21: giving a game an answer it did not compute.**
-
-| What | Result |
+| Today in main | Becomes |
 |---|---|
-| A scene as a condition ("React to Investigator 47", read by the butler's busy condition) | Its getter is a one-byte field read: the answer is `m_bIsRunning`. The mod's hook does not fit that shape, and is not needed. Writing the field to 1 changed nothing by itself in two seconds. One `ForceUpdateValue` on the operation inside the reading wrapper made "Butler talking" true, and the Talk To's "can talk and start and not busy", two levels up inside the template, went false with no further push. Undone the same way. |
-| "Ended for good" (`ZDramaStateCondition` in the Talk To) | It listens to the scene and caches its answer in `m_bValue`. Writing that changed its answer and the inverted condition above it. The push went to the wrong operation in this run, so the prompt level was not seen to follow; E3 showed that chain with the hook. |
-| A disguise condition (`ZHeroKeywordCondition`) | The hook fits. Forced true, and after one push "47 is Investigator" was true. |
-| A look-at trigger's output | `Activated` set the value wired to it, `Deactivated` cleared it. Its own answer, a field read, stayed false. |
-| A volume trigger's output | `OnTrue` set "Investigator arrived"; the condition reading that value followed with no push. |
-| A listener-distance sensor | Not a condition at all: it only sends outputs. |
+| `StorySync` (Talk To grant with a revision), `Coop_TalkRequest`, `Coop_TalkState` | The scene table (core) and its messages |
+| `Coop_StoryState` (mission values: changes as sampled, plus a full set every 5 s) | The state stream |
+| `Coop_Pin` and its replay of state inputs; firing a guest's Talk To end | `Output`, for every boundary output, both ways |
+| `RequestAction` / `Coop_ActionRequest` | Acts with request and answer |
+| `ReplayScope` and its echo window | The apply scope |
+| `MissionPresence` merge at the answer | For scenes: merge at the outputs. For mission story steps: either player's answer, kept from scenes' asks (4.7) |
+| Story lines on `Coop_Voice` | Keyed lines |
+| `StoryTalkOwner`, `NpcFlag_StoryScene`, `NpcClaim_StoryScene`, `NpcClaim_StoryTalk`, `m_SceneEpisodes` | `sceneOwner` in the policy function |
+| `SceneHold` (test channel only) | Installed for every session; let go by telling current values |
+| Per-mission ids in `MissionGraph.h` and `SdkWorld.cpp` | Removed one at a time at the end, each against a check |
 
-- Getters come in two shapes: a field read (a scene, a drama-state condition, a
-  look-at trigger) and a computed one shared by operations, keyword conditions
-  and volume triggers.
-- So the rule is: a write through a native input notifies whatever listens. An
-  answer changed behind the engine's back needs one `ForceUpdateValue` on each
-  operation that reads it directly, and no more.
-- Not run: the same on a second mission; what writing `m_bIsRunning` on a held
-  copy does to that copy's own controller over a whole scene's length.
+Still to come in the plugin: story classification at blueprint load, the origin of an
+ask's rise from the apply scope, the lifecycle mirror, the escape check.
 
-### E17, E22 and E30 (run 2026-12-20)
+## 11. Build plan
 
-Solo on Dartmoor with the probe, `20261220-004327-session`; E30 with the test bot
-as the partner.
+The parts are in the table at the top. Each is its own pull request, with an ini switch
+both games must have on until it has proved itself; it turns off the one channel of main
+it replaces, and the others keep running (decided 2026-12-22, instead of one switch for
+everything).
 
-**E17: a held scene that should not run.**
+| Part | Delivers | Accepted when |
+|---|---|---|
+| Shadow mode | The catalogue, its digests, the host's values compared at the guest | Solo (done, Dartmoor): the same keys and digests after a restart and a fresh load, no measurable frame cost. Paired: which keys differ, and for how long |
+| Value sync | The state stream, applied and repaired | Core: I8 and I10 over every order of events. Paired: no key differs once play stops, except free-running timers (section 9) |
+| Answered actions | The guest's actions as requests, each answered once | Core: I2, I3, I9. Paired: both press the same thing, and both games end the same |
+| **The paired session** | The numbers of main's sync today; E5, whether an NPC driven by the host looks right to the guest during an escort; E7, how long a hand-over takes when a scene needs an NPC | E5 decides whether host-run scenes are acceptable on the guest's screen (below) |
+| Scenes | Only works as one piece: holds from load, asks with their origins, grant, letting go, outputs both ways, presence merged at outputs, lifecycle mirrored, `sceneOwner`, routine disabling, the escape check. The host bot runs the real `SceneTable`, with scripted host asks and a catalogue the game dumps | The checks below. Solo, scripted, the game as the bot's guest and as its host: a story scene runs in the game only under its own grant, once per grant; a scene granted to the bot stays held (counted per 4.11). Paired: a used prompt leaves both screens; stages change together |
+| Lines, then ids | Keyed lines; then what was replaced is deleted, and the per-mission ids one by one | Paired: no repeated line. Each removed id against a paired check |
 
-| What was done to the held scene | Then told its condition is true |
-|---|---|
-| One-shot scene, `m_bIsTerminated` written to 1 | Enabled, but **did not start**. Started within a second when the field was cleared. |
-| One-shot scene that never ran, `Done` signalled | No field changed. It started. |
-| Repeatable scene that never ran, `Done` signalled | No field changed. In the first run it did not start; repeated with controls, it did. Unexplained. |
+No bot can stand in for E5 or E7: they are about how a real second game looks
+and how fast it hands NPCs over. The session, its kit and how to read its logs are
+in [paired-session.md](paired-session.md).
 
-**E22: number values.**
+**If E5 fails** (an NPC driven by the host looks wrong to the guest during an
+escort), the grant rule changes before the scenes part is built: a story scene runs in the game
+that drives its NPCs, and the policy function decides the driver. Everything
+else here stands.
 
-| Type | Absolute write | Held for 6 s | Announces a write |
+Open questions are checks inside the part that needs them, each with a
+fallback that keeps the model. The scenes part's engine questions have first answers,
+none against the model:
+
+| Check | Part | Question | Fallback |
 |---|---|---|---|
-| `ZValueInt_Basic` | `SetValue` with an int | Yes | `OnValue`, each time |
-| `ZValueFloat_Basic` | `SetValue` with a float | Yes | `OnValue`, each time |
-| `ZValueInt` ("Clues found") | No input pin; its field can be written | Yes | Nothing |
-| `ValueBool_Timeout` | `SetTrue` | Went false by itself after its 5 s interval | Yes |
+| C1 | Scenes | Classifying at blueprint load, and finding a controller's scene at its first notification | Hold every controller from load and let routines go at the scan (E16b); measure how much that changes the ambient scenes |
+| C2 | Scenes | Do asks that rise after a guest-origin apply scope closed (delayed volumes, timeouts, a condition evaluated a frame later) keep that origin | A rise on a scene whose conditions read a key written inside a guest-origin apply scope in the last second counts as the guest's |
+| C3 | Scenes | A hook on a scene's start, to find escapes without polling the field the mirror writes | The 1 s poll plus the check before the first mirror write (4.2) |
+| C5 | Scenes | A story scene started through a `Start` wire from another story scene: adopted by the source's runner, stopped in the other game. Rare: over every mission 7 such wires in 5 bricks, none in Dartmoor (sync-evidence.md) | List such scenes and let their source's runner run both, holding the target until the source's grant |
+| C6 | Value sync | A run-time rule that tells entity-internal keys from shared ones. Found (sync-evidence.md): a brick's own holders and those inside value templates only. Every mission, offline: it keeps 5,085 of the 5,432 values scenes and Talk Tos read or set; what it leaves out works a value out (by design), belongs to a thing (a door, a music station), or is a state-control proxy (232 in 26 bricks). Open: whether the paired run finds a key left out that two games disagree on and the story needs | Add the missing kind of template to the rule, not single keys |
+| C7 | Main | Mission stories: a chain of conditions each game works out. Shown for a disguise: main's merge has the partner's answer, and one `ForceUpdateValue` on the step's own condition moves stage, objective and the next step, and back (sync-evidence.md). Built: a change of the partner's answer makes the steps that read it look again (`fix/story-steps-partner`). Open: a step for an area, or behind other conditions; items, menus, inverted conditions; a story revealed in one profile only; how many conditions steps share with scenes' asks (4.7) | Main's merge as it is |
+| C10 | Value sync | A Steam and an Epic copy, or two game versions, name the same mission values: shown for NPC ids and lines (their members count by name where the export gives them new ids, `SceneKeys.h`), not for the catalogue. A difference shows at once, on F2 and in the log | Compare the keys of a brick whose digests differ, and leave out only those that differ |
+| C8 | Value sync | Values that are one player's own: left out by main's mission scan (private prefabs, shoe prints), and floats altogether. Open: whether a shadow run between two games finds another kind | Add the missing kind to the scan, by what writes and reads it; never single keys |
+| C9 | Scenes | Answered: a story scene's exclusion layer (`EL_STORY`) does not keep two scenes with different NPCs apart. Eleven of eleven pairs ran at the same time in one game (sync-evidence.md). Rule 4 (one game per NPC) is all a single player has, so nothing is added to the grant rule | None needed |
+| C4 | Scenes | Unknown casts and escapes on every mission. Casts are counted (sync-evidence.md): in the 27 bricks with 100 scenes or more, a median of 7 % of the scenes have a role the data does not name; above 20 % in four. Open: escapes, which the scene hold counts in each mission as it is played | Missions with many unknown casts run more guest scenes on the host; listed per mission |
+| E21b | Scenes | Shown, 1 Talk To: the written life cycle stays, what reads it by asking follows, and signalling "Playing"'s `OnValue` with the write makes "any Talk To playing" follow. Open: the other prompts following | Keep main's Talk To state message for prompts |
+| E16d | Scenes | Shown, 3 scenes with two roles, held after the load: none starts while wanted, the cast's routines go on, and let go each runs at once with both; the routines come back for the two that take their cast from one | Disable every cast member's routine as section 4.8 |
+| E18 | Scenes | Shown, 1 scene: told enable false, a running story scene stops within 0.3 s without its `OnDone`, and runs again when told true; mid-walk he went on rather than starting over (1 run); with its NPC knocked out it stops without `OnDone` and runs again once they are up. Open: its NPC taken over by the other game | The runner keeps the scene to its end; the NPC's other driver waits |
+| E18b | Scenes | Swallowing an interrupted run's committed outputs when the next run signals them again, in the runner's game too | Let an interrupted run count when it had committed outputs, and list the scenes that then stall |
+| E19 | Scenes | Shown, 1 Talk To, the press signalled: nothing else runs. Open: the button itself | Hold the press's output, as both branches do today |
+| E20 | Lines | A line played with outputs swallowed plays and changes no key | Keep today's voice channel for story lines |
+| E24 | Scenes | A story scene shown on a puppet by outputs alone | D3's wait without a time limit |
+| E27 | Scenes | Shown for one scene: started while the other game drives its NPC, it waits (up to 90 s seen) and goes on 1.4 to 2.3 s after he is back. No bound needed for safety | - |
+| E28 | Scenes | Is a prompt offered on a puppet | Keep `talkTarget` in the policy |
+| E32 | Scenes | Does a scene about 47 resolve to the right 47 in its runner | List the scenes where it does not as the wrong-47 gap (section 9); state stays right |
+| E33 | Scenes | Shown, 1 scene and 1 Talk To: signalled on a held copy, `OnDone` runs its wires and leaves the copy as it was. Open: another member's output (none in Dartmoor's brick) | Send the key it writes as a value under the grant |
+| E29 | Answered actions | Where to hold an interaction; where to ask whether it is still usable (its `m_rUsableCondition`?); does an act fired on the host reach things meant for one 47 | Hold at the native action's output |
+| Letting go | Scenes | Telling current values starts a held scene as replay does | Replay the kept calls (E16, E16b) |
+| E31 | Value sync | What a wrong value costs when repaired | Repair only keys a scene condition or a prompt reads |
+| E39 | Scenes | Why a handed-back NPC stands about 15 s | None needed: it is cosmetic |
 
-Signalling `Increment` on the stepper named "Modify clues found" did not change
-"Clues found" in this run; which value it writes was not followed up.
+## 12. What a review should check
 
-**E30: a puppet's own routine.** The player stood by an NPC, walked 50 m away,
-and the bot took over the NPCs near that spot: two entrance guards in the first
-run, three garden NPCs including a patrolling guard in the second.
+- That the grant rule (4.3), with the two levels decided on the host and the
+  origin of a rise, places every kind of scene in one game and runs it once per
+  rise, under loss, stalls and reconnect.
+- That D1 to D6 are acceptable, and the escape handling (4.2) for scenes that
+  start without a notification.
+- That nothing in sections 4 to 7 needs per-mission knowledge.
+- That the build plan's gate and fallbacks cover what is not yet shown. E5 is
+  the one paired result the scenes part waits for; it would change where scenes run, not
+  the rest of the model.
 
-| Question | Result |
-|---|---|
-| Does a puppet's routine scene keep running in the game that does not drive it? | **Yes**, all five. Their AI was being skipped and their poses pinned at the same time. |
-| Can it be stopped and started from outside? | **Yes.** Told "disabled" through the controller's own method, each routine stopped; told "enabled", each was running again. These routines have no condition list. |
-| Does the puppet drift with its routine running? | **Not on this build.** All 110 NPCs were in the same place in every one of 22 sync checks, routine running or stopped. So the drift hypothesis is neither confirmed nor refuted. |
+## 13. Readiness
 
-The count of signals from the puppets' own entities fell from about 1,330 to 23
-in 40 seconds when the entrance guards' routines were stopped, but was near zero
-throughout for the garden NPCs, so it is not used as evidence.
+**Decided:** the model (section 2), every component's rules (4.1 to 4.11), the
+protocol (5), the invariants (6), failure handling (7) and the interface between
+core and plugin (4.10). D1 to D6 are made with their reasons; a review can
+overturn any of them without changing the model.
 
-### E30b (run 2026-12-20)
+**Built and waiting** are in the table at the top. The checks one PC can make on the
+value sync and the answered actions are made (sync-evidence.md). Each open check in
+section 11 has a fallback that keeps the model; only E5 can change where scenes run.
 
-Solo on Dartmoor with the test bot, on `origin/main` plus the probe (branch
-`probe-on-main`, protocol 47), `20261220-010503-session`. The player stood by a
-walking NPC, walked 50 m away, and the bot took over six NPCs near that spot,
-among them the two guards of "Garden Patrol 1" and "Garden Patrol 2".
-
-| Step | Result |
-|---|---|
-| First hand-over, routines running | Four puppets were 4.7 to 11.0 m from where they had been placed, each within ten seconds of the hand-over. In the next 50 s none was out of place. |
-| Routines told "disabled" 90 s after the hand-over, for 70 s | All six stopped. No puppet out of place in 7 checks. |
-| Routines told the truth again, for 50 s | All six running. No puppet out of place in 5 checks. |
-| Three more hand-overs with the routines running | 6 findings in 12 checks: the two patrol guards at 11.7, 27.8 and 2.7 m. |
-| Three more hand-overs with the routines told "disabled" four seconds before | 6 findings in 12 checks: the same two guards at 6.4, 1.5 and 17.7 m. |
-
-A sync check runs every ten seconds and only names a puppet that is more than a
-metre off at that instant, so these counts are coarse. Whether the two guards
-actually stopped walking in the host's game when their routines were told
-"disabled" was not watched; their scenes read as not running.
-
-### E30d (run 2026-12-20)
-
-Solo on Dartmoor with the test bot, on `probe-on-main` (protocol 47) plus two
-probe commands, `20261220-145349-session`. `probe motion puppets` lists every
-puppet whose body the game had away from where the last placement put it, read
-just before the next placement, with the input, output and cached positions of
-its motion component (`ZActor::m_pAnimatedActor`, +0x1c0, +0x200, +0x240).
-`probe motion seed 1` makes a placement also write the placed position into the
-component's input and output, as protocol 50 does (commit `19bcd03`). The bot
-took over the NPCs near two walking patrol guards six times, the switch
-alternately off and on; the readings were taken every two to four seconds for
-32 s after each hand-over.
-
-| Reading | Switch off (main as it is) | Switch on |
-|---|---|---|
-| Readings with a puppet moved over 0.25 m | 23 | 40 |
-| Body to the component's output position | 0.00 m in all | 0.00 m in all |
-| Body to the component's cached position | 0.00 m in all | 0.00 m in all |
-| Component's input position | at the placed position (within 1.2 m) | near the body, up to 34 m from the placed position |
-| Largest distance from the placement, patrol guards | 15.7 and 12.7 m | 34.4 and 31.7 m |
-| Placements of those puppets that found the body moved | 51% | 80% |
-| Sync-check findings | 1 in 11 checks | 6 in 11 checks |
-
-The placed position stayed fixed while the body's position advanced steadily
-(one guard: 4.8 m from the placement, later 22.3 m, along one axis), so the body was walking,
-not being pulled to a stale spot. With the switch on the component's input and
-output were back on the walk by the next placement, so both are rewritten each
-frame from somewhere this test did not read.
-
-Limits: one session; the two guards walked in the first round only, so the
-comparison of the switch rests on one hand-over each way for them; other NPCs
-moved 1 to 18 m in single readings. Why half of the placements find the body
-unmoved with the switch off was not looked into.
-
-### E34 (read 2026-12-20 from the log of E30, no new run)
-
-Protocol 50 already logs this reading at debug level: `motion | checkpoint`,
-written by a second pass each frame (`CheckNpcMotion`) that measures how far a
-puppet's body is from its placement before putting it back, at most every half
-second per NPC. `20261220-004327-session`, the E30 run.
-
-| Time | Event |
-|---|---|
-| 00:53:52.139 | Three NPCs handed to the bot, among them the patrol guard `a027f265a3140de0` |
-| 00:53:52.2 to 00:54:05.3 | That guard's distance from its placement, each half second: 0.1, 0.9, 1.8, 2.6 ... 21.2 m. 27 lines, 0.81 m apart, 1.6 m/s; then 0.3 and 2.3 m. Every line: rows `18` before (the component's output and cached positions differ from the placement, its input does not), nothing left after the second placement. |
-| 00:53:52.2 to 00:53:53.7 | A second NPC, `432defd747389fa2`: 0.1 to 2.5 m in four lines, then one at 0.1 m |
-| 00:54:00.2 and 00:54:10.2 | Sync checks: every NPC "in the same place" |
-| after 00:54:06.3 | No further line: nobody more than 0.1 m off again in that session |
-
-The same picture as main in E30d: input at the placement, output and cached on
-the walk. An older protocol 50 session shows a second source of motion: a
-puppet with a story scene running on it was 15.6 and 16.3 m from its placement
-at two readings 15 s apart (`20261218-234226-session`).
-
-Limits: one hand-over of that guard on protocol 50. The line is rate-limited,
-so it shows that the body was moved, not in how many frames.
-
-### E35 (three runs, 2026-12-20)
-
-Solo on Dartmoor with the test bot, on `probe-on-main` (protocol 47). The bot
-took over the NPCs near two walking patrol guards again and again; the player
-stood 50 m away.
-
-**Which code writes a walking puppet's position** (`20261220-155712-session`).
-`probe watch <npc>` arms a hardware write watch on the motion component's output
-and input positions on every thread and lists each writing instruction with its
-callers. Addresses are offsets in the 3.300.1 game.
-
-| Writer | Thread | What it is |
-|---|---|---|
-| +0x3b6342, +0x3b6490 (input); +0x3b66cc, +0x3b66fa (output) | a job thread | The per-frame motion job. Seen for every NPC, moving or not. |
-| +0x3e8b45, via +0x37fa19, +0x3b72dd, +0x3b6ca1, +0x43b741 | main | The current order's update, called from the motion loop. Seen only for the puppets that were walking; it wrote the walking position after the job had written the placed one. |
-| +0x3b6b9b, via +0x43b791 | main | The ground-height correction. |
-
-The component (`ZActor::m_pAnimatedActor`) holds the current order at +0x68 and
-queued ones at +0x98 (count at +0xb0). `UpdateCurrentOrder` (+0x3b72b0) advances
-the current order each frame and ends it when it is done; the game ends orders
-with `ClearQueuedOrders` (+0x3b5830) and `StopCurrentOrder` (+0x3b5920). A
-walking guard's order was of type +0x1ded318, a standing one's +0x1def798.
-
-**Ending the order** (`20261220-160507-session`). `probe motion stop 1` calls
-those two functions on a puppet whenever it has an order.
-
-| | Order left alone | Order ended |
-|---|---|---|
-| Hand-overs of an NPC | 18 | 16 |
-| Readings with a puppet moved over 0.25 m | 17, up to 26.6 m, each with an order | 0 |
-| Sync-check findings | 5 | 0 |
-| Orders ended | 0 | 12: 8 in the first round, 2 in each later one |
-
-Afterwards, driven by the host again, both patrol guards stood on one spot to
-the centimetre for over eight minutes. Telling their routine scenes "disabled"
-and then the truth again restarted the scenes and did not move them.
-
-**Holding the order** (`20261220-162804-session`). `probe motion hold 1` detours
-`UpdateCurrentOrder` so that it returns at once for a puppet.
-
-| | Order left alone | Order held |
-|---|---|---|
-| Hand-overs of an NPC | 14 | 18 |
-| Readings with a puppet moved over 0.25 m | 6, up to 11.6 m | 0 |
-| Furthest a puppet was moved between two placements | 11.6 m | 0.18 m |
-| Sync-check findings | 1 | 0 |
-| Order updates held | 0 | about 1,000 to 2,000 per reading |
-
-Before each of the six hand-overs both guards had an order and stood somewhere
-else along their patrol than the time before. In the two minutes after the last
-hand-back they walked the whole patrol, about 50 m each way, with walking and
-standing orders in turn.
-
-**Built in** (`20261220-165225-session`, merged as pull request 13). The mod installs the
-hold at startup with its other patches, for every puppet; the start log
-says whether it was found, the perf line counts held updates, and the test
-command `orderhold off` switches it off. Measured through the probe build with
-the fix merged in, every hand-over made while a guard was walking:
-
-| | Hold switched off | Hold on (the default) |
-|---|---|---|
-| Hand-overs of an NPC | 12 | 16 |
-| Readings with a puppet moved over 0.25 m | 67, up to 50.3 m | 1, of 0.39 m |
-| Sync-check findings | 11, up to 38.8 m | 0 |
-
-Afterwards the guards walked their patrol on. One further reading of 3.4 m with
-the hold on was a puppet left over from the round before, moved while the hold
-was still switched off.
-
-Limits: one session each, the same two guards, one game. The bot holds an NPC
-where it took it over, so every held order went on from the spot where it had
-stopped; a real partner hands an NPC back somewhere else, which is E36 below.
-Why ending an order left the guards standing was not looked into; E37 suggests
-it is because their AI was not thinking when it happened. The watch and the detour rest on byte
-patterns of one game build; where a pattern is not found the hold reports that
-and stays off. The pattern was checked against the 3.300.1 game only; the build
-for the older game compiles, but whether the pattern is found there is not
-known.
-
-### E36 (run 2026-12-20)
-
-Solo on Dartmoor with the test bot, on `probe-on-main` with the order hold as
-merged, `20261220-191033-session`. The bot took over the NPCs around the two
-patrol guards while one was walking, then walked them elsewhere before handing
-them back: back along the way the host had shown them walking (`npcrewind`),
-or a few metres in a straight line (`npcshift`). From just before the
-hand-back the host recorded both guards' order and position every frame
-(`npctrace`, the motion component's output position, which E30d found equal to
-the body).
-
-| Round | Bot moved the guards | Hold | Jump in the hand-back frame |
-|---|---|---|---|
-| 1 | 6.6 / 6.5 m back along the route | on | 6.54 / 6.62 m |
-| 2 | 25 m walked back along the route | off | 0.03 m; the order had dragged them while held |
-| 3 | 6 m straight | on | 6.03 / 6.02 m |
-| 4 | 6 m straight | off | 0.01 m; dragged while held |
-| 5 | 11.4 / 7.4 m back along the route | on | 11.43 / 7.44 m |
-| 6 | not moved; patrol scene restarted while puppets | on | 0.01 m; 0 m moved while held after the restart |
-
-Each jump equals how far the bot had moved the guard, and lands where its order
-was held. After it every guard walked on at 1.6 m/s; nothing got stuck. Round 6
-does not show that the restart gave the puppets new orders.
-
-### E37 (run 2026-12-20)
-
-The same setup, the hold on in every round, `20261220-201917-session`: the
-merged behaviour against two ways of starting the order from where the NPC is.
-
-| Variant | Rounds | Jump in the hand-back frame | Afterwards |
-|---|---|---|---|
-| As merged | 1 | 6.08 / 6.10 m | walked on at once |
-| Seed: every placement also writes the position into the motion component | 2 | 21.78 / 13.76 m and 6.02 / 6.01 m | walked on at once |
-| End the held order at the first update after the hand-back | 2 | 0.00 to 0.01 m | a standing order at once; walking again after 14.3 to 15.2 s |
-
-In the two minutes after the last round both guards walked their whole patrol
-twice. The order object's first 0x300 bytes hold no three floats near the held
-or the current position, so where the order keeps its idea of the position was
-not found.
-
-**Built in** (`20261220-211053-session`). The hold records which order it held
-and ends exactly that one, with the game's own `ClearQueuedOrders` and
-`StopCurrentOrder`, on the NPC's first order update after the hand-back; an
-order the game gave it since is left alone, and the record is cleared at every
-scene change. Without the two functions the hold stays off. The perf line
-counts the orders ended, and the test command `orderhold keep` lets held orders
-go on, for comparisons. Measured through the probe build with it merged in:
-
-| | Built in (3 rounds) | `orderhold keep` (1 round) |
-|---|---|---|
-| Jump in the hand-back frame | 0.00 to 0.01 m, six hand-backs | 13.41 / 11.54 m |
-| Standing before walking on | 14.3 to 15.8 s | none |
-
-Limits: three sessions, the same two guards, one kind of order (a patrol walk),
-one game build. Why the pause is about 15 s is open (E39).
-
-### E38 (two runs, 2026-12-20)
-
-Solo on Dartmoor with the test bot, on `probe-on-main`. The chauffeur's two
-story scenes, "Lawrence looking for keys at chapel" and "Search for keys by
-greenhouse", are started by setting the state machine "Patricks keys" to Chapel
-or Greenhouse (`SetTrue` on the state). Each walks him 70 to 200 m, has him
-search, and runs once per mission.
-
-**An NPC handed back mid-scene** (`20261220-214438-session` and
-`20261220-221036-session`). With held orders ended at the hand-back, the bot
-took him a few metres into the walk, held him 10 to 12 s and handed him back.
-He stood about 16 s, then walked on to the same spot as without a hand-over
-(0.4 m apart), and the greenhouse scene ran to its end 315 s after it started.
-For comparison, the chapel scene with no hand-over ran 256 s, about 110 s of
-them searching.
-
-**Main handed a story NPC to the client at the start of its scene**
-(`20261220-214438-session`): 0.15 to 0.4 s after the state was set, in all
-three runs that started the scene, with the bot 400 m away, and back about 8 s
-later. The host compared its own scene flag, as it stood at that moment, with
-the client's claim, which holds for up to 3 s. Between the routine ending and
-the story scene starting, the host's flag was down for a moment and the
-client's claim (here the bot repeating the host's own flag) won. The same
-happens when the host's copy of a scene ends before the client's. With held
-orders ended at the hand-back, each such bounce made him stand about 16 s, and
-he set off about 24 s late.
-
-**Fixed** (`20261220-221036-session`). The host now remembers which games'
-copies of an NPC's scenes have run since either started, until neither has
-one: a claim from one side alone decides who drives only while the other
-game's copy has not run (`Session_StoryNpcStaysWhenTheHostIsBetweenTwoScenes`,
-`Session_StoryNpcStaysWhenTheClientsCopyEndsLater`). In the check run neither
-scene start moved him; the only hand-overs were the bot's own.
-
-Limits: two runs, one NPC, two scenes. The client's claims were the bot
-repeating the host's flags, not a second game running its own copy.
-
-| # | Question | Decides | Needs |
-|---|---|---|---|
-| E39 | Why does a handed-back NPC stand about 15 s before walking on, and can it go on at once? | How long the pause is | Solo |
-| E16b | Hold a scene from mission load, and a scene with several roles; what does the cast's routine do while its story scene is held and run elsewhere? How is a scene with no condition list kept from starting? | The scene lever, completed | Solo, part with the bot |
-| E18 | A running scene whose NPC is taken, knocked out or killed, or whose enable condition is told false: does it end, and which outputs fire? | Ending a grant | Solo |
-| E19 | With its controller held, does a press run anything else off the activation? Does clearing the activation cancel it? | The press as an ask | Solo |
-| E20 | Does a replayed line with its output pins swallowed play to its end and leave every key unchanged? | Keyed lines | Solo |
-| E24 | E13 again at rest, on a chosen NPC, with a control run on a driven NPC. | What a scene does on a puppet | Solo, with the bot |
-| E27 | A scene started on a puppet, then the NPC handed over: does it take up the scene's movement? Does an act with movement complete on a puppet? | Whether a scene waits for its cast | Solo, with the bot |
-| E28 | Is a prompt offered on a puppet? | Whether `talkTarget` can go | Solo, with the bot |
-| E29 | A held output fired later, at the native action and at the wrapper: does it write what the original would have? Does a guest's act fired on the host reach things meant for one 47? | Acts | Solo |
-| E31 | Write a wrong value, then repair it: which lines and events does that cost? | Whether predictions are harmless | Solo |
-| E32 | Does an unset stand-in resolve to the game's own 47? Who speaks in a conversation that names a stand-in outside a scene about 47 (217 stand-ins, scratch)? | Scenes about 47 | Solo |
-| E33 | Does signalling an inner member's output on a held scene's copy disturb the held scene? | Boundary outputs inside a scene | Solo |
-| E5 | Does a puppet look right to the other player through an escort? | The cost of host-run scenes | Two players |
-| E7 | How long does a handover take when a scene needs an NPC? | Whether a scene waits for its cast | Two players |
-
-No longer needed: E15, E23, E25 and E26 of the by-cause document.
-
-## Open decisions for the two of us
-
-1. **When both games ask for a scene: the host, or the game already driving its
-   NPCs?** Recommended: the host for the first build.
-2. **Both players talking to different NPCs at once?** The Talk To template sets
-   an "any Talk To playing" value from the scene's lifecycle, and that value is
-   shared state. So as the rules stand one Talk To runs at a time across both
-   games, as the game was authored. Allowing two means classing that value
-   local. Recommended: one at a time for the first build.
-3. **Does a scene wait for its cast to arrive?** Recommended: decide after E27;
-   until then keep protocol 50's behaviour for Talk To.
-4. **After the host is lost: holds stay, or let go?** Recommended: let go under
-   the rules E17 supports, after one solo run of the whole procedure.
-5. **Port protocol 50's NPC handshake and stability gate?** Its puppet motion
-   work is not the fix for drift (E30d, E34); the order hold is (E35), and a
-   paired run decides whether anything of that work is still needed beside it.
-   The handshake and the gate are decided by a paired baseline.
-
-## What changed from the by-cause design
-
-| Then | Now | Why |
-|---|---|---|
-| Each write has an owner by its cause | No write has an owner | Needed a way to drop the other game's write; E14: there is none |
-| Scenes leased by a ranked grant rule; holds follow leases | A scene runs where its conditions hold; both ask, the host | One rule, no knowledge of the scene's kind |
-| Per-player bits sent to the host to place scenes | Each game answers its own scene conditions | Works for conditions the mod cannot send |
-| State after-images as the only thing sent | Outputs sent, state as the reference | Carries consequences that are not state |
-| Classes A, A', B, C | Shared and local; bools and states first | Relative and derived writes come out of each game's own wiring |
-| Ten stages with capability bits | Five steps with two switches | A prototype needs less |
-
-Other models considered and why not: deterministic lockstep (the engine is not
-deterministic and we do not control its loop); the guest as a viewer with every
-scene and NPC on the host (scenes about the guest's 47 must run there, and NPCs
-do not perceive the partner's stand-in); outputs both ways with no state stream
-(nothing would correct timers, or bring a late guest up to date); state only
-with no holds (relative writes would step twice, and a used prompt could not
-hide, because lifecycle cannot be written).
-
-## How far this has been checked
-
-Two rounds of review by independent agents, each checked against the code on
-both branches and the game's data, with no game run. The first found the draft
-unsound in nine places and led to the scene rule and to outputs travelling both
-ways. The second confirmed the model and found thirteen faults in the rules,
-which are fixed above; those fixes have not been reviewed again. Neither of us
-has reviewed it. The rules for priority across games, for presence merged at
-outputs and for repair are the newest and the least tested by argument.
-
+**How it was checked:** four rounds of outside review against the code and the
+evidence, and a re-check of the last fix that found nothing new. Each round's
+breaks are fixed: the scene table's levels counted on the
+host, the guest's ask accepted once, leases that the guest always gives up
+first, and the interrupted release. What reading cannot settle, interleavings of
+loss, stalls, leases and reconnect, the exhaustive checks cover in code (4.10).
+What they found is in sync-evidence.md.
